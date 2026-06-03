@@ -19,7 +19,6 @@ package etcdv3
 
 import (
 	"errors"
-	"slices"
 	"strings"
 	"sync"
 )
@@ -37,18 +36,38 @@ import (
 )
 
 type dataListener struct {
-	interestedURL []*common.URL
-	listener      config_center.ConfigurationListener
+	subscribed map[string]config_center.ConfigurationListener
+	mutex      sync.Mutex
+	closed     bool
 }
 
 // NewRegistryDataListener creates a data listener for etcd
-func NewRegistryDataListener(listener config_center.ConfigurationListener) *dataListener {
-	return &dataListener{listener: listener}
+func NewRegistryDataListener() *dataListener {
+	return &dataListener{
+		subscribed: make(map[string]config_center.ConfigurationListener),
+	}
 }
 
-// AddInterestedURL adds a registration @url to listen
-func (l *dataListener) AddInterestedURL(url *common.URL) {
-	l.interestedURL = append(l.interestedURL, url)
+// SubscribeURL is used to set a watch listener for url
+func (l *dataListener) SubscribeURL(url *common.URL, listener config_center.ConfigurationListener) {
+	if l.closed {
+		return
+	}
+	l.subscribed[url.ServiceKey()] = listener
+}
+
+// UnSubscribeURL is used to unset a watch listener for url
+func (l *dataListener) UnSubscribeURL(url *common.URL) config_center.ConfigurationListener {
+	if l.closed {
+		return nil
+	}
+	listener := l.subscribed[url.ServiceKey()]
+	if listener == nil {
+		return nil
+	}
+	listener.(*configurationListener).Close()
+	delete(l.subscribed, url.ServiceKey())
+	return listener
 }
 
 // DataChange processes the data change event from registry center of etcd
@@ -64,23 +83,43 @@ func (l *dataListener) DataChange(eventType remoting.Event) bool {
 		logger.Warnf("[Registry][Etcdv3] listen NewURL, path=%s err=%v", eventType.Path, err)
 		return false
 	}
-
-	if slices.ContainsFunc(l.interestedURL, serviceURL.URLEqual) {
-		l.listener.Process(
-			&config_center.ConfigChangeEvent{
-				Key:        eventType.Path,
-				Value:      serviceURL,
-				ConfigType: eventType.Action,
-			},
-		)
-		return true
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	if l.closed {
+		return false
 	}
-	return false
+	match := false
+	for serviceKey, listener := range l.subscribed {
+		intf, group, version := common.ParseServiceKey(serviceKey)
+		if serviceURL.ServiceKey() == serviceKey || common.IsAnyCondition(intf, group, version, serviceURL) {
+			listener.Process(
+				&config_center.ConfigChangeEvent{
+					Key:        eventType.Path,
+					Value:      serviceURL.Clone(),
+					ConfigType: eventType.Action,
+				},
+			)
+			match = true
+		}
+	}
+	return match
+}
+
+// Close all subscribed listeners
+func (l *dataListener) Close() {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.closed = true
+	for _, listener := range l.subscribed {
+		listener.(*configurationListener).Close()
+	}
 }
 
 type configurationListener struct {
 	registry  *etcdV3Registry
 	events    *gxchan.UnboundedChan
+	isClosed  bool
+	close     chan struct{}
 	closeOnce sync.Once
 }
 
@@ -88,7 +127,7 @@ type configurationListener struct {
 func NewConfigurationListener(reg *etcdV3Registry) *configurationListener {
 	// add a new waiter
 	reg.WaitGroup().Add(1)
-	return &configurationListener{registry: reg, events: gxchan.NewUnboundedChan(32)}
+	return &configurationListener{registry: reg, events: gxchan.NewUnboundedChan(32), close: make(chan struct{}, 1)}
 }
 
 // Process data change event from config center of etcd
@@ -100,6 +139,9 @@ func (l *configurationListener) Process(configType *config_center.ConfigChangeEv
 func (l *configurationListener) Next() (*registry.ServiceEvent, error) {
 	for {
 		select {
+		case <-l.close:
+			logger.Warn("[Registry][Etcdv3] listener has been closed")
+			return nil, errors.New("listener has been closed")
 		case <-l.registry.Done():
 			logger.Warn("[Registry][Etcdv3] listener's etcd client connection is broken, so etcd event listener exit now")
 			return nil, errors.New("listener stopped")
@@ -120,9 +162,12 @@ func (l *configurationListener) Next() (*registry.ServiceEvent, error) {
 	}
 }
 
-// Close etcd registry center
+// Close closes the listener only once
 func (l *configurationListener) Close() {
+	// ensure that the listener will be closed at most once.
 	l.closeOnce.Do(func() {
+		l.isClosed = true
+		l.close <- struct{}{}
 		l.registry.WaitGroup().Done()
 	})
 }
