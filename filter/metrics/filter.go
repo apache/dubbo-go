@@ -47,13 +47,14 @@ type metricsFilter struct{}
 
 // Invoke publish the BeforeInvokeEvent and AfterInvokeEvent to metrics bus
 func (mf *metricsFilter) Invoke(ctx context.Context, invoker base.Invoker, invocation base.Invocation) result.Result {
-	var observation *rpcerror.Observation
 	consumer := invoker.GetURL().GetParam(constant.RegistryRoleKey, "") == strconv.Itoa(common.CONSUMER)
-	if consumer {
-		ctx, observation = rpcerror.WithInvocationObservation(ctx, invocation)
-	} else {
-		ctx, observation = rpcerror.WithObservation(ctx)
-	}
+	ctx, observation, owner := rpcerror.EnsureObservation(ctx, invocation, consumer)
+	finished := false
+	defer func() {
+		if owner && !finished {
+			observation.FinishInvoke(nil, false)
+		}
+	}()
 	before := rpc.NewBeforeInvokeEventWithContext(ctx, invoker, invocation)
 	metrics.Publish(before)
 	start := time.Now()
@@ -61,7 +62,7 @@ func (mf *metricsFilter) Invoke(ctx context.Context, invoker base.Invoker, invoc
 		metrics.Publish(rpc.NewCompletionEvent(before, c.At.Sub(start), c))
 	})
 	var streamClaimed func() bool
-	if consumer && base.IsStreamingCall(invocation) {
+	if owner && consumer && base.IsStreamingCall(invocation) {
 		// A consumer stream is recorded when it ends. A provider's streaming
 		// handler already runs until the stream ends.
 		ctx, streamClaimed = base.WatchStream(ctx, invocation, func(err error) {
@@ -70,13 +71,17 @@ func (mf *metricsFilter) Invoke(ctx context.Context, invoker base.Invoker, invoc
 	}
 	res := invoker.Invoke(ctx, invocation)
 	if streamClaimed != nil && streamClaimed() {
+		finished = true
 		return res
 	}
 	var err error
 	if res != nil {
 		err = res.Error()
 	}
-	observation.FinishInvoke(err, res != nil)
+	finished = true
+	if owner {
+		observation.FinishInvoke(err, res != nil)
+	}
 	return res
 }
 
