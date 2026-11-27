@@ -229,4 +229,118 @@ func TestTripleInvokerAttachmentsIgnoreEnclosingRequest(t *testing.T) {
 	assert.NotContains(t, got, "X-Upstream")
 }
 
+// newEchoReportInvoker serves /test.Service/Echo, which sends the request headers
+// back as trailers, as the reflection proxy invoker or the echo filter does,
+// /test.Service/Report, which reports its remaining capacity as the adaptive
+// service provider filter does, and /test.Service/ReportFail, which also
+// returns a business error.
+func newEchoReportInvoker(t *testing.T) *TripleInvoker {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.Handle("/test.Service/Echo", tri.NewUnaryHandler("/test.Service/Echo",
+		func() any { return new(emptypb.Empty) },
+		func(ctx context.Context, req *tri.Request) (*tri.Response, error) {
+			for key, vals := range req.Header() {
+				if !tri.IsReservedHeader(key) {
+					for _, val := range vals {
+						tri.AppendToOutgoingContext(ctx, key, val)
+					}
+				}
+			}
+			return tri.NewResponse(new(emptypb.Empty)), nil
+		}))
+	for _, method := range []string{"Report", "ReportFail"} {
+		fail := method == "ReportFail"
+		mux.Handle("/test.Service/"+method, tri.NewUnaryHandler("/test.Service/"+method,
+			func() any { return new(emptypb.Empty) },
+			func(ctx context.Context, req *tri.Request) (*tri.Response, error) {
+				tri.AppendToOutgoingContext(ctx, constant.AdaptiveServiceRemainingKey, "7")
+				if fail {
+					return nil, tri.NewError(tri.CodeBizError, errors.New("business failure"))
+				}
+				return tri.NewResponse(new(emptypb.Empty)), nil
+			}))
+	}
+	server := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
+	t.Cleanup(server.Close)
+	return newTestTripleInvoker(common.NewURLWithOptions(), &clientManager{
+		isIDL:     true,
+		triClient: tri.NewClient(newH2CClient(t), server.URL+"/test.Service"),
+	})
+}
+
+// TestTripleInvokerIgnoresEchoedAdaptiveRemaining checks that the consumer does
+// not send the adaptive service capacity, whether it comes from the invocation
+// attachments or the outgoing context, so a provider that echoes the request
+// cannot report it, while a provider's own report still arrives.
+func TestTripleInvokerIgnoresEchoedAdaptiveRemaining(t *testing.T) {
+	ti := newEchoReportInvoker(t)
+	sources := map[string]func(*invocation.RPCInvocation) context.Context{
+		"invocation attachments": func(inv *invocation.RPCInvocation) context.Context {
+			inv.SetAttachment(constant.AdaptiveServiceRemainingKey, "0")
+			return context.Background()
+		},
+		"outgoing context": func(*invocation.RPCInvocation) context.Context {
+			return tri.AppendToOutgoingContext(context.Background(), "Adaptive-Service.Remaining", "0")
+		},
+	}
+	for name, setup := range sources {
+		t.Run(name, func(t *testing.T) {
+			inv := newUnaryInvocation("Echo")
+			inv.SetAttachment("x-request", "kept")
+			res := ti.Invoke(setup(inv), inv)
+			require.NoError(t, res.Error())
+			assert.Equal(t, []string{"kept"}, res.Attachment("x-request", nil), "other request attachments are still sent")
+			assert.NotContains(t, res.Attachments(), constant.AdaptiveServiceRemainingKey)
+		})
+	}
+
+	res := ti.Invoke(context.Background(), newUnaryInvocation("Report"))
+	require.NoError(t, res.Error())
+	assert.Equal(t, []string{"7"}, res.Attachment(constant.AdaptiveServiceRemainingKey, nil))
+}
+
+// TestTripleInvokerForwardedErrorDropsAdaptiveRemaining models A calling B, where
+// B's handler calls provider C, which reports its capacity with a business error,
+// and returns C's error as is. B still reads C's report from its result, but the
+// error B returns does not carry it, so A does not take it for B's.
+func TestTripleInvokerForwardedErrorDropsAdaptiveRemaining(t *testing.T) {
+	ti := newEchoReportInvoker(t)
+
+	var seenByB map[string]any
+	b := httptest.NewServer(h2c.NewHandler(tri.NewUnaryHandler("/b.Service/Relay",
+		func() any { return new(emptypb.Empty) },
+		func(ctx context.Context, req *tri.Request) (*tri.Response, error) {
+			res := ti.Invoke(ctx, newUnaryInvocation("ReportFail"))
+			seenByB = res.Attachments()
+			return nil, res.Error()
+		}), &http2.Server{}))
+	t.Cleanup(b.Close)
+
+	a := tri.NewClient(newH2CClient(t), b.URL+"/b.Service")
+	resp := tri.NewResponse(new(emptypb.Empty))
+	err := a.CallUnary(context.Background(), tri.NewRequest(&emptypb.Empty{}), "Relay", resp)
+
+	require.Error(t, err)
+	assert.Equal(t, tri.CodeBizError, tri.CodeOf(err))
+	assert.Equal(t, []string{"7"}, seenByB[constant.AdaptiveServiceRemainingKey], "B still reads C's report")
+	var triErr *tri.Error
+	require.ErrorAs(t, err, &triErr)
+	assert.Empty(t, triErr.Meta().Values(constant.AdaptiveServiceRemainingKey), "B's response does not carry C's report")
+	assert.Empty(t, resp.Trailer().Values(constant.AdaptiveServiceRemainingKey))
+}
+
+// TestDubbo3OutgoingMetadataDropsAdaptiveRemaining checks the request metadata of
+// the legacy Triple invoker.
+func TestDubbo3OutgoingMetadataDropsAdaptiveRemaining(t *testing.T) {
+	md := dubbo3OutgoingMetadata(map[string]any{
+		"Adaptive-Service.Remaining": []string{"0"},
+		"x-request":                  "kept",
+		"x-list":                     []string{"a", "b"},
+	})
+	assert.Equal(t, []string{"kept"}, md.Get("x-request"))
+	assert.Equal(t, []string{"a", "b"}, md.Get("x-list"))
+	assert.Empty(t, md.Get(constant.AdaptiveServiceRemainingKey))
+}
+
 var _ base.Invoker = (*TripleInvoker)(nil)

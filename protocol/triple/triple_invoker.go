@@ -113,6 +113,7 @@ func (ti *TripleInvoker) Invoke(ctx context.Context, invocation base.Invocation)
 			}
 			var trailer http.Header
 			if err := ti.clientManager.callUnary(ctx, method, args, inRaw[inRawLen-1], responseHeader, &trailer); err != nil {
+				dropResponseOnlyErrorMeta(err)
 				result.SetError(err)
 			}
 			publishResponseTrailer(&result, trailer, responseTrailer)
@@ -128,6 +129,7 @@ func (ti *TripleInvoker) Invoke(ctx context.Context, invocation base.Invocation)
 		}
 		var trailer http.Header
 		if err := ti.clientManager.callUnary(ctx, method, inRaw[0], inRaw[1], responseHeader, &trailer); err != nil {
+			dropResponseOnlyErrorMeta(err)
 			result.SetError(err)
 		}
 		publishResponseTrailer(&result, trailer, responseTrailer)
@@ -227,7 +229,53 @@ func mergeAttachmentToOutgoing(ctx context.Context, inv base.Invocation) (contex
 		}
 		return ctx, fmt.Errorf("triple attachments value with key = %s is invalid, which should be string or []string", key)
 	}
+	// A provider can send request attachments back with its result, for example
+	// the reflection proxy invoker or the echo filter, so the consumer never sends
+	// the keys it reads from responses. A nested call can inherit them from the
+	// enclosing request.
+	for key := range header {
+		if isResponseOnlyAttachment(key) {
+			delete(header, key)
+		}
+	}
 	return tri.NewOutgoingContext(ctx, header), nil
+}
+
+// responseOnlyAttachmentKeys are attachments a provider reports to the consumer
+// with its result, and the consumer acts on: the remaining capacity read by the
+// adaptive service cluster.
+var responseOnlyAttachmentKeys = []string{
+	constant.AdaptiveServiceRemainingKey,
+}
+
+// isResponseOnlyAttachment reports whether key, in any case, is one of
+// responseOnlyAttachmentKeys.
+func isResponseOnlyAttachment(key string) bool {
+	for _, k := range responseOnlyAttachmentKeys {
+		if strings.EqualFold(key, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// dropResponseOnlyErrorMeta removes responseOnlyAttachmentKeys from the metadata
+// of an error received from the provider. A provider that returns this error
+// from its own handler, as calling services often do, writes the error metadata
+// into its own response trailers, so the downstream provider's report would
+// otherwise reach the upstream consumer as this provider's. The result
+// attachments come from the response trailers and keep these keys.
+func dropResponseOnlyErrorMeta(err error) {
+	var triErr *tri.Error
+	if !errors.As(err, &triErr) {
+		return
+	}
+	meta := triErr.Meta()
+	for key := range meta {
+		if isResponseOnlyAttachment(key) {
+			delete(meta, key)
+		}
+	}
 }
 
 func cloneOutgoingHeader(header http.Header) http.Header {
