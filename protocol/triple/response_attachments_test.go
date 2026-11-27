@@ -20,6 +20,7 @@ package triple
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -45,12 +46,11 @@ import (
 	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
 )
 
-// newAttachmentTestServer serves /test.Service/Check, which returns a value,
-// and /test.Service/Fail, which returns an error. Like the Triple provider, both
-// put the result attachment X-Mark in the outgoing context, which the handler
-// sends as a response trailer, and Check also sets a response header.
-func newAttachmentTestServer(t *testing.T) *httptest.Server {
-	t.Helper()
+// newAttachmentTestMux serves /test.Service/Check, which returns a value, and
+// /test.Service/Fail, which returns an error. Like the Triple provider, both put
+// the result attachment X-Mark in the outgoing context, which the handler sends
+// as a response trailer, and Check also sets a response header.
+func newAttachmentTestMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	for _, method := range []string{"Check", "Fail"} {
 		fail := method == "Fail"
@@ -68,33 +68,44 @@ func newAttachmentTestServer(t *testing.T) *httptest.Server {
 			},
 		))
 	}
-	server := httptest.NewUnstartedServer(h2c.NewHandler(mux, &http2.Server{}))
-	server.Start()
-	t.Cleanup(server.Close)
-	return server
+	return mux
 }
 
-// attachmentTestClients are the client protocols of the Triple invoker: gRPC by
-// default, and the Triple protocol when configured or over HTTP/1.1.
-var attachmentTestClients = []struct {
-	name string
-	opts []tri.ClientOption
-}{
-	{name: "grpc"},
-	{name: "triple", opts: []tri.ClientOption{tri.WithTriple()}},
-}
-
-func newAttachmentTestInvoker(server *httptest.Server, opts ...tri.ClientOption) *TripleInvoker {
-	httpClient := &http.Client{Transport: &http2.Transport{
+// newH2CClient returns an HTTP/2 cleartext client whose connections are closed
+// when the test ends.
+func newH2CClient(t *testing.T) *http.Client {
+	t.Helper()
+	client := &http.Client{Transport: &http2.Transport{
 		AllowHTTP: true,
 		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, addr)
 		},
 	}}
-	return newTestTripleInvoker(common.NewURLWithOptions(), &clientManager{
-		isIDL:     true,
-		triClient: tri.NewClient(httpClient, server.URL+"/test.Service", opts...),
-	})
+	t.Cleanup(client.CloseIdleConnections)
+	return client
+}
+
+// newAttachmentTestInvokers returns IDL invokers for the client protocols of the
+// Triple invoker: gRPC by default, and the Triple protocol when configured, over
+// HTTP/2 or over HTTP/1.1.
+func newAttachmentTestInvokers(t *testing.T) map[string]*TripleInvoker {
+	t.Helper()
+	h2cServer := httptest.NewServer(h2c.NewHandler(newAttachmentTestMux(), &http2.Server{}))
+	t.Cleanup(h2cServer.Close)
+	http1Server := httptest.NewServer(newAttachmentTestMux())
+	t.Cleanup(http1Server.Close)
+
+	newInvoker := func(httpClient *http.Client, baseURL string, opts ...tri.ClientOption) *TripleInvoker {
+		return newTestTripleInvoker(common.NewURLWithOptions(), &clientManager{
+			isIDL:     true,
+			triClient: tri.NewClient(httpClient, baseURL+"/test.Service", opts...),
+		})
+	}
+	return map[string]*TripleInvoker{
+		"grpc":         newInvoker(newH2CClient(t), h2cServer.URL),
+		"triple-h2c":   newInvoker(newH2CClient(t), h2cServer.URL, tri.WithTriple()),
+		"triple-http1": newInvoker(http1Server.Client(), http1Server.URL, tri.WithTriple()),
+	}
 }
 
 func newUnaryInvocation(method string) *invocation.RPCInvocation {
@@ -111,10 +122,7 @@ func newUnaryInvocation(method string) *invocation.RPCInvocation {
 // with lowercase keys and []string values, without response headers or
 // reserved headers.
 func TestTripleInvokerAddsResponseTrailersAsAttachments(t *testing.T) {
-	server := newAttachmentTestServer(t)
-
-	for _, client := range attachmentTestClients {
-		ti := newAttachmentTestInvoker(server, client.opts...)
+	for name, ti := range newAttachmentTestInvokers(t) {
 		for _, tc := range []struct {
 			method  string
 			wantErr bool
@@ -122,7 +130,7 @@ func TestTripleInvokerAddsResponseTrailersAsAttachments(t *testing.T) {
 			{method: "Check"},
 			{method: "Fail", wantErr: true},
 		} {
-			t.Run(client.name+"/"+tc.method, func(t *testing.T) {
+			t.Run(name+"/"+tc.method, func(t *testing.T) {
 				res := ti.Invoke(context.Background(), newUnaryInvocation(tc.method))
 				if tc.wantErr {
 					require.Error(t, res.Error())
@@ -139,11 +147,46 @@ func TestTripleInvokerAddsResponseTrailersAsAttachments(t *testing.T) {
 	}
 }
 
+// attachmentJSONCodec is a wrapped non-IDL codec for the test.
+type attachmentJSONCodec struct{}
+
+func (attachmentJSONCodec) Name() string                    { return "attachment-json" }
+func (attachmentJSONCodec) Marshal(v any) ([]byte, error)   { return json.Marshal(v) }
+func (attachmentJSONCodec) Unmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
+
+// TestTripleInvokerNonIDLAddsResponseTrailersAsAttachments checks the non-IDL
+// unary path, which returns before the IDL call types are handled.
+func TestTripleInvokerNonIDLAddsResponseTrailersAsAttachments(t *testing.T) {
+	codec := attachmentJSONCodec{}
+	clientOpts, handlerOpts := tri.ConfiguredSerializationOptions(codec, map[string]tri.Codec{codec.Name(): codec}, map[string]tri.Codec{}, true, true)
+	handler := tri.NewUnaryHandler("/test.Service/Echo", func() any { return []any{new(string)} }, func(ctx context.Context, req *tri.Request) (*tri.Response, error) {
+		tri.AppendToOutgoingContext(ctx, "X-Mark", "true")
+		return tri.NewResponse([]any{"hello " + *req.Any().([]any)[0].(*string)}), nil
+	}, handlerOpts...)
+	server := httptest.NewServer(h2c.NewHandler(handler, &http2.Server{}))
+	t.Cleanup(server.Close)
+
+	ti := newTestTripleInvoker(common.NewURLWithOptions(), &clientManager{
+		isIDL:     false,
+		triClient: tri.NewClient(newH2CClient(t), server.URL+"/test.Service", clientOpts...),
+	})
+	var reply string
+	inv := invocation.NewRPCInvocationWithOptions(
+		invocation.WithMethodName("Echo"),
+		invocation.WithParameterRawValues([]any{"world", &reply}),
+	)
+	inv.SetAttribute(constant.CallTypeKey, constant.CallUnary)
+
+	res := ti.Invoke(context.Background(), inv)
+	require.NoError(t, res.Error())
+	assert.Equal(t, "hello world", reply)
+	assert.Equal(t, []string{"true"}, res.Attachment("x-mark", nil))
+}
+
 // TestTripleInvokerFillsRequestedTrailerAndAttachments checks that a trailer
 // target passed as an invocation attribute is still filled.
 func TestTripleInvokerFillsRequestedTrailerAndAttachments(t *testing.T) {
-	server := newAttachmentTestServer(t)
-	ti := newAttachmentTestInvoker(server)
+	ti := newAttachmentTestInvokers(t)["grpc"]
 
 	inv := newUnaryInvocation("Check")
 	var trailer http.Header
@@ -160,8 +203,7 @@ func TestTripleInvokerFillsRequestedTrailerAndAttachments(t *testing.T) {
 // attachments hold the downstream response trailers, never the request headers
 // the enclosing server received.
 func TestTripleInvokerAttachmentsIgnoreEnclosingRequest(t *testing.T) {
-	downstream := newAttachmentTestServer(t)
-	ti := newAttachmentTestInvoker(downstream)
+	ti := newAttachmentTestInvokers(t)["grpc"]
 
 	var got map[string]any
 	upstream := httptest.NewServer(tri.NewUnaryHandler(

@@ -111,11 +111,11 @@ func (ti *TripleInvoker) Invoke(ctx context.Context, invocation base.Invocation)
 			if names := invocation.ParameterTypeNames(); len(names) > 0 {
 				args = tri.SerializationArguments{Values: inRaw[0 : inRawLen-1], TypeNames: names}
 			}
-			trailer := responseTrailerTarget(responseTrailer)
-			if err := ti.clientManager.callUnary(ctx, method, args, inRaw[inRawLen-1], responseHeader, trailer); err != nil {
+			var trailer http.Header
+			if err := ti.clientManager.callUnary(ctx, method, args, inRaw[inRawLen-1], responseHeader, &trailer); err != nil {
 				result.SetError(err)
 			}
-			addResponseAttachments(&result, *trailer)
+			publishResponseTrailer(&result, trailer, responseTrailer)
 		default:
 			result.SetError(fmt.Errorf("triple only supports unary invocation for non-IDL mode"))
 		}
@@ -126,11 +126,11 @@ func (ti *TripleInvoker) Invoke(ctx context.Context, invocation base.Invocation)
 		if len(inRaw) != 2 {
 			panic(fmt.Sprintf("Wrong parameter Values number for CallUnary, want 2, but got %d", inRawLen))
 		}
-		trailer := responseTrailerTarget(responseTrailer)
-		if err := ti.clientManager.callUnary(ctx, method, inRaw[0], inRaw[1], responseHeader, trailer); err != nil {
+		var trailer http.Header
+		if err := ti.clientManager.callUnary(ctx, method, inRaw[0], inRaw[1], responseHeader, &trailer); err != nil {
 			result.SetError(err)
 		}
-		addResponseAttachments(&result, *trailer)
+		publishResponseTrailer(&result, trailer, responseTrailer)
 	case constant.CallClientStream:
 		stream, err := openStream(ctx, invocation, func(ctx context.Context) (any, error) {
 			return ti.clientManager.callClientStream(ctx, method)
@@ -165,23 +165,20 @@ func (ti *TripleInvoker) Invoke(ctx context.Context, invocation base.Invocation)
 	return &result
 }
 
-// responseTrailerTarget returns target, or a new header to receive the response
-// trailers when the caller did not ask for them.
-func responseTrailerTarget(target *http.Header) *http.Header {
-	if target != nil {
-		return target
-	}
-	return &http.Header{}
-}
-
-// addResponseAttachments adds the response trailers of a unary call to the
-// result as attachments. The provider sends the attachments of its result as
-// trailers. Keys are lowercased and values kept as []string, as the provider
-// does for request attachments.
+// publishResponseTrailer adds the response trailers of a unary call to the
+// result as attachments, and copies them to target if the caller asked for them.
+// The provider sends the attachments of its result as trailers. Keys are
+// lowercased and values kept as []string, as the provider does for request
+// attachments.
 //
-// The result attachments must come from the response: the incoming context of
-// ctx holds the request headers of an enclosing server call, if any.
-func addResponseAttachments(res *result.RPCResult, trailer http.Header) {
+// The attachments come from this call's own trailers: target can be shared by
+// concurrent calls of the same invocation, such as the forking cluster's, and
+// the incoming context of ctx holds the request headers of an enclosing server
+// call, if any.
+func publishResponseTrailer(res *result.RPCResult, trailer http.Header, target *http.Header) {
+	if target != nil {
+		*target = trailer.Clone()
+	}
 	for key, vals := range trailer {
 		if tri.IsReservedHeader(key) {
 			continue
