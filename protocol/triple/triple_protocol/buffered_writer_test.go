@@ -891,3 +891,57 @@ func TestStreamBufferWriterFlushAfterClose(t *testing.T) {
 		t.Fatalf("Flush after Close must not write again, got %d write(s)", under.writes)
 	}
 }
+
+// TestStreamBufferWriterWaiterFlushes verifies that buffered writes flush both
+// when a waiter begins waiting and immediately on flushIfWaiting while a
+// waiter remains active, then resume batching once endWait is called.
+func TestStreamBufferWriterWaiterFlushes(t *testing.T) {
+	var nilBuf *streamBufferWriter
+	nilBuf.beginWait(nil)
+	nilBuf.endWait()
+	if err := nilBuf.flushIfWaiting(); err != nil {
+		t.Fatalf("nil flushIfWaiting: %v", err)
+	}
+
+	under := &writeCountRecorder{}
+	w := newStreamBufferWriter(under)
+
+	// No active waiter: small write stays buffered and flushIfWaiting is a no-op.
+	if _, err := w.Write(make([]byte, 32)); err != nil {
+		t.Fatalf("Write 1: %v", err)
+	}
+	if err := w.flushIfWaiting(); err != nil {
+		t.Fatalf("flushIfWaiting without waiter: %v", err)
+	}
+	if under.writes != 0 {
+		t.Fatalf("expected 0 writes while buffered without waiter, got %d", under.writes)
+	}
+
+	// beginWait flushes buffered bytes and activates immediate flushing.
+	w.beginWait(nil)
+	if under.writes != 1 || under.total != 32 {
+		t.Fatalf("after beginWait: got %d writes (%d bytes), want 1 write (32 bytes)", under.writes, under.total)
+	}
+
+	if _, err := w.Write(make([]byte, 24)); err != nil {
+		t.Fatalf("Write 2: %v", err)
+	}
+	if err := w.flushIfWaiting(); err != nil {
+		t.Fatalf("flushIfWaiting with active waiter: %v", err)
+	}
+	if under.writes != 2 || under.total != 56 {
+		t.Fatalf("after Send with waiter: got %d writes (%d bytes), want 2 writes (56 bytes)", under.writes, under.total)
+	}
+
+	// Once the waiter leaves, small writes batch again.
+	w.endWait()
+	if _, err := w.Write(make([]byte, 16)); err != nil {
+		t.Fatalf("Write 3: %v", err)
+	}
+	if err := w.flushIfWaiting(); err != nil {
+		t.Fatalf("flushIfWaiting after endWait: %v", err)
+	}
+	if under.writes != 2 {
+		t.Fatalf("expected write after endWait to stay buffered, got %d writes", under.writes)
+	}
+}

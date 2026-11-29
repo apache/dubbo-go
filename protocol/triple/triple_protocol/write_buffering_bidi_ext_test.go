@@ -205,3 +205,56 @@ func TestWriteBufferingTripleWireUnary(t *testing.T) {
 	assert.Equal(t, resp.Number, int64(42))
 	assert.Equal(t, resp.Text, text)
 }
+
+// TestWriteBufferingConcurrentRecvThenSend verifies that Send from one goroutine
+// reaches the server even while another goroutine is already blocked in Receive.
+func TestWriteBufferingConcurrentRecvThenSend(t *testing.T) {
+	t.Parallel()
+	client := newBufferedPingClient(t)
+
+	stream, err := client.CumSum(t.Context())
+	assert.Nil(t, err)
+	defer func() {
+		_ = stream.CloseRequest()
+		_ = stream.CloseResponse()
+	}()
+
+	type recvResult struct {
+		sum int64
+		err error
+	}
+	requests := make(chan struct{})
+	received := make(chan recvResult, 1)
+
+	go func() {
+		for range 2 {
+			// Signal the sender immediately before entering Receive so Receive is
+			// actively waiting when Send runs concurrently.
+			requests <- struct{}{}
+			reply := &pingv1.CumSumResponse{}
+			err := stream.Receive(reply)
+			received <- recvResult{sum: reply.Sum, err: err}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	var wantSum int64
+	for _, number := range []int64{7, 5} {
+		<-requests
+		// Give the receiver goroutine time to enter BlockUntilResponseReady /
+		// body.Read before Send runs.
+		time.Sleep(50 * time.Millisecond)
+		assert.Nil(t, stream.Send(&pingv1.CumSumRequest{Number: number}))
+		wantSum += number
+
+		select {
+		case res := <-received:
+			assert.Nil(t, res.err)
+			assert.Equal(t, res.sum, wantSum)
+		case <-time.After(bidiReplyTimeout):
+			t.Fatalf("Receive blocked while Send ran concurrently from another goroutine")
+		}
+	}
+}

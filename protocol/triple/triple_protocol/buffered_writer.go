@@ -19,8 +19,10 @@ package triple_protocol
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 )
 
 // defaultStreamWriteBufSize is the aggregation threshold for the streaming
@@ -52,8 +54,9 @@ type streamBufferWriter struct {
 	limit   int
 	buf     *bytes.Buffer
 
-	err    error
-	closed bool
+	waiters atomic.Int32
+	err     error
+	closed  bool
 }
 
 // newStreamBufferWriter wraps next with an aggregation buffer of default
@@ -181,4 +184,51 @@ func (w *streamBufferWriter) flushLocked() error {
 	}
 	w.buf.Reset()
 	return nil
+}
+
+// flushForWait flushes buffered request bytes before a response-side wait,
+// preserving response status when the request pipe has already closed with EOF.
+func (w *streamBufferWriter) flushForWait(call unaryClientCall) {
+	if w == nil {
+		return
+	}
+	if err := w.Flush(); err != nil && !errors.Is(err, io.EOF) && call != nil {
+		// A closed request pipe can accompany a server response. Preserve
+		// the response status instead of replacing it with the write-side EOF.
+		call.SetError(err)
+	}
+}
+
+// beginWait marks an active response-side waiter and flushes any already-buffered
+// request bytes before the caller blocks on the response. Callers must pair it
+// with endWait().
+//
+// Updating waiters before flushing establishes synchronization with concurrent
+// Write + flushIfWaiting calls via w.mu: either Flush observes the completed
+// Write in w.buf, or Write acquires w.mu after Flush unlocked it and
+// flushIfWaiting observes waiters > 0.
+func (w *streamBufferWriter) beginWait(call unaryClientCall) {
+	if w == nil {
+		return
+	}
+	w.waiters.Add(1)
+	w.flushForWait(call)
+}
+
+// endWait clears one response-side waiter registered by beginWait.
+func (w *streamBufferWriter) endWait() {
+	if w == nil {
+		return
+	}
+	w.waiters.Add(-1)
+}
+
+// flushIfWaiting pushes buffered request bytes immediately when another
+// goroutine is blocked waiting for a response, preventing bidi deadlocks when
+// Send occurs after Receive is already waiting.
+func (w *streamBufferWriter) flushIfWaiting() error {
+	if w == nil || w.waiters.Load() == 0 {
+		return nil
+	}
+	return w.Flush()
 }
