@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -1294,4 +1295,32 @@ func TestKeepAliveConfigSharedByConsumerAndProvider(t *testing.T) {
 		_, err = resolveServerTransport(url)
 		require.NoError(t, err, "provider, config %+v", conf)
 	}
+}
+
+func TestResolveStreamSendTimeout(t *testing.T) {
+	timeout, err := resolveStreamSendTimeout(nil)
+	require.NoError(t, err)
+	require.Zero(t, timeout)
+
+	timeout, err = resolveStreamSendTimeout(&global.TripleConfig{StreamSendTimeout: "5s"})
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Second, timeout)
+
+	_, err = resolveStreamSendTimeout(&global.TripleConfig{StreamSendTimeout: "soon"})
+	require.ErrorContains(t, err, "stream-send-timeout")
+}
+
+func TestStreamSendTimeoutRejectedAtExportAndRefer(t *testing.T) {
+	conf := &global.TripleConfig{StreamSendTimeout: "soon"}
+
+	_, err := resolveHandlerOptions(common.NewURLWithOptions(
+		common.WithAttribute(constant.TripleConfigKey, conf),
+	))
+	require.ErrorContains(t, err, "stream-send-timeout")
+
+	url, err := common.NewURL("tri://127.0.0.1:20000/" + constant.HealthCheckServiceInterface)
+	require.NoError(t, err)
+	url.SetAttribute(constant.TripleConfigKey, conf)
+	_, err = newClientManager(url)
+	require.ErrorContains(t, err, "stream-send-timeout")
 }

@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"time"
 )
 
 import (
@@ -237,8 +238,14 @@ func (d *duplexHTTPCall) Read(data []byte) (int, error) {
 		// watch, and the request context is released.
 		d.stopWatchingCancel()
 		d.cancelRequest()
-		if ctxErr := d.ctx.Err(); ctxErr != nil && !errors.Is(err, io.EOF) {
-			return n, wrapIfContextError(ctxErr)
+		if !errors.Is(err, io.EOF) {
+			if ctxErr := d.ctx.Err(); ctxErr != nil {
+				return n, wrapIfContextError(ctxErr)
+			}
+			if setErr := d.getError(); setErr != nil {
+				// The call was aborted while this read was in progress.
+				return n, setErr
+			}
 		}
 	}
 	return n, wrapIfRSTError(err)
@@ -276,6 +283,44 @@ func (d *duplexHTTPCall) abandonRequest() {
 		close(d.responseReady)
 	})
 	d.BlockUntilResponseReady()
+}
+
+// sendWithin runs send and aborts the call if send has not returned within
+// timeout, which unblocks it. The caller and later reads then get a
+// CodeDeadlineExceeded error. A timeout of 0 or less waits for send.
+func (d *duplexHTTPCall) sendWithin(timeout time.Duration, send func() *Error) *Error {
+	if timeout <= 0 {
+		return send()
+	}
+	timedOut := errorf(CodeDeadlineExceeded, "stream send timed out after %v", timeout)
+	aborted := make(chan struct{})
+	timer := time.AfterFunc(timeout, func() {
+		d.abort(timedOut)
+		close(aborted)
+	})
+	err := send()
+	if !timer.Stop() {
+		// The timer fired, possibly as send returned. Report the timeout once
+		// the call is marked aborted, so later calls see it too.
+		<-aborted
+		return timedOut
+	}
+	return err
+}
+
+// abort ends the call with err and resets the stream: it fails the request
+// body, cancels a request still waiting for its response headers and
+// releases a response that has arrived.
+func (d *duplexHTTPCall) abort(err error) {
+	d.SetError(err)
+	d.cancelRequest()
+	select {
+	case <-d.responseReady:
+		if d.response != nil {
+			_ = d.response.Body.Close()
+		}
+	default:
+	}
 }
 
 // ResponseStatusCode is the response's HTTP status code.
