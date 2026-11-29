@@ -21,7 +21,9 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sync"
@@ -41,6 +43,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/http3config"
+	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/transportstat"
 	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
 )
 
@@ -101,6 +104,7 @@ func newDualTransport(
 		TLSClientConfig: tlsConfig,
 		ReadIdleTimeout: keepAliveInterval,
 		PingTimeout:     keepAliveTimeout,
+		DialTLSContext:  dialHTTP2TLS,
 	}
 
 	quicConfig, err := http3config.NewQUICConfig(http3Config, &quic.Config{
@@ -117,7 +121,7 @@ func newDualTransport(
 	}
 
 	return &dualTransport{
-		http2Transport: http2Transport,
+		http2Transport: transportstat.RoundTripper(http2Transport, &transportstat.ConsumerStreams),
 		http3Transport: http3Transport,
 		altSvcCache:    tri.NewAltSvcCache(),
 		probeTimeout:   defaultH3ProbeTimeout,
@@ -351,4 +355,18 @@ func (dt *dualTransport) nextCooldown(failures int) time.Duration {
 		}
 	}
 	return d
+}
+
+// dialHTTP2TLS dials a counted TLS connection and requires the peer to
+// negotiate HTTP/2, as the default HTTP/2 transport dialer does.
+func dialHTTP2TLS(ctx context.Context, network, addr string, tlsConfig *tls.Config) (net.Conn, error) {
+	conn, err := countedDialTLSContext(ctx, network, addr, tlsConfig)
+	if err != nil {
+		return nil, err
+	}
+	if p := conn.(*tls.Conn).ConnectionState().NegotiatedProtocol; p != http2.NextProtoTLS {
+		_ = conn.Close()
+		return nil, fmt.Errorf("http2: unexpected ALPN protocol %q; want %q", p, http2.NextProtoTLS)
+	}
+	return conn, nil
 }

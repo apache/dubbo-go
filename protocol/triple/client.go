@@ -46,6 +46,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/http3config"
+	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/transportstat"
 	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
 	"dubbo.apache.org/dubbo-go/v3/serialization"
 	dubbotls "dubbo.apache.org/dubbo-go/v3/tls"
@@ -230,6 +231,7 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		// trailers.
 		transport = &http.Transport{
 			TLSClientConfig: cfg,
+			DialContext:     countedDialContext,
 		}
 		cliOpts = append(cliOpts, tri.WithTriple())
 	case constant.CallHTTP2:
@@ -240,14 +242,12 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 				TLSClientConfig: cfg,
 				ReadIdleTimeout: keepAliveInterval,
 				PingTimeout:     keepAliveTimeout,
-				DialTLSContext: func(ctx context.Context, network, addr string, tlsConfig *tls.Config) (net.Conn, error) {
-					return (&tls.Dialer{Config: tlsConfig}).DialContext(ctx, network, addr)
-				},
+				DialTLSContext:  countedDialTLSContext,
 			}
 		} else {
 			transport = &http2.Transport{
 				DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-					return (&net.Dialer{}).DialContext(ctx, network, addr)
+					return countedDialContext(ctx, network, addr)
 				},
 				AllowHTTP:       true,
 				ReadIdleTimeout: keepAliveInterval,
@@ -298,6 +298,9 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		return nil, fmt.Errorf("unsupported http protocol: %s", callProtocol)
 	}
 
+	if callProtocol == constant.CallHTTP || callProtocol == constant.CallHTTP2 {
+		transport = transportstat.RoundTripper(transport, &transportstat.ConsumerStreams)
+	}
 	httpClient := &http.Client{
 		Transport: transport,
 	}
@@ -386,4 +389,29 @@ func resolveClientKeepAliveOptions(url *common.URL, tripleConf *global.TripleCon
 	}
 
 	return clientKeepAliveOpts, keepAliveInterval, keepAliveTimeout, nil
+}
+
+// countedDialContext dials a TCP connection counted as an open consumer
+// connection until it is closed.
+func countedDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	return transportstat.Conn(conn, &transportstat.ConsumerConnections), nil
+}
+
+// countedDialTLSContext dials a TLS connection whose TCP connection is counted
+// as an open consumer connection until it is closed.
+func countedDialTLSContext(ctx context.Context, network, addr string, tlsConfig *tls.Config) (net.Conn, error) {
+	conn, err := countedDialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	tlsConn := tls.Client(conn, tlsConfig)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return tlsConn, nil
 }
