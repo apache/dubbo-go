@@ -512,6 +512,11 @@ func (refOpts *ReferenceOptions) getURLMap() url.Values {
 	if tracing.Enable != nil && *tracing.Enable {
 		defaultReferenceFilter += fmt.Sprintf(",%s", constant.OTELClientTraceKey)
 	}
+	if usesAdaptiveLoadBalance(ref) {
+		// First, so it sees the invocation the load balance marked even when a
+		// later filter, such as generic, replaces it.
+		defaultReferenceFilter = constant.AdaptiveLoadBalanceConsumerFilterKey + "," + defaultReferenceFilter
+	}
 	urlMap.Set(constant.ReferenceFilterKey, commonCfg.MergeValue(ref.Filter, "", defaultReferenceFilter))
 
 	for _, v := range ref.MethodsConfig {
@@ -546,4 +551,18 @@ func (refOpts *ReferenceOptions) postProcessConfig(url *common.URL) {
 	for _, p := range extension.GetConfigPostProcessors() {
 		p.PostProcessReferenceConfig(url)
 	}
+}
+
+// usesAdaptiveLoadBalance reports whether the reference or one of its methods
+// balances with the adaptive load balance, which needs its consumer filter.
+func usesAdaptiveLoadBalance(ref *global.ReferenceConfig) bool {
+	if ref.Loadbalance == constant.LoadBalanceKeyAdaptive {
+		return true
+	}
+	for _, m := range ref.MethodsConfig {
+		if m != nil && m.LoadBalance == constant.LoadBalanceKeyAdaptive {
+			return true
+		}
+	}
+	return false
 }

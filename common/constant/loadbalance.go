@@ -23,6 +23,7 @@ const (
 	LoadBalanceKeyRandom                        = "random"
 	LoadBalanceKeyRoundRobin                    = "roundrobin"
 	LoadBalanceKeyP2C                           = "p2c"
+	LoadBalanceKeyAdaptive                      = "adaptive"
 	LoadBalanceKeyInterleavedWeightedRoundRobin = "interleavedweightedroundrobin"
 	LoadBalanceKeyAliasMethod                   = "aliasmethod"
 )
