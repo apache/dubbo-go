@@ -122,7 +122,9 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	body := &countedBody{ReadCloser: resp.Body, gauge: rt.gauge}
-	body.stop = context.AfterFunc(req.Context(), body.release)
+	// The callback may run before AfterFunc returns when the context is done.
+	stop := context.AfterFunc(req.Context(), body.release)
+	body.stop.Store(&stop)
 	resp.Body = body
 	return resp, nil
 }
@@ -138,7 +140,7 @@ type countedBody struct {
 	io.ReadCloser
 	gauge *Gauge
 	once  sync.Once
-	stop  func() bool
+	stop  atomic.Pointer[func() bool]
 }
 
 // Read ends the count at the end of the body or on a read error, for callers
@@ -159,8 +161,8 @@ func (b *countedBody) Close() error {
 func (b *countedBody) release() {
 	b.once.Do(func() {
 		b.gauge.n.Add(-1)
-		if b.stop != nil {
-			b.stop()
+		if stop := b.stop.Load(); stop != nil {
+			(*stop)()
 		}
 	})
 }

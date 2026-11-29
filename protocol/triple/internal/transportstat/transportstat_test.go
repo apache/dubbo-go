@@ -151,3 +151,18 @@ func TestRoundTripperEndsWithRequestContext(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 	assert.EqualValues(t, 0, g.Value())
 }
+
+func TestRoundTripperWithDoneRequestContext(t *testing.T) {
+	var g Gauge
+	rt := RoundTripper(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	}), &g)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resp, err := rt.RoundTrip(httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx))
+	require.NoError(t, err)
+	assert.Eventually(t, func() bool { return g.Value() == 0 }, time.Second, 5*time.Millisecond)
+	require.NoError(t, resp.Body.Close())
+	assert.EqualValues(t, 0, g.Value())
+}
