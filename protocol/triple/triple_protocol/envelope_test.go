@@ -21,8 +21,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"testing"
+	"time"
+)
+
+import (
+	"github.com/quic-go/quic-go/http3"
 )
 
 import (
@@ -113,4 +119,72 @@ func TestEnvelopeKeepsCodedErrorMidMessage(t *testing.T) {
 
 	w := envelopeWriter{writer: &midMessageErrorWriter{limit: 5, err: canceled}}
 	assert.Equal(t, CodeOf(w.write(&envelope{Data: bytes.NewBufferString("payload")})), CodeCanceled)
+}
+
+// failingReader returns data, then err.
+type failingReader struct {
+	data []byte
+	err  error
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// TestEnvelopeReadErrorAfterContextEnds covers a read cut off because the call
+// ended, such as a peer resetting the stream: it is reported with the
+// context's code, while the same failure on a live call keeps its code.
+func TestEnvelopeReadErrorAfterContextEnds(t *testing.T) {
+	t.Parallel()
+	reset := errors.New("stream error: stream ID 5; CANCEL")
+	prefix := make([]byte, 5)
+	binary.BigEndian.PutUint32(prefix[1:], 10)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+
+	body := append(append([]byte{}, prefix...), 1, 2)
+	peerCanceledH3 := &http3.Error{Remote: true, ErrorCode: http3.ErrCodeRequestCanceled}
+	localCanceledH3 := &http3.Error{ErrorCode: http3.ErrCodeRequestCanceled}
+
+	for _, test := range []struct {
+		name    string
+		ctx     context.Context
+		data    []byte
+		readMax int
+		err     error
+		want    Code
+	}{
+		{"prefix, live", context.Background(), nil, 0, reset, CodeInvalidArgument},
+		{"prefix, canceled", canceled, nil, 0, reset, CodeCanceled},
+		{"prefix, deadline", expired, nil, 0, reset, CodeDeadlineExceeded},
+		{"body, live", context.Background(), body, 0, reset, CodeUnknown},
+		{"body, canceled", canceled, body, 0, reset, CodeCanceled},
+		{"oversized body, canceled", canceled, body, 1, reset, CodeCanceled},
+		{"http3 request canceled by peer", context.Background(), nil, 0, peerCanceledH3, CodeCanceled},
+		{"http3 request canceled locally", context.Background(), nil, 0, localCanceledH3, CodeInvalidArgument},
+		// The client side leaves ctx unset and keeps its codes.
+		{"client, prefix", nil, nil, 0, reset, CodeInvalidArgument},
+		{"client, body", nil, body, 0, reset, CodeUnknown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			reader := envelopeReader{
+				ctx:          test.ctx,
+				reader:       &failingReader{data: test.data, err: test.err},
+				bufferPool:   newBufferPool(),
+				readMaxBytes: test.readMax,
+			}
+			err := reader.Read(&envelope{Data: &bytes.Buffer{}})
+			assert.Equal(t, CodeOf(err), test.want)
+			assert.ErrorIs(t, err, test.err)
+		})
+	}
 }
