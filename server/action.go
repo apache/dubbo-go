@@ -405,8 +405,10 @@ func (svcOpts *ServiceOptions) getUrlMap() url.Values {
 		filters = constant.DefaultServiceFilters
 	}
 	filters = extension.MergeFilterNames(filters, svcOpts.srvOpts.extensionFilterNames)
-	if svcOpts.adaptiveService {
-		filters += fmt.Sprintf(",%s", constant.AdaptiveServiceProviderFilterKey)
+	if svcOpts.Provider != nil && svcOpts.Provider.AdaptiveService {
+		// Merge rather than append: a service that already lists the filter
+		// must run it once, or each call would take two limiter slots.
+		filters = extension.MergeFilterNames(filters, []string{constant.AdaptiveServiceProviderFilterKey})
 	}
 	if metrics.Enable != nil && *metrics.Enable {
 		filters += fmt.Sprintf(",%s", constant.MetricsFilterKey)

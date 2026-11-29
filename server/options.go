@@ -677,7 +677,6 @@ type ServiceOptions struct {
 	cacheProtocol   base.Protocol
 	exportersLock   sync.Mutex
 	exporters       []base.Exporter
-	adaptiveService bool
 	// internal marks a framework service such as the health check, which is
 	// not an application RPC
 	internal bool

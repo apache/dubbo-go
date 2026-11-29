@@ -18,6 +18,7 @@
 package server
 
 import (
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -331,6 +332,32 @@ func TestGetUrlMapBasic(t *testing.T) {
 	assert.Equal(t, "60", urlMap.Get(constant.WarmupKey))
 	assert.Equal(t, "3", urlMap.Get(constant.RetriesKey))
 	assert.Equal(t, constant.JSONSerialization, urlMap.Get(constant.SerializationKey))
+}
+
+func TestGetUrlMapWithAdaptiveService(t *testing.T) {
+	newSvcOpts := func(adaptive bool) *ServiceOptions {
+		return &ServiceOptions{
+			Service:     &global.ServiceConfig{Interface: "com.example.Service", Params: map[string]string{}},
+			Provider:    &global.ProviderConfig{AdaptiveService: adaptive},
+			Application: &global.ApplicationConfig{},
+			srvOpts: &ServerOptions{
+				Metrics: &global.MetricsConfig{},
+				Otel:    &global.OtelConfig{TracingConfig: &global.OtelTraceConfig{}},
+			},
+		}
+	}
+
+	filters := strings.Split(newSvcOpts(true).getUrlMap().Get(constant.ServiceFilterKey), ",")
+	assert.Contains(t, filters, constant.AdaptiveServiceProviderFilterKey)
+
+	filters = strings.Split(newSvcOpts(false).getUrlMap().Get(constant.ServiceFilterKey), ",")
+	assert.NotContains(t, filters, constant.AdaptiveServiceProviderFilterKey)
+
+	// A service that already lists the filter keeps a single instance.
+	svcOpts := newSvcOpts(true)
+	svcOpts.Service.Filter = constant.AdaptiveServiceProviderFilterKey + ",echo"
+	assert.Equal(t, constant.AdaptiveServiceProviderFilterKey+",echo",
+		svcOpts.getUrlMap().Get(constant.ServiceFilterKey))
 }
 
 // Test getUrlMap with custom params
