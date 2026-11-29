@@ -139,3 +139,10 @@ func TestHTTP3DeprecatedAliases(t *testing.T) {
 	assert.True(t, opts.Triple.Http3.Enable)
 	assert.False(t, opts.Triple.Http3.Negotiation)
 }
+
+func TestWithStreamSendTimeout(t *testing.T) {
+	opts := NewOptions(WithStreamSendTimeout(5 * time.Second))
+	require.NotNil(t, opts.Triple)
+	assert.Equal(t, "5s", opts.Triple.StreamSendTimeout)
+	assert.Equal(t, "5s", opts.Triple.Clone().StreamSendTimeout)
+}

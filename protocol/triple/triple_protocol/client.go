@@ -73,6 +73,7 @@ func NewClient(httpClient HTTPClient, url string, options ...ClientOption) *Clie
 			BufferPool:            config.BufferPool,
 			ReadMaxBytes:          config.ReadMaxBytes,
 			SendMaxBytes:          config.SendMaxBytes,
+			StreamSendTimeout:     config.StreamSendTimeout,
 			GetURLMaxBytes:        config.GetURLMaxBytes,
 			UnaryFastPath:         config.UnaryFastPath,
 			WriteBuffering:        config.WriteBuffering,
@@ -249,6 +250,7 @@ type clientConfig struct {
 	BufferPool             *bufferPool
 	ReadMaxBytes           int
 	SendMaxBytes           int
+	StreamSendTimeout      time.Duration
 	GetURLMaxBytes         int
 	GetUseFallback         bool
 	IdempotencyLevel       IdempotencyLevel

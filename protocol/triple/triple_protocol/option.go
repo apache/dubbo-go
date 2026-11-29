@@ -155,9 +155,10 @@ func WithSendGzip() ClientOption {
 	return WithSendCompression(compressionGzip)
 }
 
-// WithTimeout configures the default timeout of client call including unary
-// and stream. If you want to specify the timeout of a specific request, please
-// use context.WithTimeout, then default timeout would be overridden.
+// WithTimeout configures the default timeout of unary calls; a deadline on the
+// call's context takes precedence. Streaming calls do not use it: a stream is
+// bounded by the deadline of the context it is started with, which covers the
+// whole stream.
 func WithTimeout(timeout time.Duration) ClientOption {
 	return &timeoutOption{Timeout: timeout}
 }
@@ -312,6 +313,19 @@ func WithReadMaxBytes(max int) Option {
 // handlers default to allowing any message size.
 func WithSendMaxBytes(max int) Option {
 	return &sendMaxBytesOption{Max: max}
+}
+
+// WithStreamSendTimeout bounds how long one Send on a stream may wait for the
+// peer to read. Clients apply it to the messages they send, handlers to their
+// responses. A Send that cannot hand its message to the transport within
+// timeout fails with CodeDeadlineExceeded and the stream is reset; a message
+// may have been partly written, so the stream cannot continue. Time between
+// Sends does not count.
+//
+// Zero or less, the default, lets Send wait for as long as the peer applies
+// backpressure.
+func WithStreamSendTimeout(timeout time.Duration) Option {
+	return &streamSendTimeoutOption{timeout: timeout}
 }
 
 // todo(DMwangnima): consider how to expose this functionality to users
@@ -480,6 +494,18 @@ func (o *sendMaxBytesOption) applyToClient(config *clientConfig) {
 
 func (o *sendMaxBytesOption) applyToHandler(config *handlerConfig) {
 	config.SendMaxBytes = o.Max
+}
+
+type streamSendTimeoutOption struct {
+	timeout time.Duration
+}
+
+func (o *streamSendTimeoutOption) applyToClient(config *clientConfig) {
+	config.StreamSendTimeout = o.timeout
+}
+
+func (o *streamSendTimeoutOption) applyToHandler(config *handlerConfig) {
+	config.StreamSendTimeout = o.timeout
 }
 
 type handlerOptionsOption struct {

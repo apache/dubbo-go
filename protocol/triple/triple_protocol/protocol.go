@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 )
 
 // The names of the Triple, gRPC, and gRPC-Web protocols (as exposed by
@@ -83,6 +84,7 @@ type protocolHandlerParams struct {
 	BufferPool                  *bufferPool
 	ReadMaxBytes                int
 	SendMaxBytes                int
+	StreamSendTimeout           time.Duration
 	RequireTripleProtocolHeader bool
 	IdempotencyLevel            IdempotencyLevel
 }
@@ -129,6 +131,7 @@ type protocolClientParams struct {
 	BufferPool            *bufferPool
 	ReadMaxBytes          int
 	SendMaxBytes          int
+	StreamSendTimeout     time.Duration
 	EnableGet             bool
 	GetURLMaxBytes        int
 	GetUseFallback        bool
