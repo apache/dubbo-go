@@ -163,13 +163,12 @@ func (s *Server) run(callProtocol string, tlsConf *tls.Config, epoch uint32) err
 }
 
 // ServerHTTP2Config returns the HTTP/2 keepalive settings of a Triple server
-// configured with tripleConf, or an error if its keepalive durations are
-// invalid. Like the client, the server pings a connection that has received
+// configured with tripleConf, or an error if its keepalive durations cannot be
+// parsed. Like the client, the server pings a connection that has received
 // nothing for KeepAliveInterval and closes it when no reply arrives within
 // KeepAliveTimeout, which cancels the handlers of a consumer that has gone
-// away without closing its connection. An interval of 0 disables the pings.
-// Both the h2c handler and the TLS server read these settings from
-// http.Server.
+// away without closing its connection. Both the h2c handler and the TLS
+// server read these settings from http.Server.
 func ServerHTTP2Config(tripleConf *global.TripleConfig) (*http.HTTP2Config, error) {
 	interval, timeout := constant.DefaultKeepAliveInterval, constant.DefaultKeepAliveTimeout
 	if tripleConf != nil {
@@ -180,13 +179,17 @@ func ServerHTTP2Config(tripleConf *global.TripleConfig) (*http.HTTP2Config, erro
 			timeout = tripleConf.KeepAliveTimeout
 		}
 	}
+	// The client passes the same fields to its HTTP/2 transport as they are,
+	// so the server accepts the same values with net/http's meaning: an
+	// interval of 0 or less disables the pings, and a timeout of 0 or less
+	// uses net/http's default of 15s.
 	sendPingTimeout, err := time.ParseDuration(interval)
-	if err != nil || sendPingTimeout < 0 {
-		return nil, fmt.Errorf("invalid triple keep-alive-interval %q: want a duration of 0 or more", interval)
+	if err != nil {
+		return nil, fmt.Errorf("invalid triple keep-alive-interval %q: %w", interval, err)
 	}
 	pingTimeout, err := time.ParseDuration(timeout)
-	if err != nil || pingTimeout < 0 || (sendPingTimeout > 0 && pingTimeout == 0) {
-		return nil, fmt.Errorf("invalid triple keep-alive-timeout %q: want a positive duration", timeout)
+	if err != nil {
+		return nil, fmt.Errorf("invalid triple keep-alive-timeout %q: %w", timeout, err)
 	}
 	return &http.HTTP2Config{SendPingTimeout: sendPingTimeout, PingTimeout: pingTimeout}, nil
 }

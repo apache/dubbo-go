@@ -48,24 +48,18 @@ func TestServerHTTP2Config(t *testing.T) {
 	require.Equal(t, 3*time.Second, conf.SendPingTimeout)
 	require.Equal(t, 4*time.Second, conf.PingTimeout)
 
-	// An interval of 0 disables the pings, whatever the timeout.
-	conf, err = ServerHTTP2Config(&global.TripleConfig{KeepAliveInterval: "0s", KeepAliveTimeout: "0s"})
+	// Values the client accepts are passed through with net/http's meaning:
+	// an interval of 0 or less disables the pings, a timeout of 0 or less
+	// uses net/http's default.
+	conf, err = ServerHTTP2Config(&global.TripleConfig{KeepAliveInterval: "-1s", KeepAliveTimeout: "0s"})
 	require.NoError(t, err)
-	require.Equal(t, time.Duration(0), conf.SendPingTimeout)
+	require.Equal(t, -time.Second, conf.SendPingTimeout)
+	require.Equal(t, time.Duration(0), conf.PingTimeout)
 
-	for _, invalid := range []struct {
-		conf  *global.TripleConfig
-		field string
-	}{
-		{&global.TripleConfig{KeepAliveInterval: "soon"}, "keep-alive-interval"},
-		{&global.TripleConfig{KeepAliveInterval: "-1s"}, "keep-alive-interval"},
-		{&global.TripleConfig{KeepAliveTimeout: "later"}, "keep-alive-timeout"},
-		{&global.TripleConfig{KeepAliveTimeout: "-1s"}, "keep-alive-timeout"},
-		{&global.TripleConfig{KeepAliveTimeout: "0s"}, "keep-alive-timeout"},
-	} {
-		_, err = ServerHTTP2Config(invalid.conf)
-		require.ErrorContains(t, err, invalid.field, "config %+v", invalid.conf)
-	}
+	_, err = ServerHTTP2Config(&global.TripleConfig{KeepAliveInterval: "soon"})
+	require.ErrorContains(t, err, "keep-alive-interval")
+	_, err = ServerHTTP2Config(&global.TripleConfig{KeepAliveTimeout: "later"})
+	require.ErrorContains(t, err, "keep-alive-timeout")
 }
 
 // TestServerClosesSilentHTTP2Connection connects a peer that answers the
