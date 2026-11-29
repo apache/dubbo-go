@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -256,5 +257,150 @@ func assertCloseReturnsPromptly(t *testing.T, done <-chan error, unblock func(),
 		}
 		t.Fatal(failure)
 		return nil
+	}
+}
+
+// TestServerStreamCloseBeforeFirstResponse verifies that Close returns at once
+// while the server has not sent anything, and that the server sees the call
+// canceled.
+func TestServerStreamCloseBeforeFirstResponse(t *testing.T) {
+	started := make(chan struct{})
+	ended := make(chan error, 1)
+	client := newCloseLifecyclePingClient(t, &pluggablePingServer{
+		countUp: func(ctx context.Context, req *triple.Request, stream *triple.ServerStream) error {
+			close(started)
+			<-ctx.Done()
+			ended <- ctx.Err()
+			return ctx.Err()
+		},
+	})
+
+	// Canceling ctx releases a Close that blocks, so a failure ends promptly.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := client.CountUp(ctx, triple.NewRequest(&pingv1.CountUpRequest{}))
+	assert.Nil(t, err)
+	select {
+	case <-started:
+	case <-time.After(closeTestTimeout):
+		t.Fatal("the server handler never started")
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- stream.Close()
+	}()
+	assert.Nil(t, assertCloseReturnsPromptly(t, done, cancel, "ServerStreamForClient.Close waited for the first response"))
+	select {
+	case err := <-ended:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(closeTestTimeout):
+		t.Fatal("the server handler was not canceled")
+	}
+}
+
+// TestBidiStreamCloseResponseBeforeFirstResponse verifies that CloseResponse
+// returns at once while the server has not sent anything, and that the server
+// sees the call canceled. The setup message must reach the server before
+// CloseResponse, so the test runs on the unbuffered write path.
+func TestBidiStreamCloseResponseBeforeFirstResponse(t *testing.T) {
+	received := make(chan struct{})
+	ended := make(chan error, 1)
+	client := newCloseLifecyclePingClient(t, &pluggablePingServer{
+		cumSum: func(ctx context.Context, stream *triple.BidiStream) error {
+			if err := stream.Receive(&pingv1.CumSumRequest{}); err != nil {
+				return err
+			}
+			close(received)
+			<-ctx.Done()
+			ended <- ctx.Err()
+			return ctx.Err()
+		},
+	}, triple.WithoutWriteBuffering())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := client.CumSum(ctx)
+	assert.Nil(t, err)
+	assert.Nil(t, stream.Send(&pingv1.CumSumRequest{Number: 1}))
+	select {
+	case <-received:
+	case <-time.After(closeTestTimeout):
+		t.Fatal("the server never received the setup message")
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- stream.CloseResponse()
+	}()
+	assert.Nil(t, assertCloseReturnsPromptly(t, done, cancel, "BidiStreamForClient.CloseResponse waited for the first response"))
+	select {
+	case err := <-ended:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(closeTestTimeout):
+		t.Fatal("the server handler was not canceled")
+	}
+}
+
+// TestBidiStreamCloseResponseWithoutSend verifies that CloseResponse on a bidi
+// stream that never sent anything returns instead of waiting for a response to
+// a request that was never made.
+func TestBidiStreamCloseResponseWithoutSend(t *testing.T) {
+	client := newCloseLifecyclePingClient(t, &pluggablePingServer{
+		cumSum: func(ctx context.Context, stream *triple.BidiStream) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+
+	stream, err := client.CumSum(context.Background())
+	assert.Nil(t, err)
+	done := make(chan error, 1)
+	go func() {
+		done <- stream.CloseResponse()
+	}()
+	// Nothing can release a CloseResponse that blocks here, so the failure is
+	// reported without waiting for it.
+	assert.Nil(t, assertCloseReturnsPromptly(t, done, nil, "BidiStreamForClient.CloseResponse waited on a stream that never sent"))
+}
+
+// TestBidiStreamCloseResponseWhileSendBlocked verifies that CloseResponse
+// returns while another goroutine's Send is blocked because the server does
+// not read the request, and that it releases that Send.
+func TestBidiStreamCloseResponseWhileSendBlocked(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.Handle(pingv1connect.NewPingServiceHandler(&pluggablePingServer{
+		cumSum: func(ctx context.Context, stream *triple.BidiStream) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}))
+	server := httptest.NewUnstartedServer(mux)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	client := triple.NewClient(server.Client(), server.URL+"/connect.ping.v1.PingService")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := client.CallBidiStream(ctx, "CumSum")
+	assert.Nil(t, err)
+	sent := make(chan error, 1)
+	go func() {
+		// Far more than the HTTP/2 flow-control window, so this Send blocks.
+		sent <- stream.Send(&pingv1.PingRequest{Text: strings.Repeat("x", 16<<20)})
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- stream.CloseResponse()
+	}()
+	assert.Nil(t, assertCloseReturnsPromptly(t, done, cancel, "BidiStreamForClient.CloseResponse waited for a blocked Send"))
+	select {
+	case err := <-sent:
+		assert.NotNil(t, err)
+	case <-time.After(closeTestTimeout):
+		t.Fatal("CloseResponse did not release the blocked Send")
 	}
 }

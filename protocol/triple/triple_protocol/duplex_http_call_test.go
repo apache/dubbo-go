@@ -191,6 +191,7 @@ func TestDuplexHTTPCallCloseReadDoesNotDrainResponseBody(t *testing.T) {
 	body := newBlockingReadCloser()
 	call := &duplexHTTPCall{
 		ctx:           context.Background(),
+		cancelRequest: func() {},
 		responseReady: make(chan struct{}),
 		response: &http.Response{
 			Body:    body,
@@ -263,4 +264,36 @@ func (b *blockingReadCloser) unblock() {
 	b.unblockOnce.Do(func() {
 		close(b.readUnblock)
 	})
+}
+
+// TestDuplexHTTPCallReleasesRequestContext verifies that the request context
+// derived for a call is released once the response ends or the request fails,
+// so calls that never close their read side do not keep it registered with a
+// long-lived parent.
+func TestDuplexHTTPCallReleasesRequestContext(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		do   func(*http.Request) (*http.Response, error)
+	}{
+		{"response ends", func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, ProtoMajor: 2}, nil
+		}},
+		{"request fails", func(*http.Request) (*http.Response, error) {
+			return nil, io.ErrUnexpectedEOF
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			call := newDuplexHTTPCall(t.Context(), &behaviorHTTPClient{do: test.do},
+				&url.URL{Scheme: "http", Host: "example.com"},
+				Spec{StreamType: StreamTypeServer, Procedure: "/triple.test.v1.RaceService/Sum"},
+				http.Header{})
+			call.SetValidateResponse(func(*http.Response) *Error { return nil })
+			assert.Nil(t, call.CloseWrite())
+			_, err := call.Read(make([]byte, 1))
+			assert.NotNil(t, err)
+			assert.NotNil(t, call.request.Context().Err(), assert.Sprintf("the request context is still live"))
+		})
+	}
 }
