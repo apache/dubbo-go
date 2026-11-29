@@ -18,8 +18,11 @@
 package iwrr
 
 import (
+	"encoding/binary"
+	"hash"
+	"hash/fnv"
+	"io"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 )
@@ -75,6 +78,10 @@ func (lb *interleavedWeightedRoundRobinBalance) Select(invokers []base.Invoker, 
 	}, invocation)
 }
 
+// schedulerKey stores a fixed-size 128-bit digest of the method and canonical
+// candidate identities so cached keys stay O(1) in memory regardless of cluster size.
+type schedulerKey [16]byte
+
 type viewKey struct {
 	firstURL     *common.URL
 	lastURL      *common.URL
@@ -88,7 +95,7 @@ type viewKey struct {
 type candidateView struct {
 	urls  []*common.URL
 	order []int
-	key   string
+	key   schedulerKey
 }
 
 func (view *candidateView) matches(invokers []base.Invoker) bool {
@@ -125,37 +132,33 @@ func viewFor(invokers []base.Invoker, method, actualMethod string) *candidateVie
 		order: make([]int, len(invokers)),
 	}
 	keys := make([]string, len(invokers))
-	const maxPartOverhead = 21 // Decimal length and separator.
-	size := len(method) + len(actualMethod) + (len(invokers)+2)*maxPartOverhead
 	for i, invoker := range invokers {
 		url := invoker.GetURL()
 		view.urls[i], view.order[i] = url, i
 		keys[i] = url.GetCacheInvokerMapKey()
-		size += len(keys[i])
 	}
 	slices.SortStableFunc(view.order, func(a, b int) int {
 		return strings.Compare(keys[a], keys[b])
 	})
-	var key strings.Builder
-	key.Grow(size)
-	appendKeyPart(&key, method)
-	appendKeyPart(&key, actualMethod)
+	hasher := fnv.New128a()
+	writeHashPart(hasher, method)
+	writeHashPart(hasher, actualMethod)
 	for _, i := range view.order {
-		appendKeyPart(&key, keys[i])
+		writeHashPart(hasher, keys[i])
 	}
-	view.key = key.String()
+	hasher.Sum(view.key[:0])
 	views.Add(hint, view)
 	return view
 }
 
-func appendKeyPart(key *strings.Builder, part string) {
-	var length [20]byte
-	key.Write(strconv.AppendInt(length[:0], int64(len(part)), 10))
-	key.WriteByte(':')
-	key.WriteString(part)
+func writeHashPart(hasher hash.Hash, part string) {
+	var length [8]byte
+	binary.LittleEndian.PutUint64(length[:], uint64(len(part)))
+	_, _ = hasher.Write(length[:])
+	_, _ = io.WriteString(hasher, part)
 }
 
-func schedulerFor(key string) *iwrrScheduler {
+func schedulerFor(key schedulerKey) *iwrrScheduler {
 	schedulersMu.Lock()
 	defer schedulersMu.Unlock()
 

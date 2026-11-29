@@ -29,6 +29,45 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 )
 
+const (
+	stackWeightsCap  = 64
+	maxPooledWeights = 4096
+)
+
+var weightSlicePool = sync.Pool{
+	New: func() any {
+		buf := make([]int64, 0, stackWeightsCap*2)
+		return &buf
+	},
+}
+
+func borrowWeights(count int, stackBuf *[stackWeightsCap]int64) ([]int64, *[]int64) {
+	if count <= len(stackBuf) {
+		return stackBuf[:count], nil
+	}
+	pooled := weightSlicePool.Get().(*[]int64)
+	if cap(*pooled) < count {
+		*pooled = make([]int64, count)
+	} else {
+		*pooled = (*pooled)[:count]
+	}
+	return *pooled, pooled
+}
+
+func releaseWeights(pooled *[]int64) {
+	if pooled == nil || cap(*pooled) > maxPooledWeights {
+		return
+	}
+	weightSlicePool.Put(pooled)
+}
+
+func computeWeights(dst []int64, invokerAt func(int) base.Invoker, invocation base.Invocation) {
+	now := time.Now().Unix()
+	for index := range dst {
+		dst[index] = loadbalance.GetWeightAt(invokerAt(index), invocation, now)
+	}
+}
+
 type iwrrEntry struct {
 	weight int64
 	index  int
@@ -79,7 +118,13 @@ type interleavedweightedRoundRobin struct {
 
 func NewInterleavedweightedRoundRobin(invokers []base.Invoker, invocation base.Invocation) *interleavedweightedRoundRobin {
 	picker := &interleavedweightedRoundRobin{invokers: slices.Clone(invokers)}
-	picker.scheduler.update(len(invokers), picker.invokerAt, invocation)
+	if len(invokers) > 0 {
+		var stackBuf [stackWeightsCap]int64
+		weights, pooled := borrowWeights(len(invokers), &stackBuf)
+		defer releaseWeights(pooled)
+		computeWeights(weights, picker.invokerAt, invocation)
+		picker.scheduler.syncWeights(weights)
+	}
 	return picker
 }
 
@@ -106,10 +151,17 @@ func (s *iwrrScheduler) pick(count int, invokerAt func(int) base.Invoker, invoca
 		return nil
 	}
 
+	// Compute effective weights outside the mutex so concurrent selections scale
+	// across cores and the critical section stays minimal.
+	var stackBuf [stackWeightsCap]int64
+	weights, pooled := borrowWeights(count, &stackBuf)
+	defer releaseWeights(pooled)
+	computeWeights(weights, invokerAt, invocation)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.update(count, invokerAt, invocation)
+	s.syncWeights(weights)
 	if s.current.empty() {
 		s.current, s.next = s.next, s.current
 	}
@@ -126,22 +178,16 @@ func (s *iwrrScheduler) pick(count int, invokerAt func(int) base.Invoker, invoca
 	return invokerAt(entry.index)
 }
 
-func (s *iwrrScheduler) update(count int, invokerAt func(int) base.Invoker, invocation base.Invocation) {
-	changed := len(s.weights) != count
-	if changed {
-		s.weights = make([]int64, count)
-		s.entries = make([]iwrrEntry, count)
+func (s *iwrrScheduler) syncWeights(weights []int64) {
+	if slices.Equal(s.weights, weights) {
+		return
 	}
-
-	now := time.Now().Unix()
-	for index := range s.weights {
-		weight := loadbalance.GetWeightAt(invokerAt(index), invocation, now)
-		changed = changed || s.weights[index] != weight
-		s.weights[index] = weight
+	if len(s.weights) != len(weights) {
+		s.weights = make([]int64, len(weights))
+		s.entries = make([]iwrrEntry, len(weights))
 	}
-	if changed {
-		s.reset()
-	}
+	copy(s.weights, weights)
+	s.reset()
 }
 
 func (s *iwrrScheduler) reset() {

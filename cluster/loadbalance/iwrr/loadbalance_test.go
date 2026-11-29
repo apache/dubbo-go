@@ -71,7 +71,7 @@ func testInvokers(t *testing.T, weights ...int) []base.Invoker {
 	t.Helper()
 	invokers := make([]base.Invoker, len(weights))
 	for i, weight := range weights {
-		url, err := common.NewURL(fmt.Sprintf("dubbo://192.168.1.%d:20000/org.apache.demo.HelloService?weight=%d", i+1, weight))
+		url, err := common.NewURL(fmt.Sprintf("dubbo://192.168.%d.%d:20000/org.apache.demo.HelloService?weight=%d", i/250+1, i%250+1, weight))
 		require.NoError(t, err)
 		invokers[i] = base.NewBaseInvoker(url)
 	}
@@ -190,6 +190,51 @@ func TestNewInterleavedWeightedRoundRobinPicker(t *testing.T) {
 		selected[picker.Pick(call)]++
 	}
 	assert.Equal(t, map[base.Invoker]int{first: 90, second: 10}, selected)
+}
+
+func TestIWrrLargeCandidatePoolAndFixedKey(t *testing.T) {
+	const count = 100
+	weights := make([]int, count)
+	for i := range count {
+		if i < 10 {
+			weights[i] = 300
+		} else {
+			weights[i] = 100
+		}
+	}
+	invokers := testInvokers(t, weights...)
+	reversed := slices.Clone(invokers)
+	slices.Reverse(reversed)
+
+	call := invocation.NewRPCInvocation(t.Name(), nil, nil)
+	viewA := viewFor(invokers, call.MethodName(), call.ActualMethodName())
+	viewB := viewFor(reversed, call.MethodName(), call.ActualMethodName())
+	assert.Len(t, viewA.key, 16)
+	assert.Equal(t, viewA.key, viewB.key)
+
+	// 10 * 3 + 90 * 1 = 120 selections per full cycle; exercises pooled weight slices (> stackWeightsCap).
+	const workers, picksPerWorker = 8, 15
+	results := make(chan base.Invoker, workers*picksPerWorker)
+	for range workers {
+		go func() {
+			for range picksPerWorker {
+				lb := extension.GetLoadbalance(constant.LoadBalanceKeyInterleavedWeightedRoundRobin)
+				results <- lb.Select(invokers, call)
+			}
+		}()
+	}
+
+	selected := make(map[base.Invoker]int, count)
+	for range workers * picksPerWorker {
+		selected[<-results]++
+	}
+	for i, inv := range invokers {
+		want := 1
+		if i < 10 {
+			want = 3
+		}
+		assert.Equal(t, want, selected[inv])
+	}
 }
 
 func TestIWrrConcurrentSelect(t *testing.T) {
