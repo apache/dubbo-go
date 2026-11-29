@@ -1,0 +1,145 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package triple_protocol
+
+import (
+	"crypto/tls"
+	"errors"
+	"net"
+	"testing"
+	"time"
+)
+
+import (
+	"github.com/stretchr/testify/require"
+
+	"golang.org/x/net/http2"
+)
+
+import (
+	"dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/global"
+)
+
+func TestServerHTTP2Config(t *testing.T) {
+	t.Parallel()
+	conf, err := ServerHTTP2Config(nil)
+	require.NoError(t, err)
+	require.Equal(t, 10*time.Second, conf.SendPingTimeout)
+	require.Equal(t, 20*time.Second, conf.PingTimeout)
+
+	conf, err = ServerHTTP2Config(&global.TripleConfig{KeepAliveInterval: "3s", KeepAliveTimeout: "4s"})
+	require.NoError(t, err)
+	require.Equal(t, 3*time.Second, conf.SendPingTimeout)
+	require.Equal(t, 4*time.Second, conf.PingTimeout)
+
+	// An interval of 0 disables the pings, whatever the timeout.
+	conf, err = ServerHTTP2Config(&global.TripleConfig{KeepAliveInterval: "0s", KeepAliveTimeout: "0s"})
+	require.NoError(t, err)
+	require.Equal(t, time.Duration(0), conf.SendPingTimeout)
+
+	for _, invalid := range []struct {
+		conf  *global.TripleConfig
+		field string
+	}{
+		{&global.TripleConfig{KeepAliveInterval: "soon"}, "keep-alive-interval"},
+		{&global.TripleConfig{KeepAliveInterval: "-1s"}, "keep-alive-interval"},
+		{&global.TripleConfig{KeepAliveTimeout: "later"}, "keep-alive-timeout"},
+		{&global.TripleConfig{KeepAliveTimeout: "-1s"}, "keep-alive-timeout"},
+		{&global.TripleConfig{KeepAliveTimeout: "0s"}, "keep-alive-timeout"},
+	} {
+		_, err = ServerHTTP2Config(invalid.conf)
+		require.ErrorContains(t, err, invalid.field, "config %+v", invalid.conf)
+	}
+}
+
+// TestServerClosesSilentHTTP2Connection connects a peer that answers the
+// server's first ping and then goes silent: the server must keep the
+// connection while the peer answers, and close it once a ping goes
+// unanswered, over cleartext HTTP/2 and over TLS.
+func TestServerClosesSilentHTTP2Connection(t *testing.T) {
+	cfg := &global.TripleConfig{KeepAliveInterval: "100ms", KeepAliveTimeout: "100ms"}
+	for _, test := range []struct {
+		name     string
+		protocol string
+		tls      bool
+	}{
+		{"h2c", constant.CallHTTP2, false},
+		{"tls", constant.CallHTTP2, true},
+		{"tls with http3", constant.CallHTTP2AndHTTP3, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var tlsConf *tls.Config
+			if test.tls {
+				tlsConf = newTestTLSConfig(t)
+			}
+			srv, errCh := startTestServer(t, test.protocol, cfg, tlsConf)
+			waitForTCPReady(t, srv.addr, 3*time.Second)
+			t.Cleanup(func() {
+				_ = srv.Stop()
+				_ = waitForServerExit(t, errCh, 5*time.Second)
+			})
+
+			var conn net.Conn
+			var err error
+			if test.tls {
+				conn, err = tls.Dial("tcp", srv.addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}) //nolint:gosec
+			} else {
+				conn, err = net.Dial("tcp", srv.addr)
+			}
+			require.NoError(t, err)
+			defer conn.Close()
+			_, err = conn.Write([]byte(http2.ClientPreface))
+			require.NoError(t, err)
+			framer := http2.NewFramer(conn, conn)
+			require.NoError(t, framer.WriteSettings())
+
+			// Answer SETTINGS and the first PING like a live peer: the
+			// connection must survive and be pinged again. Then stop
+			// answering: the server must close it.
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+			pings := 0
+			for {
+				frame, err := framer.ReadFrame()
+				if err != nil {
+					var netErr net.Error
+					if errors.As(err, &netErr) && netErr.Timeout() {
+						t.Fatal("the server kept a silent connection open")
+					}
+					break
+				}
+				switch f := frame.(type) {
+				case *http2.SettingsFrame:
+					if !f.IsAck() {
+						require.NoError(t, framer.WriteSettingsAck())
+					}
+				case *http2.PingFrame:
+					if f.IsAck() {
+						continue
+					}
+					pings++
+					if pings == 1 {
+						require.NoError(t, framer.WritePing(true, f.Data))
+					}
+				}
+			}
+			pinged := pings >= 2
+			require.True(t, pinged, "the server closed the connection without pinging it again after a reply")
+		})
+	}
+}

@@ -1261,3 +1261,18 @@ func extractUnexportedValue(field reflect.Value) (reflect.Value, bool) {
 	}
 	return reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem(), true
 }
+
+func TestResolveServerTransportRejectsInvalidKeepAlive(t *testing.T) {
+	for _, conf := range []*global.TripleConfig{
+		{KeepAliveInterval: "10sec"},
+		{KeepAliveInterval: "-1s"},
+		{KeepAliveTimeout: "0s"},
+	} {
+		url := common.NewURLWithOptions(
+			common.WithLocation("127.0.0.1:20000"),
+			common.WithAttribute(constant.TripleConfigKey, conf),
+		)
+		_, err := resolveServerTransport(url)
+		require.ErrorContains(t, err, "invalid triple keep-alive", "config %+v", conf)
+	}
+}
