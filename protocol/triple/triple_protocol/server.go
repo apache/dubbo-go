@@ -34,10 +34,8 @@ import (
 
 	"github.com/dubbogo/grpc-go"
 
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
-
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -67,8 +65,52 @@ type Server struct {
 	httpSrv            atomic.Pointer[http.Server]
 	http3Srv           atomic.Pointer[http3.Server]
 	stopCount          atomic.Uint32
+	stopping           atomic.Pointer[stopSignal]
 	tripleConfig       *global.TripleConfig // Configuration for the triple protocol
 	openapiIntegration *openapi.OpenAPIIntegration
+}
+
+// stopSignal is closed when the run of the server it belongs to starts
+// stopping.
+type stopSignal struct {
+	ch   chan struct{}
+	once sync.Once
+}
+
+func (sig *stopSignal) close() {
+	sig.once.Do(func() { close(sig.ch) })
+}
+
+type stoppingKey struct{}
+
+// ServerStopping returns a channel that is closed when the Triple server
+// serving the request starts to stop, and nil outside a Triple server request.
+// Long-lived handlers, such as health watches, end on it so that a graceful
+// stop can drain the server.
+func ServerStopping(ctx context.Context) <-chan struct{} {
+	ch, _ := ctx.Value(stoppingKey{}).(chan struct{})
+	return ch
+}
+
+// newStopSignal starts a run: requests served from now on observe its stop.
+func (s *Server) newStopSignal() *stopSignal {
+	sig := &stopSignal{ch: make(chan struct{})}
+	s.stopping.Store(sig)
+	return sig
+}
+
+func (sig *stopSignal) baseContext(net.Listener) context.Context {
+	return context.WithValue(context.Background(), stoppingKey{}, sig.ch)
+}
+
+func (sig *stopSignal) connContext(ctx context.Context, _ *quic.Conn) context.Context {
+	return context.WithValue(ctx, stoppingKey{}, sig.ch)
+}
+
+func (s *Server) signalStopping() {
+	if sig := s.stopping.Load(); sig != nil {
+		sig.close()
+	}
 }
 
 // registerHandler keeps the per-procedure HTTP router stable while replacing
@@ -199,11 +241,21 @@ func (s *Server) startHttp2(tlsConf *tls.Config, epoch uint32) error {
 	if err != nil {
 		return err
 	}
+	// net/http serves HTTP/2 over cleartext TCP (prior knowledge) itself, so
+	// Close and Shutdown also reach those connections; a hijacking h2c
+	// handler keeps them out of the server's reach.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(true)
+	protocols.SetUnencryptedHTTP2(true)
+	sig := s.newStopSignal()
 	s.httpSrv.Store(&http.Server{
-		Addr:      s.addr,
-		Handler:   h2c.NewHandler(transportstat.Handler(s.mux, &transportstat.ProviderStreams), &http2.Server{}),
-		TLSConfig: tlsConf,
-		HTTP2:     http2Conf,
+		Addr:        s.addr,
+		Handler:     transportstat.Handler(s.mux, &transportstat.ProviderStreams),
+		TLSConfig:   tlsConf,
+		Protocols:   protocols,
+		HTTP2:       http2Conf,
+		BaseContext: sig.baseContext,
 	})
 
 	// A Stop that landed after the entry checkpoint but before this server
@@ -253,9 +305,11 @@ func (s *Server) startHttp3(tlsConf *tls.Config, epoch uint32) error {
 		return err
 	}
 
+	sig := s.newStopSignal()
 	s.http3Srv.Store(&http3.Server{
-		Addr:    s.addr,
-		Handler: s.mux,
+		Addr:        s.addr,
+		Handler:     s.mux,
+		ConnContext: sig.connContext,
 		// Adapt and enhance a generic tls.Config object into a configuration
 		// specifically for HTTP/3 services.
 		// ref: https://quic-go.net/docs/http3/server/#setting-up-a-http3server
@@ -324,6 +378,7 @@ func (s *Server) startHttp2AndHttp3(tlsConf *tls.Config, epoch uint32) error {
 	defer udpConn.Close()
 
 	// Start HTTP/3 server first to get its configuration
+	sig := s.newStopSignal()
 	s.http3Srv.Store(&http3.Server{
 		Addr:       s.addr,
 		Handler:    s.mux,
@@ -331,7 +386,8 @@ func (s *Server) startHttp2AndHttp3(tlsConf *tls.Config, epoch uint32) error {
 		QUICConfig: quicConfig,
 		// quic-go logs some stream failures without checking for a nil
 		// logger, which would crash the process.
-		Logger: slog.Default(),
+		Logger:      slog.Default(),
+		ConnContext: sig.connContext,
 	})
 
 	// Create Alt-Svc handler wrapper for HTTP/2 server
@@ -343,10 +399,11 @@ func (s *Server) startHttp2AndHttp3(tlsConf *tls.Config, epoch uint32) error {
 
 	// Start HTTP/2 server with Alt-Svc handler wrapper
 	s.httpSrv.Store(&http.Server{
-		Addr:      s.addr,
-		Handler:   h2c.NewHandler(transportstat.Handler(altSvcHandler, &transportstat.ProviderStreams), &http2.Server{}),
-		TLSConfig: tlsConf,
-		HTTP2:     http2Conf,
+		Addr:        s.addr,
+		Handler:     transportstat.Handler(altSvcHandler, &transportstat.ProviderStreams),
+		TLSConfig:   tlsConf,
+		HTTP2:       http2Conf,
+		BaseContext: sig.baseContext,
 	})
 
 	// A Stop during the bind or store steps closed nothing; abort so the
@@ -391,6 +448,7 @@ func (s *Server) startHttp2AndHttp3(tlsConf *tls.Config, epoch uint32) error {
 func (s *Server) Stop() error {
 	// Record the stop first so an in-flight startup aborts at its checkpoint.
 	s.stopCount.Add(1)
+	s.signalStopping()
 
 	eg, _ := errgroup.WithContext(context.Background())
 
@@ -422,6 +480,7 @@ func (s *Server) Stop() error {
 func (s *Server) GracefulStop(ctx context.Context) error {
 	// Record the stop first so an in-flight startup aborts at its checkpoint.
 	s.stopCount.Add(1)
+	s.signalStopping()
 
 	eg, ctx := errgroup.WithContext(ctx)
 

@@ -818,7 +818,9 @@ func (s *Server) GracefulStop() {
 	defer cancel()
 
 	if err := s.triServer.GracefulStop(shutdownCtx); err != nil {
-		logger.Errorf("[Triple][Server] triple server shutdown failed, err=%v", err)
+		// Streams still open at the deadline would keep their connections.
+		logger.Errorf("[Triple][Server] triple server shutdown failed, closing the remaining connections, err=%v", err)
+		_ = s.triServer.Stop()
 	}
 	s.closeCodecs()
 }
