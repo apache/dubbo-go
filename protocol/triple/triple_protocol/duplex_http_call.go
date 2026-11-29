@@ -53,6 +53,8 @@ type duplexHTTPCall struct {
 	requestBodyWriter *io.PipeWriter
 
 	sendRequestOnce sync.Once
+	// stopCancelWatch stops the watch that resets the stream when ctx ends.
+	stopCancelWatch func() bool
 	responseReady   chan struct{}
 	request         *http.Request
 	response        *http.Response
@@ -96,7 +98,7 @@ func newDuplexHTTPCall(
 		Body:       pipeReader,
 		Host:       url.Host,
 	}).WithContext(ctx)
-	return &duplexHTTPCall{
+	d := &duplexHTTPCall{
 		ctx:               ctx,
 		httpClient:        httpClient,
 		streamType:        spec.StreamType,
@@ -105,6 +107,13 @@ func newDuplexHTTPCall(
 		request:           request,
 		responseReady:     make(chan struct{}),
 	}
+	// Go's HTTP/2 transport watches the request context only until the
+	// response headers arrive. After that, a request body that is still open,
+	// or request data waiting for flow control, keeps the stream alive when ctx
+	// ends, and the server never sees the cancellation. Fail the request body
+	// and release the response so the transport resets the stream.
+	d.stopCancelWatch = context.AfterFunc(ctx, d.abortOnContextEnd)
+	return d
 }
 
 // Write to the request body. Returns an error wrapping io.EOF after SetError
@@ -118,6 +127,10 @@ func (d *duplexHTTPCall) Write(data []byte) (int, error) {
 	// It's safe to write to this side of the pipe while net/http concurrently
 	// reads from the other side.
 	bytesWritten, err := d.requestBodyWriter.Write(data)
+	if err != nil && errors.Is(err, io.ErrClosedPipe) && d.ctx.Err() != nil {
+		// The write was cut off because ctx ended.
+		return bytesWritten, wrapIfContextError(d.ctx.Err())
+	}
 	if err != nil && errors.Is(err, io.ErrClosedPipe) {
 		// Signal that the stream is closed with the more-typical io.EOF instead of
 		// io.ErrClosedPipe. This makes it easier for protocol-specific wrappers to
@@ -198,11 +211,20 @@ func (d *duplexHTTPCall) Read(data []byte) (int, error) {
 		return 0, fmt.Errorf("nil response from %v", d.request.URL)
 	}
 	n, err := d.response.Body.Read(data)
+	if err != nil {
+		// The response has ended or failed; the stream no longer needs the
+		// watch.
+		d.stopWatchingCancel()
+		if ctxErr := d.ctx.Err(); ctxErr != nil && !errors.Is(err, io.EOF) {
+			return n, wrapIfContextError(ctxErr)
+		}
+	}
 	return n, wrapIfRSTError(err)
 }
 
 func (d *duplexHTTPCall) CloseRead() error {
 	d.BlockUntilResponseReady()
+	d.stopWatchingCancel()
 	if d.response == nil {
 		return nil
 	}
@@ -255,6 +277,8 @@ func (d *duplexHTTPCall) SetError(err error) {
 	// so we want to scope errMu's usage narrowly and avoid defer.
 	d.errMu.Unlock()
 
+	d.stopWatchingCancel()
+
 	// We've already hit an error, so we should stop writing to the request body.
 	// It's safe to call Close more than once and/or concurrently (calls after
 	// the first are no-ops), so it's okay for us to call this even though
@@ -273,6 +297,30 @@ func (d *duplexHTTPCall) SetValidateResponse(validate func(*http.Response) *Erro
 
 func (d *duplexHTTPCall) BlockUntilResponseReady() {
 	<-d.responseReady
+}
+
+// stopWatchingCancel is called once the stream has ended or the response is
+// released; the stream then no longer needs the watch.
+func (d *duplexHTTPCall) stopWatchingCancel() {
+	if d.stopCancelWatch != nil {
+		d.stopCancelWatch()
+	}
+}
+
+// abortOnContextEnd resets the stream once ctx has ended. Releasing the
+// response makes Go's HTTP/2 transport reset the stream, even while it waits
+// for flow control, and close the request body. Failing the request body as
+// well wakes a blocked writer on transports that do not close it. Before the
+// response arrives the transport watches ctx itself.
+func (d *duplexHTTPCall) abortOnContextEnd() {
+	_ = d.requestBodyWriter.CloseWithError(wrapIfContextError(d.ctx.Err()))
+	select {
+	case <-d.responseReady:
+		if d.response != nil {
+			_ = d.response.Body.Close()
+		}
+	default:
+	}
 }
 
 func (d *duplexHTTPCall) ensureRequestMade() {
@@ -303,6 +351,11 @@ func (d *duplexHTTPCall) makeRequest() {
 		return
 	}
 	d.response = response
+	if d.ctx.Err() != nil {
+		// ctx ended while the response was arriving, before the watch could
+		// see it.
+		_ = response.Body.Close()
+	}
 	if err := d.validateResponse(response); err != nil {
 		d.SetError(err)
 		return

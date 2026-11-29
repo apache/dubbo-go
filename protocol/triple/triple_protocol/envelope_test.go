@@ -19,6 +19,7 @@ package triple_protocol
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"testing"
@@ -76,4 +77,40 @@ func (b byteByByteReader) Read(data []byte) (int, error) {
 	}
 	data[0] = next
 	return 1, nil
+}
+
+// midMessageErrorReader returns err once the data before it has been read.
+type midMessageErrorReader struct{ err error }
+
+func (r midMessageErrorReader) Read([]byte) (int, error) { return 0, r.err }
+
+// midMessageErrorWriter accepts limit bytes, then fails every write with err.
+type midMessageErrorWriter struct {
+	limit int
+	err   error
+}
+
+func (w *midMessageErrorWriter) Write(p []byte) (int, error) {
+	if len(p) > w.limit {
+		n := w.limit
+		w.limit = 0
+		return n, w.err
+	}
+	w.limit -= len(p)
+	return len(p), nil
+}
+
+// TestEnvelopeKeepsCodedErrorMidMessage covers a call whose context ends while
+// a message is half read or half written: its code must survive.
+func TestEnvelopeKeepsCodedErrorMidMessage(t *testing.T) {
+	t.Parallel()
+	canceled := NewError(CodeCanceled, context.Canceled)
+
+	prefix := [5]byte{}
+	binary.BigEndian.PutUint32(prefix[1:5], 10)
+	rdr := envelopeReader{reader: io.MultiReader(bytes.NewReader(append(prefix[:], 1, 2, 3)), midMessageErrorReader{err: canceled})}
+	assert.Equal(t, CodeOf(rdr.Read(&envelope{Data: &bytes.Buffer{}})), CodeCanceled)
+
+	w := envelopeWriter{writer: &midMessageErrorWriter{limit: 5, err: canceled}}
+	assert.Equal(t, CodeOf(w.write(&envelope{Data: bytes.NewBufferString("payload")})), CodeCanceled)
 }
