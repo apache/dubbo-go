@@ -299,6 +299,23 @@ ends the same way.
 A provider's streaming handler runs inside the filter chain until the stream
 ends, so the provider already records the whole stream.
 
+When a streaming call ends, its client span and the provider's server span
+also record how many messages the stream carried and how soon the first
+response came, as span attributes:
+
+| Attribute | Meaning |
+| --- | --- |
+| `dubbo.stream.request_messages` | messages sent from the consumer to the provider |
+| `dubbo.stream.response_messages` | messages sent from the provider to the consumer |
+| `dubbo.stream.time_to_first_response` | seconds from the start of the span to the first response message; absent if there was none |
+
+These are attributes rather than per-message span events: the OpenTelemetry
+semantic conventions deprecated the RPC `message` event in v1.40.0, and span
+events are bounded by the SDK event limit (128 by default), which drops the
+earliest events of a long stream. The provider sends the response of a client
+streaming call after its method returns, so its server span counts no
+response. Unary calls carry none of these attributes.
+
 ## Verification
 
 Default focused tests (no external services):
