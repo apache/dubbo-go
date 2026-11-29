@@ -328,9 +328,11 @@ func TestClientStreamForClientReadsGRPCTrailerAfterBufferedEOF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create stream: %v", err)
 	}
+	// The server may close the request body before Send writes to it; Send
+	// then reports io.EOF and the server's status comes from CloseAndReceive.
 	err = stream.Send(&pingv1.SumRequest{Number: 1})
-	if err != nil {
-		t.Fatalf("buffer request: %v", err)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("send request: %v", err)
 	}
 
 	err = stream.CloseAndReceive(NewResponse(&pingv1.SumResponse{}))
