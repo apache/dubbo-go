@@ -120,7 +120,9 @@ func (f *executeLimitFilter) Invoke(ctx context.Context, invoker base.Invoker, i
 		// Fail the call with an error that names the configuration, as Dubbo Java
 		// does when it cannot parse the limit, instead of an empty result. The
 		// error goes to the consumer, so it leaves out the configured value, which
-		// the log line above keeps.
+		// the log line above keeps. It is a plain error, reported over Triple as
+		// Unknown like Java's NumberFormatException, so a configuration error stays
+		// apart from a rejection by the limit, which is Unavailable.
 		return &result.RPCResult{
 			Err: fmt.Errorf("the configuration of execute.limit is invalid, target=%s", limitTarget),
 		}

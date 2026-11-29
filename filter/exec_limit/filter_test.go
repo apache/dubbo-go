@@ -34,6 +34,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
+	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
 )
 
 func TestFilterInvokeIgnored(t *testing.T) {
@@ -86,6 +87,10 @@ func TestFilterInvokeConfigureError(t *testing.T) {
 
 			require.Error(t, res.Error())
 			assert.Equal(t, "the configuration of execute.limit is invalid, target="+tc.target, res.Error().Error())
+			// A configuration error is reported as Unknown, as Dubbo Java's
+			// NumberFormatException is over Triple, which keeps it apart from a
+			// rejection by the limit (Unavailable).
+			assert.Equal(t, tri.CodeUnknown, tri.CodeOf(res.Error()))
 			assert.NotContains(t, res.Error().Error(), "13a", "the configured value stays out of the consumer error")
 			assert.Zero(t, invoker.calls)
 		})
