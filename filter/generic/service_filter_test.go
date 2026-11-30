@@ -674,3 +674,17 @@ func TestServiceFilter_InvokeVariadic(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceFilterOnResponsePreservesError(t *testing.T) {
+	for _, mode := range []string{"true", "gson", "bean", "protobuf-json", "unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			inv := invocation.NewRPCInvocation(constant.Generic, nil, map[string]any{constant.GenericKey: mode})
+			remote := &hessian.GenericException{ExceptionClass: "com.example.UserNotFoundException", ExceptionMessage: "用户不存在"}
+			// A non-nil result must not cause generalization to replace the error.
+			rpcResult := &result.RPCResult{Err: remote, Rest: make(chan int)}
+			response := (&genericServiceFilter{}).OnResponse(context.Background(), rpcResult, nil, inv)
+			require.Same(t, rpcResult, response)
+			require.Same(t, remote, response.Error())
+		})
+	}
+}
