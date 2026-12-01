@@ -21,7 +21,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -29,6 +28,7 @@ import (
 
 import (
 	hessian "github.com/apache/dubbo-go-hessian2"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,7 +54,7 @@ func TestGenericExceptionPublicAlias(t *testing.T) {
 	require.Equal(t, "com.example.UserNotFoundException", business.ExceptionClass)
 	require.Equal(t, "用户不存在", business.ExceptionMessage)
 	var decoding *generic.ResultDecodingError
-	require.False(t, errors.As(err, &decoding))
+	require.NotErrorAs(t, err, &decoding)
 }
 
 func TestInvokeWithTypeDistinguishesResultDecoding(t *testing.T) {
@@ -68,10 +68,10 @@ func TestInvokeWithTypeDistinguishesResultDecoding(t *testing.T) {
 	var decoding *generic.ResultDecodingError
 	require.ErrorAs(t, fmt.Errorf("admin: %w", err), &decoding)
 	require.Equal(t, reflect.TypeOf(reply), decoding.TargetType)
-	require.NotNil(t, decoding.Unwrap())
+	require.Error(t, decoding.Unwrap())
 	require.ErrorIs(t, err, decoding.Err)
 	var business *generic.GenericException
-	require.False(t, errors.As(err, &business))
+	require.NotErrorAs(t, err, &business)
 }
 
 func TestInvokeWithTypePreservesTimeout(t *testing.T) {
@@ -83,9 +83,9 @@ func TestInvokeWithTypePreservesTimeout(t *testing.T) {
 	err := service.InvokeWithType(context.Background(), "getUser", nil, nil, &reply)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	var business *generic.GenericException
-	require.False(t, errors.As(err, &business))
+	require.NotErrorAs(t, err, &business)
 	var decoding *generic.ResultDecodingError
-	require.False(t, errors.As(err, &decoding))
+	require.NotErrorAs(t, err, &decoding)
 }
 
 func TestGenericExceptionHessianCodecRoundTrip(t *testing.T) {
