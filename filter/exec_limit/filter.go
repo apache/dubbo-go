@@ -44,6 +44,7 @@ package exec_limit
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -60,6 +61,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/filter"
 	_ "dubbo.apache.org/dubbo-go/v3/filter/handler"
+	dubboLogger "dubbo.apache.org/dubbo-go/v3/logger"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
 )
@@ -112,8 +114,18 @@ func (f *executeLimitFilter) Invoke(ctx context.Context, invoker base.Invoker, i
 
 	limitRate, err := strconv.ParseInt(limitRateConfig, 0, 0)
 	if err != nil {
-		logger.Errorf("[Filter][ExecLimit] the configuration of execute.limit is invalid, limitRateConfig=%s", limitRateConfig)
-		return &result.RPCResult{}
+		spanErr := fmt.Errorf("[Filter][ExecLimit] the configuration of execute.limit is invalid, target=%s", limitTarget)
+		logger.CtxErrorf(dubboLogger.WithSpanError(ctx, spanErr),
+			"[Filter][ExecLimit] the configuration of execute.limit is invalid, limitRateConfig=%s", limitRateConfig)
+		// Fail the call with an error that names the configuration, as Dubbo Java
+		// does when it cannot parse the limit, instead of an empty result. The
+		// error goes to the consumer, so it leaves out the configured value, which
+		// the log line above keeps. It is a plain error, reported over Triple as
+		// Unknown like Java's NumberFormatException, so a configuration error stays
+		// apart from a rejection by the limit, which is Unavailable.
+		return &result.RPCResult{
+			Err: fmt.Errorf("the configuration of execute.limit is invalid, target=%s", limitTarget),
+		}
 	}
 
 	if limitRate < 0 {
@@ -127,12 +139,15 @@ func (f *executeLimitFilter) Invoke(ctx context.Context, invoker base.Invoker, i
 	concurrentCount := state.(*ExecuteState).increase()
 	defer state.(*ExecuteState).decrease()
 	if concurrentCount > limitRate {
-		logger.Errorf("[Filter][ExecLimit] the invocation was rejected due to over the execute limitation, url=%s", ivkURL.String())
+		// The URL can hold credentials, so the span gets the limit target only.
+		spanErr := fmt.Errorf("[Filter][ExecLimit] the invocation was rejected due to over the execute limitation, target=%s", limitTarget)
+		logger.CtxErrorf(dubboLogger.WithSpanError(ctx, spanErr),
+			"[Filter][ExecLimit] the invocation was rejected due to over the execute limitation, url=%s", ivkURL.String())
 		rejectedHandlerConfig := ivkURL.GetParam(methodConfigPrefix+constant.ExecuteRejectedExecutionHandlerKey,
 			ivkURL.GetParam(constant.ExecuteRejectedExecutionHandlerKey, constant.DefaultKey))
 		rejectedExecutionHandler, err := extension.GetRejectedExecutionHandler(rejectedHandlerConfig)
 		if err != nil {
-			logger.Warnf("[Filter][ExecLimit] get rejected execution handler failed, err=%v", err)
+			logger.CtxWarnf(ctx, "[Filter][ExecLimit] get rejected execution handler failed, err=%v", err)
 		} else {
 			return rejectedExecutionHandler.RejectedExecution(ivkURL, invocation)
 		}

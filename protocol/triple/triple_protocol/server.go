@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"sync"
@@ -211,6 +212,9 @@ func (s *Server) startHttp3(tlsConf *tls.Config, epoch uint32) error {
 		// ref: https://quic-go.net/docs/http3/server/#setting-up-a-http3server
 		TLSConfig:  http3.ConfigureTLSConfig(tlsConf),
 		QUICConfig: quicConfig,
+		// quic-go logs some stream failures without checking for a nil
+		// logger, which would crash the process.
+		Logger: slog.Default(),
 	})
 
 	// A Stop that landed after the entry checkpoint but before this server
@@ -272,6 +276,9 @@ func (s *Server) startHttp2AndHttp3(tlsConf *tls.Config, epoch uint32) error {
 		Handler:    s.mux,
 		TLSConfig:  http3.ConfigureTLSConfig(tlsConf),
 		QUICConfig: quicConfig,
+		// quic-go logs some stream failures without checking for a nil
+		// logger, which would crash the process.
+		Logger: slog.Default(),
 	})
 
 	// Create Alt-Svc handler wrapper for HTTP/2 server
