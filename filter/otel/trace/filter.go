@@ -19,6 +19,8 @@ package trace
 
 import (
 	"context"
+	"sync/atomic"
+	"time"
 )
 
 import (
@@ -106,6 +108,12 @@ func (f *otelServerFilter) Invoke(ctx context.Context, invoker base.Invoker, inv
 	)
 	defer span.End()
 
+	if relay := base.ServerStreamMessagesOf(ctx); relay != nil {
+		if messages := newStreamMessages(span, false); messages != nil && relay.Observe(messages.observe) {
+			// Deferred after span.End, so it runs first, also on a panic.
+			defer messages.setAttributes(span)
+		}
+	}
 	res := invoker.Invoke(ctx, invocation)
 
 	if res.Error() != nil {
@@ -156,12 +164,18 @@ func (f *otelClientFilter) Invoke(ctx context.Context, invoker base.Invoker, inv
 
 // invokeStream ends the span of an open stream when the stream ends.
 func (f *otelClientFilter) invokeStream(ctx context.Context, span trace.Span, invoker base.Invoker, invocation base.Invocation) result.Result {
+	messages := newStreamMessages(span, true)
 	ctx, streamClaimed := base.WatchStream(ctx, invocation, func(err error) {
+		messages.setAttributes(span)
 		setClientSpanStatus(span, err)
 		span.End()
 	})
+	if messages != nil {
+		ctx = base.ObserveStreamMessages(ctx, invocation, messages.observe)
+	}
 	defer func() {
 		if !streamClaimed() {
+			messages.setAttributes(span)
 			span.End()
 		}
 	}()
@@ -190,5 +204,50 @@ func setClientSpanStatus(span trace.Span, err error) {
 		recordSpanError(span, err, errorType(err))
 	} else {
 		span.SetStatus(codes.Ok, codes.Ok.String())
+	}
+}
+
+// streamMessages counts the messages of one stream for its span: requests go
+// from the consumer to the provider and responses back.
+type streamMessages struct {
+	start     time.Time
+	consumer  bool
+	requests  atomic.Int64
+	responses atomic.Int64
+	// firstResponse is the time from start to the first response.
+	firstResponse atomic.Int64
+}
+
+// newStreamMessages returns the counter of the stream that span covers on the
+// consumer or the provider side, or nil if span is not recorded.
+func newStreamMessages(span trace.Span, consumer bool) *streamMessages {
+	if !span.IsRecording() {
+		return nil
+	}
+	return &streamMessages{start: time.Now(), consumer: consumer}
+}
+
+func (m *streamMessages) observe(sent bool) {
+	if sent == m.consumer {
+		m.requests.Add(1)
+		return
+	}
+	if m.responses.Add(1) == 1 {
+		m.firstResponse.Store(int64(time.Since(m.start)))
+	}
+}
+
+// setAttributes records the message counts and the time to the first response
+// on span. A nil counter records nothing.
+func (m *streamMessages) setAttributes(span trace.Span) {
+	if m == nil {
+		return
+	}
+	span.SetAttributes(
+		attribute.Int64(constant.DubboStreamRequestMessagesKey, m.requests.Load()),
+		attribute.Int64(constant.DubboStreamResponseMessagesKey, m.responses.Load()),
+	)
+	if first := m.firstResponse.Load(); first > 0 {
+		span.SetAttributes(attribute.Float64(constant.DubboStreamTimeToFirstResponseKey, time.Duration(first).Seconds()))
 	}
 }

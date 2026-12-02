@@ -423,6 +423,8 @@ func resolveHandlerOptions(url *common.URL) ([]tri.HandlerOption, error) {
 	}
 	handlerOpts = append(handlerOpts, tri.WithCompressMinBytes(effectiveMinBytes))
 	handlerOpts = append(handlerOpts, codecOpts...)
+	// Relay the messages of each served stream to the provider filters.
+	handlerOpts = append(handlerOpts, tri.WithInterceptors(streamMessageInterceptor{}))
 	return handlerOpts, nil
 }
 
