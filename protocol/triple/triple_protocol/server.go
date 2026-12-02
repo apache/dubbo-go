@@ -46,6 +46,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/http3config"
+	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/transportstat"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/openapi"
 	"dubbo.apache.org/dubbo-go/v3/serialization"
 )
@@ -163,7 +164,7 @@ func (s *Server) run(callProtocol string, tlsConf *tls.Config, epoch uint32) err
 func (s *Server) startHttp2(tlsConf *tls.Config, epoch uint32) error {
 	s.httpSrv.Store(&http.Server{
 		Addr:      s.addr,
-		Handler:   h2c.NewHandler(s.mux, &http2.Server{}),
+		Handler:   h2c.NewHandler(transportstat.Handler(s.mux, &transportstat.ProviderStreams), &http2.Server{}),
 		TLSConfig: tlsConf,
 	})
 
@@ -173,15 +174,25 @@ func (s *Server) startHttp2(tlsConf *tls.Config, epoch uint32) error {
 		return nil
 	}
 
+	ln, err := netListen("tcp", s.addr)
+	if err != nil {
+		return err
+	}
+	// ServeTLS returns without closing the listener when the TLS setup fails,
+	// and a Stop during the bind closed nothing.
+	defer ln.Close()
+	if s.stopCount.Load() != epoch {
+		return nil
+	}
+	ln = transportstat.Listener(ln, &transportstat.ProviderConnections)
+
 	logger.Debugf("[Triple][Server] triple HTTP/2 Server starting on %v", s.addr)
 
 	srv := s.httpSrv.Load()
-
-	var err error
 	if tlsConf != nil {
-		err = srv.ListenAndServeTLS("", "")
+		err = srv.ServeTLS(ln, "", "")
 	} else {
-		err = srv.ListenAndServe()
+		err = srv.Serve(ln)
 	}
 	if err != nil && err != http.ErrServerClosed {
 		return err
@@ -291,7 +302,7 @@ func (s *Server) startHttp2AndHttp3(tlsConf *tls.Config, epoch uint32) error {
 	// Start HTTP/2 server with Alt-Svc handler wrapper
 	s.httpSrv.Store(&http.Server{
 		Addr:      s.addr,
-		Handler:   h2c.NewHandler(altSvcHandler, &http2.Server{}),
+		Handler:   h2c.NewHandler(transportstat.Handler(altSvcHandler, &transportstat.ProviderStreams), &http2.Server{}),
 		TLSConfig: tlsConf,
 	})
 
@@ -308,7 +319,8 @@ func (s *Server) startHttp2AndHttp3(tlsConf *tls.Config, epoch uint32) error {
 
 	// Start HTTP/2 server in a goroutine
 	eg.Go(func() error {
-		if err := s.httpSrv.Load().ServeTLS(tcpLn, "", ""); err != nil && err != http.ErrServerClosed {
+		ln := transportstat.Listener(tcpLn, &transportstat.ProviderConnections)
+		if err := s.httpSrv.Load().ServeTLS(ln, "", ""); err != nil && err != http.ErrServerClosed {
 			// Close the HTTP/3 server so its Serve call returns and
 			// eg.Wait does not block on the still-listening UDP socket.
 			_ = s.http3Srv.Load().Close()
