@@ -134,7 +134,7 @@ func realizeResult(data any, targetType reflect.Type, g generalizer.Generalizer)
 
 	realized, err := g.Realize(data, targetType)
 	if err != nil {
-		return nil, fmt.Errorf("failed to deserialize result to %s: %v", targetType.String(), err)
+		return nil, &ResultDecodingError{TargetType: targetType, Err: err}
 	}
 
 	return realized, nil

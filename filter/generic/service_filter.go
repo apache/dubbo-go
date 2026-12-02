@@ -423,6 +423,11 @@ func (f *genericServiceFilter) OnResponse(_ context.Context, result result.Resul
 		return result
 	}
 
+	// Preserve remote errors before selecting a mode or generalizing the result.
+	if result.Error() != nil {
+		return result
+	}
+
 	_, g, err := resolveGenericInvocationGeneralizer(inv)
 	if err != nil {
 		result.SetError(err)
