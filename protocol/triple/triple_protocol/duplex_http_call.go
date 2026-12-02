@@ -209,9 +209,6 @@ func (d *duplexHTTPCall) CloseRead() error {
 	// Do not read the response body here. CloseRead must return even when the
 	// peer leaves a streaming response open; callers that need trailers should
 	// read to EOF before closing.
-	if ExtractFromOutgoingContext(d.ctx) != nil {
-		newIncomingContext(d.ctx, d.ResponseTrailer())
-	}
 	return wrapIfRSTError(d.response.Body.Close())
 }
 
