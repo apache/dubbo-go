@@ -167,11 +167,11 @@ func TestRpcServerHandlerBindRequestContext(t *testing.T) {
 
 	h.releaseSession(session)
 	cancel = h.bindRequestContext(session, invoc)
-	assert.ErrorIs(t, invoc.Context().Err(), context.Canceled)
+	require.ErrorIs(t, invoc.Context().Err(), context.Canceled)
 	cancel()
 
 	session.Close()
 	cancel = h.bindRequestContext(session, invoc)
-	assert.ErrorIs(t, invoc.Context().Err(), context.Canceled)
+	require.ErrorIs(t, invoc.Context().Err(), context.Canceled)
 	cancel()
 }
