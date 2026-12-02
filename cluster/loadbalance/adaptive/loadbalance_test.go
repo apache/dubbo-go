@@ -177,6 +177,36 @@ func TestOnlySentAttemptsAreCounted(t *testing.T) {
 	assert.EqualValues(t, 1, s.successes)
 }
 
+func TestIdleStatsAreDropped(t *testing.T) {
+	registry.Clear()
+	t.Cleanup(registry.Clear)
+	realNow, base := nowMillis, nowMillis()
+	t.Cleanup(func() { nowMillis = realNow })
+	now := base
+	nowMillis = func() int64 { return now }
+	lastSweep.Store(0)
+
+	gone, busy := newInvoker(t, "10.0.1.1"), newInvoker(t, "10.0.1.2")
+	done := statsOf(gone.GetURL())
+	done.picked(now)
+	done.succeeded(nil)
+	inFlight := statsOf(busy.GetURL())
+	inFlight.picked(now)
+
+	// A sweep runs at most once per TTL.
+	now = base + idleStatsTTL.Milliseconds()/2
+	statsOf(newInvoker(t, "10.0.1.3").GetURL())
+	_, ok := registry.Load(statsKey(gone.GetURL()))
+	require.True(t, ok)
+
+	now = base + idleStatsTTL.Milliseconds() + 1
+	statsOf(newInvoker(t, "10.0.1.4").GetURL())
+	_, ok = registry.Load(statsKey(gone.GetURL()))
+	assert.False(t, ok)
+	// The call in flight is still recorded on the stats it was picked with.
+	assert.Same(t, inFlight, statsOf(busy.GetURL()))
+}
+
 func TestLatencyShiftMasksLikeJava(t *testing.T) {
 	s := &stats{pickTime: 66, currentProviderTime: 1, currentTime: 2, lastLatency: 8}
 	// multiple = (66 - 2) / 1 + 1 = 65, and Java shifts by 65 & 63 = 1.

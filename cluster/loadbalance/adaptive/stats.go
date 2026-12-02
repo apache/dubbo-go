@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -51,6 +52,15 @@ type stats struct {
 
 var registry sync.Map // stats key -> *stats
 
+// idleStatsTTL is how long a provider stays tracked after its last pick once
+// no call to it is in flight. Provider addresses that rotate away during
+// rollouts are dropped after it; a provider that comes back starts afresh, as
+// one left out for twice the timeout already scores 0.
+const idleStatsTTL = 10 * time.Minute
+
+// lastSweep is when idle stats were last dropped, in milliseconds.
+var lastSweep atomic.Int64
+
 // statsKey identifies a provider of a service over a protocol.
 func statsKey(url *common.URL) string {
 	return url.Protocol + "://" + url.Location + "/" + url.ServiceKey()
@@ -61,8 +71,34 @@ func statsOf(url *common.URL) *stats {
 	if s, ok := registry.Load(key); ok {
 		return s.(*stats)
 	}
-	s, _ := registry.LoadOrStore(key, &stats{pickTime: nowMillis()})
+	// The registry only grows here, so this is where idle entries are dropped.
+	now := nowMillis()
+	sweepIdleStats(now)
+	s, _ := registry.LoadOrStore(key, &stats{pickTime: now})
 	return s.(*stats)
+}
+
+// sweepIdleStats drops the stats of providers idle for idleStatsTTL, at most
+// once per idleStatsTTL. A stats entry with a call in flight is kept, so the
+// response is recorded where its pick was.
+func sweepIdleStats(now int64) {
+	ttl := idleStatsTTL.Milliseconds()
+	last := lastSweep.Load()
+	if now-last < ttl || !lastSweep.CompareAndSwap(last, now) {
+		return
+	}
+	registry.Range(func(key, value any) bool {
+		if value.(*stats).idle(now, ttl) {
+			registry.CompareAndDelete(key, value)
+		}
+		return true
+	})
+}
+
+func (s *stats) idle(now, ttl int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return now-s.pickTime > ttl && s.requests == s.successes+s.failures
 }
 
 var nowMillis = func() int64 { return time.Now().UnixMilli() }
