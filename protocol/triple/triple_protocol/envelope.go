@@ -159,6 +159,10 @@ func (w *envelopeWriter) write(env *envelope) *Error {
 		return errorf(CodeUnknown, "write envelope: %w", err)
 	}
 	if _, err := io.Copy(w.writer, env.Data); err != nil {
+		if tripleErr, ok := asError(err); ok {
+			// For example the end of the call's context.
+			return tripleErr
+		}
 		return errorf(CodeUnknown, "write message: %w", err)
 	}
 	return nil
@@ -307,6 +311,10 @@ func (r *envelopeReader) Read(env *envelope) *Error {
 		for remaining > 0 {
 			bytesRead, err := io.CopyN(env.Data, r.reader, remaining)
 			if err != nil && !errors.Is(err, io.EOF) {
+				if tripleErr, ok := asError(err); ok {
+					// For example the end of the call's context.
+					return tripleErr
+				}
 				if maxBytesErr := asMaxBytesError(err, "read %d byte message", size); maxBytesErr != nil {
 					// We're reading from an http.MaxBytesHandler, and we've exceeded the read limit.
 					return maxBytesErr
