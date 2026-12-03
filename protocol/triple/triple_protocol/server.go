@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 import (
@@ -161,11 +162,48 @@ func (s *Server) run(callProtocol string, tlsConf *tls.Config, epoch uint32) err
 	}
 }
 
+// ServerHTTP2Config returns the HTTP/2 keepalive settings of a Triple server
+// configured with tripleConf, or an error if its keepalive durations cannot be
+// parsed. Like the client, the server pings a connection that has received
+// nothing for KeepAliveInterval and closes it when no reply arrives within
+// KeepAliveTimeout, which cancels the handlers of a consumer that has gone
+// away without closing its connection. Both the h2c handler and the TLS
+// server read these settings from http.Server.
+func ServerHTTP2Config(tripleConf *global.TripleConfig) (*http.HTTP2Config, error) {
+	interval, timeout := constant.DefaultKeepAliveInterval, constant.DefaultKeepAliveTimeout
+	if tripleConf != nil {
+		if tripleConf.KeepAliveInterval != "" {
+			interval = tripleConf.KeepAliveInterval
+		}
+		if tripleConf.KeepAliveTimeout != "" {
+			timeout = tripleConf.KeepAliveTimeout
+		}
+	}
+	// The client passes the same fields to its HTTP/2 transport as they are,
+	// so the server accepts the same values with net/http's meaning: an
+	// interval of 0 or less disables the pings, and a timeout of 0 or less
+	// uses net/http's default of 15s.
+	sendPingTimeout, err := time.ParseDuration(interval)
+	if err != nil {
+		return nil, fmt.Errorf("invalid triple keep-alive-interval %q: %w", interval, err)
+	}
+	pingTimeout, err := time.ParseDuration(timeout)
+	if err != nil {
+		return nil, fmt.Errorf("invalid triple keep-alive-timeout %q: %w", timeout, err)
+	}
+	return &http.HTTP2Config{SendPingTimeout: sendPingTimeout, PingTimeout: pingTimeout}, nil
+}
+
 func (s *Server) startHttp2(tlsConf *tls.Config, epoch uint32) error {
+	http2Conf, err := ServerHTTP2Config(s.tripleConfig)
+	if err != nil {
+		return err
+	}
 	s.httpSrv.Store(&http.Server{
 		Addr:      s.addr,
 		Handler:   h2c.NewHandler(transportstat.Handler(s.mux, &transportstat.ProviderStreams), &http2.Server{}),
 		TLSConfig: tlsConf,
+		HTTP2:     http2Conf,
 	})
 
 	// A Stop that landed after the entry checkpoint but before this server
@@ -248,6 +286,10 @@ func (s *Server) startHttp2AndHttp3(tlsConf *tls.Config, epoch uint32) error {
 	if tlsConf == nil {
 		return fmt.Errorf("TRIPLE HTTP/2 and HTTP/3 Server must have TLS config, but TLS config is nil")
 	}
+	http2Conf, err := ServerHTTP2Config(s.tripleConfig)
+	if err != nil {
+		return err
+	}
 
 	var http3Config *global.Http3Config
 	if s.tripleConfig != nil {
@@ -304,6 +346,7 @@ func (s *Server) startHttp2AndHttp3(tlsConf *tls.Config, epoch uint32) error {
 		Addr:      s.addr,
 		Handler:   h2c.NewHandler(transportstat.Handler(altSvcHandler, &transportstat.ProviderStreams), &http2.Server{}),
 		TLSConfig: tlsConf,
+		HTTP2:     http2Conf,
 	})
 
 	// A Stop during the bind or store steps closed nothing; abort so the

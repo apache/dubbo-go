@@ -52,10 +52,15 @@ type TripleConfig struct {
 	//
 	// for client
 	//
-	// KeepAliveInterval defines the keep-alive interval for client.
+	// KeepAliveInterval is how long an HTTP/2 connection may receive nothing
+	// before it is pinged. It applies to the server as well, where it ends the
+	// handlers of a consumer that went away without closing its connection.
+	// Defaults to 10s; 0 or less disables the pings.
 	KeepAliveInterval string `yaml:"keep-alive-interval" json:"keep-alive-interval,omitempty" property:"keep-alive-interval"`
 
-	// KeepAliveTimeout defines the keep-alive timeout for client.
+	// KeepAliveTimeout is how long to wait for a ping reply before closing the
+	// connection, on the client and the server. Defaults to 20s; 0 or less uses
+	// the HTTP/2 library's default of 15s.
 	KeepAliveTimeout string `yaml:"keep-alive-timeout" json:"keep-alive-timeout,omitempty" property:"keep-alive-timeout"`
 	// UnaryFastPath enables the unary fast path for client, on by default.
 	// It applies to unary calls on both the gRPC and the Triple (connect)

@@ -121,6 +121,11 @@ func resolveServerTransport(url *common.URL) (*transportSettings, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Reject invalid keepalive settings here, before the service is exported:
+	// the listener applies them only when it starts serving.
+	if _, err = tri.ServerHTTP2Config(tripleConf); err != nil {
+		return nil, err
+	}
 
 	callProtocol := constant.CallHTTP2
 	if tripleConf != nil && tripleConf.Http3 != nil && tripleConf.Http3.Enable {
