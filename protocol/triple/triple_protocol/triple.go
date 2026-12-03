@@ -130,6 +130,8 @@ type StreamingClientConn interface {
 
 	// Receive, ResponseHeader, ResponseTrailer, and CloseResponse may race with
 	// each other, but must be safe to call concurrently with all other methods.
+	// CloseResponse before the first response abandons the call: the request
+	// is canceled and messages not yet delivered are discarded.
 	Receive(any) error
 	ResponseHeader() http.Header
 	ResponseTrailer() http.Header

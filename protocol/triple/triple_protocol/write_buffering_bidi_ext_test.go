@@ -21,6 +21,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -107,8 +108,10 @@ func TestWriteBufferingBidiPingPong(t *testing.T) {
 
 // TestWriteBufferingBidiWaitEntries verifies that every entry point that awaits
 // the response side of a buffered bidi stream flushes the write buffer first.
+// CloseResponse does not await the response: before the first response it
+// abandons the call, which TestWriteBufferingBidiCloseResponseAbandons covers.
 //
-// All four entries share one failure mode: a buffered Send stages bytes locally
+// All three entries share one failure mode: a buffered Send stages bytes locally
 // and returns nil without issuing the HTTP request, so an entry that blocks on
 // the response before anything flushed the buffer waits on a request that was
 // never sent. Each entry runs on its own stream, so a hang in one cannot mask a
@@ -142,12 +145,6 @@ func TestWriteBufferingBidiWaitEntries(t *testing.T) {
 			wait: func(stream *triple.BidiStreamForClient) error {
 				_ = stream.ResponseTrailer()
 				return nil
-			},
-		},
-		{
-			name: "CloseResponse",
-			wait: func(stream *triple.BidiStreamForClient) error {
-				return stream.CloseResponse()
 			},
 		},
 	}
@@ -204,4 +201,52 @@ func TestWriteBufferingTripleWireUnary(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Equal(t, resp.Number, int64(42))
 	assert.Equal(t, resp.Text, text)
+}
+
+// TestWriteBufferingBidiCloseResponseAbandons verifies that CloseResponse on a
+// buffered bidi stream before its first response abandons the call: it returns
+// at once, the buffered message is discarded without the request ever being
+// sent, and the stream then reports Canceled.
+func TestWriteBufferingBidiCloseResponseAbandons(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
+	mux.Handle(pingv1connect.NewPingServiceHandler(pingServer{}))
+	server := httptest.NewUnstartedServer(mux)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	httpClient := &countingHTTPClient{client: server.Client()}
+	client := pingv1connect.NewPingServiceClient(httpClient, server.URL)
+
+	stream, err := client.CumSum(t.Context())
+	assert.Nil(t, err)
+	// The message stays below the write buffer watermark, so it is still
+	// buffered when the response side closes.
+	assert.Nil(t, stream.Send(&pingv1.CumSumRequest{Number: 3}))
+
+	closed := make(chan error, 1)
+	go func() {
+		closed <- stream.CloseResponse()
+	}()
+	select {
+	case closeErr := <-closed:
+		assert.Nil(t, closeErr)
+	case <-time.After(bidiReplyTimeout):
+		t.Fatal("CloseResponse blocked before the first response")
+	}
+	err = stream.Receive(&pingv1.CumSumResponse{})
+	assert.Equal(t, triple.CodeOf(err), triple.CodeCanceled, assert.Sprintf("Receive after CloseResponse: %v", err))
+	_ = stream.CloseRequest()
+	assert.Equal(t, httpClient.calls.Load(), int32(0), assert.Sprintf("the abandoned request was sent"))
+}
+
+// countingHTTPClient counts the requests handed to the HTTP client.
+type countingHTTPClient struct {
+	client *http.Client
+	calls  atomic.Int32
+}
+
+func (c *countingHTTPClient) Do(request *http.Request) (*http.Response, error) {
+	c.calls.Add(1)
+	return c.client.Do(request)
 }

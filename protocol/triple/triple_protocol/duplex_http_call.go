@@ -385,6 +385,9 @@ func (d *duplexHTTPCall) makeRequest() {
 		_ = response.Body.Close()
 	}
 	if err := d.validateResponse(response); err != nil {
+		// The request context stays live until the read side closes: the peer
+		// may still be ending the response, for example with trailers after a
+		// 404, and canceling now would reset a stream it is about to close.
 		d.SetError(err)
 		return
 	}
