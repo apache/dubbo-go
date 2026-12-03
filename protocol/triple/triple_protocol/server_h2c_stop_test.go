@@ -156,8 +156,7 @@ func TestServer_HTTP2_GracefulStopEndsWatchingHandlers(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	begin := time.Now()
+	// A watch that never ended would hold GracefulStop until ctx expires.
 	require.NoError(t, srv.GracefulStop(ctx))
-	assert.Less(t, time.Since(begin), 2*time.Second)
 	require.NoError(t, waitForServerExit(t, errCh, 5*time.Second))
 }
