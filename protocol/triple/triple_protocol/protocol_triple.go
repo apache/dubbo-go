@@ -212,6 +212,7 @@ func (h *tripleHandler) NewConn(
 			sendMaxBytes:     h.SendMaxBytes,
 		},
 		unmarshaler: tripleUnaryUnmarshaler{
+			ctx:             request.Context(),
 			reader:          requestBody,
 			codec:           codecSession,
 			compressionPool: h.CompressionPools.Get(requestCompression),
@@ -628,6 +629,9 @@ func (m *tripleUnaryRequestMarshaler) Marshal(message any) *Error {
 }
 
 type tripleUnaryUnmarshaler struct {
+	// ctx is the request context on the handler side, used to report reads cut
+	// off by the end of the call; see peerEndedError. Unset on the client.
+	ctx             context.Context
 	reader          io.Reader
 	codec           Codec
 	compressionPool *compressionPool
@@ -661,12 +665,18 @@ func (u *tripleUnaryUnmarshaler) UnmarshalFunc(message any, unmarshal func([]byt
 		if readMaxBytesErr := asMaxBytesError(err, "read first %d bytes of message", bytesRead); readMaxBytesErr != nil {
 			return readMaxBytesErr
 		}
+		if tripleErr := peerEndedError(u.ctx, err); tripleErr != nil {
+			return tripleErr
+		}
 		return errorf(CodeUnknown, "read message: %w", err)
 	}
 	if u.readMaxBytes > 0 && bytesRead > int64(u.readMaxBytes) {
 		// Attempt to read to end in order to allow connection re-use
 		discardedBytes, err := io.Copy(io.Discard, u.reader)
 		if err != nil {
+			if tripleErr := peerEndedError(u.ctx, err); tripleErr != nil {
+				return tripleErr
+			}
 			return errorf(CodeResourceExhausted, "message is larger than configured max %d - unable to determine message size: %w", u.readMaxBytes, err)
 		}
 		return errorf(CodeResourceExhausted, "message size %d is larger than configured max %d", bytesRead+discardedBytes, u.readMaxBytes)

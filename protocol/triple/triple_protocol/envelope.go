@@ -266,11 +266,11 @@ func (r *envelopeReader) Unmarshal(message any) *Error {
 // stream or dropped the connection, which also ends the request context, or
 // the request deadline expired. It returns nil otherwise, and always on the
 // client side, where ctx is unset.
-func (r *envelopeReader) peerEndedError(err error) *Error {
-	if r.ctx == nil {
+func peerEndedError(ctx context.Context, err error) *Error {
+	if ctx == nil {
 		return nil
 	}
-	switch ctxErr := r.ctx.Err(); {
+	switch ctxErr := ctx.Err(); {
 	case errors.Is(ctxErr, context.Canceled):
 		return NewError(CodeCanceled, err)
 	case errors.Is(ctxErr, context.DeadlineExceeded):
@@ -315,7 +315,7 @@ func (r *envelopeReader) Read(env *envelope) *Error {
 			// We're reading from an http.MaxBytesHandler, and we've exceeded the read limit.
 			return maxBytesErr
 		}
-		if tripleErr := r.peerEndedError(err); tripleErr != nil {
+		if tripleErr := peerEndedError(r.ctx, err); tripleErr != nil {
 			return tripleErr
 		}
 		return errorf(
@@ -330,7 +330,7 @@ func (r *envelopeReader) Read(env *envelope) *Error {
 	if r.readMaxBytes > 0 && size > r.readMaxBytes {
 		_, err := io.CopyN(io.Discard, r.reader, int64(size))
 		if err != nil && !errors.Is(err, io.EOF) {
-			if tripleErr := r.peerEndedError(err); tripleErr != nil {
+			if tripleErr := peerEndedError(r.ctx, err); tripleErr != nil {
 				return tripleErr
 			}
 			return errorf(CodeUnknown, "read enveloped message: %w", err)
@@ -355,7 +355,7 @@ func (r *envelopeReader) Read(env *envelope) *Error {
 					// We're reading from an http.MaxBytesHandler, and we've exceeded the read limit.
 					return maxBytesErr
 				}
-				if tripleErr := r.peerEndedError(err); tripleErr != nil {
+				if tripleErr := peerEndedError(r.ctx, err); tripleErr != nil {
 					return tripleErr
 				}
 				return errorf(CodeUnknown, "read enveloped message: %w", err)

@@ -18,7 +18,9 @@
 package triple_protocol
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -61,4 +63,46 @@ func TestTripleErrorDetailMarshalingNoDescriptor(t *testing.T) {
 	encoded, err := json.Marshal(&detail)
 	assert.Nil(t, err)
 	assert.Equal(t, string(encoded), raw)
+}
+
+// TestTripleUnaryReadErrorAfterContextEnds covers a Triple unary request body
+// cut off because the call ended, such as a consumer canceling or dropping the
+// connection: it is reported with the context's code, while the same failure
+// on a live call keeps its code.
+func TestTripleUnaryReadErrorAfterContextEnds(t *testing.T) {
+	t.Parallel()
+	disconnected := errors.New("client disconnected")
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+
+	for _, test := range []struct {
+		name    string
+		ctx     context.Context
+		readMax int
+		want    Code
+	}{
+		{"live", context.Background(), 0, CodeUnknown},
+		{"canceled", canceled, 0, CodeCanceled},
+		{"deadline", expired, 0, CodeDeadlineExceeded},
+		{"oversized, canceled", canceled, 1, CodeCanceled},
+		// The client side leaves ctx unset and keeps its codes.
+		{"client", nil, 0, CodeUnknown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			unmarshaler := tripleUnaryUnmarshaler{
+				ctx:          test.ctx,
+				reader:       &failingReader{data: []byte("{}"), err: disconnected},
+				bufferPool:   newBufferPool(),
+				readMaxBytes: test.readMax,
+			}
+			var message map[string]any
+			err := unmarshaler.UnmarshalFunc(&message, json.Unmarshal)
+			assert.Equal(t, CodeOf(err), test.want)
+			assert.ErrorIs(t, err, disconnected)
+		})
+	}
 }
