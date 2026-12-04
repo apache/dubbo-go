@@ -121,7 +121,7 @@ func TestClientSpanOfUnclaimedStreamEndsOnReturn(t *testing.T) {
 	spans := exporter.GetSpans()
 	require.Len(t, spans, 1)
 	require.Equal(t, codes.Error, spans[0].Status.Code)
-	require.Equal(t, "network_failure", spanValue(spans[0], "error.type").AsString())
+	require.Equal(t, "network", spanValue(spans[0], "error.type").AsString())
 }
 
 func TestClusterLogicalSpanEndsWithStream(t *testing.T) {
