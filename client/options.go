@@ -38,6 +38,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/protocol"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/proxy"
+	"dubbo.apache.org/dubbo-go/v3/qos"
 	"dubbo.apache.org/dubbo-go/v3/registry"
 	"dubbo.apache.org/dubbo-go/v3/tls"
 )
@@ -783,7 +784,7 @@ func (cliOpts *ClientOptions) init(opts ...ClientOption) error {
 
 	// init graceful_shutdown
 	graceful_shutdown.Init(graceful_shutdown.SetShutdownConfig(cliOpts.Shutdown))
-	return nil
+	return qos.Start(cliOpts.Application, false)
 }
 
 type ClientOption func(*ClientOptions)
