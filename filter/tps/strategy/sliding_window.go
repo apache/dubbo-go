@@ -44,7 +44,7 @@ func init() {
  *   tps.limit.strategy: "slidingWindow" # service-level
  *   methods:
  *    - name: "GetUser"
- *      tps.interval: 3000
+ *      tps.limit.interval: 3000
  *      tps.limit.strategy: "slidingWindow" # method-level
  */
 type SlidingWindowTpsLimitStrategy struct {

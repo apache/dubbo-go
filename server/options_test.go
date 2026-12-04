@@ -370,7 +370,7 @@ func TestServiceOptionsInitFailsOnInvalidMethodConfig(t *testing.T) {
 		opts.Service.Methods = []*global.MethodConfig{
 			{
 				Name:         "testMethod",
-				TpsLimitRate: "-1",
+				TpsLimitRate: "bad",
 			},
 		}
 	})

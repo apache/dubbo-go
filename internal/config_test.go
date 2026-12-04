@@ -307,9 +307,18 @@ func TestValidateMethodConfig(t *testing.T) {
 	})
 
 	t.Run("negative tps rate", func(t *testing.T) {
+		// As in Dubbo Java, a rate of 0 or below leaves the method unlimited.
 		method := &global.MethodConfig{
 			Name:         "testMethod",
 			TpsLimitRate: "-1",
+		}
+		require.NoError(t, ValidateMethodConfig(method))
+	})
+
+	t.Run("invalid tps rate", func(t *testing.T) {
+		method := &global.MethodConfig{
+			Name:         "testMethod",
+			TpsLimitRate: "bad",
 		}
 		err := ValidateMethodConfig(method)
 		require.Error(t, err)
