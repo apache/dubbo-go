@@ -410,7 +410,6 @@ func (cc *tripleUnaryClientConn) ResponseTrailer() http.Header {
 }
 
 func (cc *tripleUnaryClientConn) CloseResponse() error {
-	cc.flushBeforeWait()
 	return cc.call.CloseRead()
 }
 

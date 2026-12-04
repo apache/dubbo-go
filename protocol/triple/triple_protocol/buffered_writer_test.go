@@ -336,6 +336,9 @@ func TestWriteBufferingStreamingFlushOnClose(t *testing.T) {
 		t.Fatalf("close before CloseWrite: %v", err)
 	}
 	_ = call.CloseWrite()
+	// The handler replies after reading the whole body. Closing the read side
+	// before the reply would abandon the request.
+	call.BlockUntilResponseReady()
 	_ = call.CloseRead()
 
 	if want := int64(msgCount * msgSize); received.Load() != want {

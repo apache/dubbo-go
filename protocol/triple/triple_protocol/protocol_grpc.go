@@ -472,7 +472,6 @@ func (cc *grpcClientConn) ResponseTrailer() http.Header {
 }
 
 func (cc *grpcClientConn) CloseResponse() error {
-	cc.flushBeforeWait()
 	err := cc.call.CloseRead()
 	if err != nil {
 		return err

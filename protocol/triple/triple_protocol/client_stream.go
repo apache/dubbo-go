@@ -175,8 +175,9 @@ func (s *ServerStreamForClient) ResponseTrailer() http.Header {
 	return s.conn.ResponseTrailer()
 }
 
-// Close closes the receive side of the stream. If the stream could not be
-// constructed, the construction error is returned instead.
+// Close closes the receive side of the stream. Before the first response
+// arrives it abandons the call and cancels the request. If the stream could
+// not be constructed, the construction error is returned instead.
 func (s *ServerStreamForClient) Close() error {
 	if s.constructErr != nil {
 		return s.constructErr
@@ -260,7 +261,10 @@ func (b *BidiStreamForClient) Receive(msg any) error {
 	return nil
 }
 
-// CloseResponse closes the receive side of the stream.
+// CloseResponse closes the receive side of the stream. Before the first
+// response arrives it abandons the call: the request is canceled, messages
+// still buffered or in flight are discarded, and the stream then reports
+// Canceled. To get the response, call CloseRequest and Receive first.
 func (b *BidiStreamForClient) CloseResponse() error {
 	if b.err != nil {
 		return b.err

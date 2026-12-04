@@ -55,9 +55,14 @@ type duplexHTTPCall struct {
 	sendRequestOnce sync.Once
 	// stopCancelWatch stops the watch that resets the stream when ctx ends.
 	stopCancelWatch func() bool
-	responseReady   chan struct{}
-	request         *http.Request
-	response        *http.Response
+	// cancelRequest cancels the request's context, which is derived from
+	// ctx. CloseRead uses it to abandon a request still waiting for its
+	// response headers; it is also called once the response has ended, to
+	// release the context.
+	cancelRequest context.CancelFunc
+	responseReady chan struct{}
+	request       *http.Request
+	response      *http.Response
 
 	errMu sync.Mutex
 	err   error
@@ -80,6 +85,7 @@ func newDuplexHTTPCall(
 	// RawPath must align with Path; clearing avoids stale values.
 	url.RawPath = ""
 	pipeReader, pipeWriter := io.Pipe()
+	requestCtx, cancelRequest := context.WithCancel(ctx)
 
 	// todo(DMwangnima): remove cloneURL logic in WithContext
 	// This is mirroring what http.NewRequestContext did, but
@@ -97,7 +103,7 @@ func newDuplexHTTPCall(
 		ProtoMinor: 1,
 		Body:       pipeReader,
 		Host:       url.Host,
-	}).WithContext(ctx)
+	}).WithContext(requestCtx)
 	d := &duplexHTTPCall{
 		ctx:               ctx,
 		httpClient:        httpClient,
@@ -105,6 +111,7 @@ func newDuplexHTTPCall(
 		requestBodyReader: pipeReader,
 		requestBodyWriter: pipeWriter,
 		request:           request,
+		cancelRequest:     cancelRequest,
 		responseReady:     make(chan struct{}),
 	}
 	// Go's HTTP/2 transport watches the request context only until the
@@ -213,8 +220,9 @@ func (d *duplexHTTPCall) Read(data []byte) (int, error) {
 	n, err := d.response.Body.Read(data)
 	if err != nil {
 		// The response has ended or failed; the stream no longer needs the
-		// watch.
+		// watch, and the request context is released.
 		d.stopWatchingCancel()
+		d.cancelRequest()
 		if ctxErr := d.ctx.Err(); ctxErr != nil && !errors.Is(err, io.EOF) {
 			return n, wrapIfContextError(ctxErr)
 		}
@@ -223,7 +231,12 @@ func (d *duplexHTTPCall) Read(data []byte) (int, error) {
 }
 
 func (d *duplexHTTPCall) CloseRead() error {
-	d.BlockUntilResponseReady()
+	defer d.cancelRequest()
+	select {
+	case <-d.responseReady:
+	default:
+		d.abandonRequest()
+	}
 	d.stopWatchingCancel()
 	if d.response == nil {
 		return nil
@@ -232,6 +245,23 @@ func (d *duplexHTTPCall) CloseRead() error {
 	// peer leaves a streaming response open; callers that need trailers should
 	// read to EOF before closing.
 	return wrapIfRSTError(d.response.Body.Close())
+}
+
+// abandonRequest ends a call whose response headers have not arrived. A
+// Triple provider sends them with its first message, so waiting for them
+// could take as long as the provider likes.
+func (d *duplexHTTPCall) abandonRequest() {
+	// Canceling the request makes the transport reset the stream and return
+	// from the round trip; failing the request body keeps the transport from
+	// waiting on further writes.
+	d.cancelRequest()
+	_ = d.requestBodyReader.Close()
+	// A request that has not started is never handed to the HTTP client.
+	d.sendRequestOnce.Do(func() {
+		d.SetError(context.Canceled)
+		close(d.responseReady)
+	})
+	d.BlockUntilResponseReady()
 }
 
 // ResponseStatusCode is the response's HTTP status code.
@@ -345,6 +375,7 @@ func (d *duplexHTTPCall) makeRequest() {
 			err = NewError(CodeUnavailable, err)
 		}
 		d.SetError(err)
+		d.cancelRequest()
 		return
 	}
 	d.response = response
@@ -354,6 +385,9 @@ func (d *duplexHTTPCall) makeRequest() {
 		_ = response.Body.Close()
 	}
 	if err := d.validateResponse(response); err != nil {
+		// The request context stays live until the read side closes: the peer
+		// may still be ending the response, for example with trailers after a
+		// 404, and canceling now would reset a stream it is about to close.
 		d.SetError(err)
 		return
 	}
