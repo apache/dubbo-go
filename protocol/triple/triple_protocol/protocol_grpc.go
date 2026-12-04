@@ -224,6 +224,7 @@ func (g *grpcHandler) NewConn(
 		request:         request,
 		unmarshaler: grpcUnmarshaler{
 			envelopeReader: envelopeReader{
+				ctx:             request.Context(),
 				reader:          request.Body,
 				codec:           codec,
 				backupCodec:     backupCodec,

@@ -19,6 +19,7 @@ package triple_protocol
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -26,6 +27,8 @@ import (
 
 import (
 	"github.com/dubbogo/gost/log/logger"
+
+	"github.com/quic-go/quic-go/http3"
 )
 
 import (
@@ -169,6 +172,9 @@ func (w *envelopeWriter) write(env *envelope) *Error {
 }
 
 type envelopeReader struct {
+	// ctx is the request context on the handler side, used to report reads cut
+	// off by the end of the call; see peerEndedError. Unset on the client.
+	ctx             context.Context
 	validateEmpty   bool
 	reader          io.Reader
 	codec           Codec
@@ -255,6 +261,30 @@ func (r *envelopeReader) Unmarshal(message any) *Error {
 	return nil
 }
 
+// peerEndedError reports a handler's read error with the code of the call's
+// end when the read failed because the call ended: the consumer reset the
+// stream or dropped the connection, which also ends the request context, or
+// the request deadline expired. It returns nil otherwise, and always on the
+// client side, where ctx is unset.
+func peerEndedError(ctx context.Context, err error) *Error {
+	if ctx == nil {
+		return nil
+	}
+	switch ctxErr := ctx.Err(); {
+	case errors.Is(ctxErr, context.Canceled):
+		return NewError(CodeCanceled, err)
+	case errors.Is(ctxErr, context.DeadlineExceeded):
+		return NewError(CodeDeadlineExceeded, err)
+	}
+	// An HTTP/3 consumer can cancel just the request direction, which does not
+	// end the request context.
+	var h3Err *http3.Error
+	if errors.As(err, &h3Err) && h3Err.Remote && h3Err.ErrorCode == http3.ErrCodeRequestCanceled {
+		return NewError(CodeCanceled, err)
+	}
+	return nil
+}
+
 func (r *envelopeReader) Read(env *envelope) *Error {
 	// Read prefix firstly, then read the packet with length specified by length field
 	prefixes := [5]byte{}
@@ -285,6 +315,9 @@ func (r *envelopeReader) Read(env *envelope) *Error {
 			// We're reading from an http.MaxBytesHandler, and we've exceeded the read limit.
 			return maxBytesErr
 		}
+		if tripleErr := peerEndedError(r.ctx, err); tripleErr != nil {
+			return tripleErr
+		}
 		return errorf(
 			CodeInvalidArgument,
 			"protocol error: incomplete envelope: %w", err,
@@ -297,6 +330,9 @@ func (r *envelopeReader) Read(env *envelope) *Error {
 	if r.readMaxBytes > 0 && size > r.readMaxBytes {
 		_, err := io.CopyN(io.Discard, r.reader, int64(size))
 		if err != nil && !errors.Is(err, io.EOF) {
+			if tripleErr := peerEndedError(r.ctx, err); tripleErr != nil {
+				return tripleErr
+			}
 			return errorf(CodeUnknown, "read enveloped message: %w", err)
 		}
 		return errorf(CodeResourceExhausted, "message size %d is larger than configured max %d", size, r.readMaxBytes)
@@ -318,6 +354,9 @@ func (r *envelopeReader) Read(env *envelope) *Error {
 				if maxBytesErr := asMaxBytesError(err, "read %d byte message", size); maxBytesErr != nil {
 					// We're reading from an http.MaxBytesHandler, and we've exceeded the read limit.
 					return maxBytesErr
+				}
+				if tripleErr := peerEndedError(r.ctx, err); tripleErr != nil {
+					return tripleErr
 				}
 				return errorf(CodeUnknown, "read enveloped message: %w", err)
 			}
