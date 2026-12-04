@@ -143,6 +143,59 @@ func TestStickyConcurrentIsAvailableAndDoSelect(t *testing.T) {
 	wg.Wait()
 }
 
+func TestDoSelectReselectsInvokedHealthyInvoker(t *testing.T) {
+	firstURL, _ := common.NewURL(fmt.Sprintf(baseClusterInvokerFormat, 1))
+	secondURL, _ := common.NewURL(fmt.Sprintf(baseClusterInvokerFormat, 2))
+	first := protocolbase.NewBaseInvoker(firstURL)
+	second := protocolbase.NewBaseInvoker(secondURL)
+	invokers := []protocolbase.Invoker{first, second}
+	t.Cleanup(protocolbase.CleanAllStatus)
+
+	clusterInvoker := &BaseClusterInvoker{AvailableCheck: true}
+	call := invocation.NewRPCInvocation(baseClusterInvokerMethodName, nil, nil)
+	selected := clusterInvoker.DoSelect(firstInvokerLoadBalance{}, call, invokers, invokers[:1])
+
+	assert.Same(t, second, selected)
+	assert.True(t, protocolbase.GetInvokerHealthyStatus(first))
+}
+
+func TestDoSelectBlacklistsUnavailableInvoker(t *testing.T) {
+	firstURL, _ := common.NewURL(fmt.Sprintf(baseClusterInvokerFormat, 1))
+	secondURL, _ := common.NewURL(fmt.Sprintf(baseClusterInvokerFormat, 2))
+	first := protocolbase.NewBaseInvoker(firstURL)
+	first.SetAvailable(false)
+	second := protocolbase.NewBaseInvoker(secondURL)
+	invokers := []protocolbase.Invoker{first, second}
+	t.Cleanup(protocolbase.CleanAllStatus)
+
+	clusterInvoker := &BaseClusterInvoker{AvailableCheck: true}
+	call := invocation.NewRPCInvocation(baseClusterInvokerMethodName, nil, nil)
+	selected := clusterInvoker.DoSelect(firstInvokerLoadBalance{}, call, invokers, nil)
+
+	assert.Same(t, second, selected)
+	assert.False(t, protocolbase.GetInvokerHealthyStatus(first))
+}
+
+func BenchmarkDoSelectEmptyBlacklist(b *testing.B) {
+	protocolbase.CleanAllStatus()
+	firstURL, _ := common.NewURL(fmt.Sprintf(baseClusterInvokerFormat, 1))
+	secondURL, _ := common.NewURL(fmt.Sprintf(baseClusterInvokerFormat, 2))
+	invokers := []protocolbase.Invoker{protocolbase.NewBaseInvoker(firstURL), protocolbase.NewBaseInvoker(secondURL)}
+	clusterInvoker := &BaseClusterInvoker{AvailableCheck: true}
+	call := invocation.NewRPCInvocation(baseClusterInvokerMethodName, nil, nil)
+	lb := firstInvokerLoadBalance{}
+
+	for b.Loop() {
+		clusterInvoker.DoSelect(lb, call, invokers, nil)
+	}
+}
+
+type firstInvokerLoadBalance struct{}
+
+func (firstInvokerLoadBalance) Select(invokers []protocolbase.Invoker, _ protocolbase.Invocation) protocolbase.Invoker {
+	return invokers[0]
+}
+
 // mockDirectory is a minimal directory.Directory implementation for testing.
 type mockDirectory struct {
 	invokers []protocolbase.Invoker
