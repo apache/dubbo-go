@@ -19,6 +19,7 @@ package client
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -1556,4 +1557,32 @@ func TestCodecSerializationDefaultsFollowFinalProtocol(t *testing.T) {
 			require.Equal(t, test.want, ref.Reference.Serialization)
 		})
 	}
+}
+
+func TestAdaptiveLoadBalanceInstallsItsConsumerFilter(t *testing.T) {
+	filtersOf := func(ref *global.ReferenceConfig) []string {
+		refOpts := &ReferenceOptions{
+			Reference:   ref,
+			Application: global.DefaultApplicationConfig(),
+			Metrics:     global.DefaultMetricsConfig(),
+			Otel:        global.DefaultOtelConfig(),
+		}
+		return strings.Split(refOpts.getURLMap().Get(constant.ReferenceFilterKey), ",")
+	}
+
+	ref := global.DefaultReferenceConfig()
+	assert.NotContains(t, filtersOf(ref), constant.AdaptiveLoadBalanceConsumerFilterKey)
+
+	ref.Loadbalance = constant.LoadBalanceKeyAdaptive
+	assert.Contains(t, filtersOf(ref), constant.AdaptiveLoadBalanceConsumerFilterKey)
+
+	ref = global.DefaultReferenceConfig()
+	ref.MethodsConfig = []*global.MethodConfig{{Name: "Call", LoadBalance: constant.LoadBalanceKeyAdaptive}}
+	assert.Contains(t, filtersOf(ref), constant.AdaptiveLoadBalanceConsumerFilterKey)
+
+	// It runs before generic, which replaces the invocation.
+	ref.Generic = "true"
+	filters := filtersOf(ref)
+	assert.Equal(t, constant.AdaptiveLoadBalanceConsumerFilterKey, filters[0])
+	assert.Equal(t, constant.GenericFilterKey, filters[1])
 }
