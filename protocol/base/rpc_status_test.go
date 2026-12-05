@@ -72,9 +72,7 @@ func TestEndCountMaxElapsedConcurrent(t *testing.T) {
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for elapsed := int64(1); elapsed <= requests; elapsed++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			EndCount(url, method, elapsed, elapsed%2 == 1)
 			for _, status := range statuses {
@@ -82,7 +80,7 @@ func TestEndCountMaxElapsedConcurrent(t *testing.T) {
 				status.GetSucceededMaxElapsed()
 				status.GetFailedMaxElapsed()
 			}
-		}()
+		})
 	}
 
 	close(start)
