@@ -34,6 +34,10 @@ import (
 )
 
 import (
+	hessian "github.com/apache/dubbo-go-hessian2"
+)
+
+import (
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol/internal/proto/connectext/grpc/status/v1"
 )
 
@@ -53,6 +57,15 @@ const (
 
 	grpcContentTypeDefault = "application/grpc"
 	grpcContentTypePrefix  = grpcContentTypeDefault + "+"
+)
+
+// Dubbo Triple exception response header and status mapping.
+const (
+	triHeaderExceptionCode = "Tri-Exception-Code"
+
+	// Dubbo Java writes RpcException.BIZ_EXCEPTION (3) in tri-exception-code
+	// when TriRpcStatus.getStatus(throwable).code is UNKNOWN.
+	dubboJavaBizExceptionCode = 3
 )
 
 var (
@@ -379,6 +392,9 @@ func (cc *grpcClientConn) CloseRequest() error {
 
 func (cc *grpcClientConn) Receive(msg any) error {
 	cc.call.BlockUntilResponseReady()
+	if code, ok := triExceptionCode(cc.responseHeader); ok {
+		return cc.receiveTriException(code)
+	}
 	err := cc.unmarshaler.Unmarshal(msg)
 	if err == nil {
 		return nil
@@ -414,6 +430,82 @@ func (cc *grpcClientConn) Receive(msg any) error {
 	// user, but we also want to setResponseError so Send errors out.
 	cc.call.SetError(err)
 	return err
+}
+
+func (cc *grpcClientConn) receiveTriException(code Code) error {
+	var decoded remoteException
+	unmarshalErr := cc.unmarshaler.Unmarshal(&decoded)
+	if unmarshalErr != nil && IsWireError(unmarshalErr) {
+		return unmarshalErr
+	}
+	mergeHeaders(
+		cc.responseTrailer,
+		cc.readTrailers(&cc.unmarshaler, cc.call),
+	)
+	if trailerErr := grpcErrorFromTrailer(cc.bufferPool, cc.protobuf, cc.responseTrailer); trailerErr != nil &&
+		!errors.Is(trailerErr, errTrailersWithoutGRPCStatus) {
+		trailerErr.meta = cc.responseHeader.Clone()
+		mergeHeaders(trailerErr.meta, cc.responseTrailer)
+		cc.call.SetError(trailerErr)
+		return trailerErr
+	}
+	var underlying error
+	if unmarshalErr != nil {
+		underlying = fmt.Errorf("decode remote exception: %w", unmarshalErr)
+	} else {
+		underlying = tripleExceptionFromValue(decoded.value, decoded.class)
+	}
+	serverErr := NewWireError(code, underlying)
+	serverErr.meta = cc.responseHeader.Clone()
+	mergeHeaders(serverErr.meta, cc.responseTrailer)
+	cc.call.SetError(serverErr)
+	return serverErr
+}
+
+func triExceptionCode(h http.Header) (Code, bool) {
+	raw := strings.TrimSpace(getHeaderCanonical(h, triHeaderExceptionCode))
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return CodeUnknown, true
+	}
+	if n == 0 {
+		return 0, false
+	}
+	if n == dubboJavaBizExceptionCode {
+		return CodeBizError, true
+	}
+	if n >= int64(minCode) && n <= int64(maxCode) {
+		return Code(n), true
+	}
+	return CodeUnknown, true
+}
+
+func tripleExceptionFromValue(val any, className string) error {
+	if val == nil {
+		return errors.New("remote exception")
+	}
+	if u, ok := val.(*hessian.UnknownException); ok {
+		if u == nil {
+			return errors.New("remote exception")
+		}
+		if class := u.JavaClassName(); class != "" {
+			className = class
+		}
+		return &hessian.GenericException{
+			ExceptionClass:   className,
+			ExceptionMessage: u.DetailMessage,
+		}
+	}
+	if generic, ok := hessian.ToGenericException(val); ok {
+		return generic
+	}
+	if err, ok := val.(error); ok {
+		return err
+	}
+	return fmt.Errorf("got exception: %+v", val)
 }
 
 func (cc *grpcClientConn) ResponseHeader() http.Header {
