@@ -45,30 +45,64 @@ type Config struct {
 }
 
 var (
-	startOnce sync.Once
+	startOnce         sync.Once
+	internalStateOnce sync.Once
 )
 
+// UseInternalState registers the readiness and startup checks backed by the
+// internal state flags, which the server sets once its services are exported
+// and clears when graceful shutdown starts. Both start unset, so the checks
+// fail until the server is up. Later calls do nothing, so a second caller does
+// not clear state the server has already set.
+func UseInternalState() {
+	internalStateOnce.Do(func() {
+		EnableInternalState(true)
+		SetReady(false)
+		SetStartupComplete(false)
+		RegisterReadiness("internal", func(ctx context.Context) error {
+			if internalReady() {
+				return nil
+			}
+			return errNotReady
+		})
+		RegisterStartup("internal", func(ctx context.Context) error {
+			if internalStartup() {
+				return nil
+			}
+			return errNotStarted
+		})
+	})
+}
+
+// Handlers returns the probe handlers keyed by their configured paths, for a
+// server that serves them in place of the probe server. A path configured
+// twice keeps its first handler and is logged.
+func Handlers(cfg *Config) map[string]http.HandlerFunc {
+	handlers := make(map[string]http.HandlerFunc, 3)
+	add := func(path string, handler http.HandlerFunc) {
+		if path == "" {
+			return
+		}
+		if _, dup := handlers[path]; dup {
+			logger.Errorf("[Metrics][Probe] probe path %s is configured more than once, only its first probe is served", path)
+			return
+		}
+		handlers[path] = handler
+	}
+	add(cfg.LivenessPath, livenessHandler)
+	add(cfg.ReadinessPath, readinessHandler)
+	add(cfg.StartupPath, startupHandler)
+	return handlers
+}
+
+// Init starts the probe server.
 func Init(cfg *Config) {
 	if cfg == nil || !cfg.Enabled {
 		return
 	}
 	startOnce.Do(func() {
 		if cfg.UseInternalState {
-			EnableInternalState(true)
-			SetReady(false)
-			SetStartupComplete(false)
-			RegisterReadiness("internal", func(ctx context.Context) error {
-				if internalReady() {
-					return nil
-				}
-				return errNotReady
-			})
-			RegisterStartup("internal", func(ctx context.Context) error {
-				if internalStartup() {
-					return nil
-				}
-				return errNotStarted
-			})
+			UseInternalState()
 		}
 
 		mux := http.NewServeMux()
@@ -117,7 +151,8 @@ func BuildProbeConfig(probeCfg *global.ProbeConfig) *Config {
 	if port == "" {
 		port = constant.ProbeDefaultPort
 	} else if p, err := strconv.Atoi(port); p < 1 || p > 65535 || err != nil {
-		logger.Errorf("[Metrics][Probe] unsupported probe server port, set to default %s", constant.ProbeDefaultPort)
+		logger.Errorf("[Metrics][Probe] unsupported probe server port %q, set to default %s", port, constant.ProbeDefaultPort)
+		port = constant.ProbeDefaultPort
 	}
 
 	livenessPath := probeCfg.LivenessPath

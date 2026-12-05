@@ -1,0 +1,454 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package qos
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+import (
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+import (
+	"dubbo.apache.org/dubbo-go/v3/global"
+	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
+)
+
+// registerTestCommand adds a command for the duration of the test.
+func registerTestCommand(t *testing.T, cmd Command) {
+	t.Helper()
+	require.NoError(t, RegisterCommand(cmd))
+	t.Cleanup(func() {
+		commandsMu.Lock()
+		defer commandsMu.Unlock()
+		delete(commands, cmd.Name)
+	})
+}
+
+// echoArgs registers a command that answers its arguments joined by "|".
+func echoArgs(t *testing.T, name string, level PermissionLevel) {
+	registerTestCommand(t, Command{
+		Name:  name,
+		Level: level,
+		Run: func(_ context.Context, req *Request) (Result, error) {
+			return Result{Body: strings.Join(req.Args, "|")}, nil
+		},
+	})
+}
+
+func serve(s *server, req *http.Request, remoteIP string) *httptest.ResponseRecorder {
+	req.RemoteAddr = net.JoinHostPort(remoteIP, "40000")
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	return rec
+}
+
+func defaultTestServer(cfg Config) *server {
+	if cfg.AnonymousAccessPermissionLevel == 0 {
+		cfg.AnonymousAccessPermissionLevel = PermissionPublic
+	}
+	return newServer(&cfg)
+}
+
+func TestDecodeCommand(t *testing.T) {
+	echoArgs(t, "qos-test-echo", PermissionPublic)
+	s := defaultTestServer(Config{})
+
+	multipartBody := &bytes.Buffer{}
+	mw := multipart.NewWriter(multipartBody)
+	require.NoError(t, mw.WriteField("b", "first"))
+	require.NoError(t, mw.WriteField("a", "second"))
+	require.NoError(t, mw.Close())
+
+	for _, test := range []struct {
+		name   string
+		req    func() *http.Request
+		status int
+		body   string
+	}{
+		{"no args", func() *http.Request { return httptest.NewRequest(http.MethodGet, "/qos-test-echo", nil) }, 200, ""},
+		{"trailing slash", func() *http.Request { return httptest.NewRequest(http.MethodGet, "/qos-test-echo/", nil) }, 200, ""},
+		{"path argument", func() *http.Request { return httptest.NewRequest(http.MethodGet, "/qos-test-echo/app%20one", nil) }, 200, "app one"},
+		{"query grouped by first appearance", func() *http.Request {
+			return httptest.NewRequest(http.MethodGet, "/qos-test-echo?a=1&b=2&a=3;c=x+y", nil)
+		}, 200, "1|3|2|x y"},
+		{"query without value", func() *http.Request { return httptest.NewRequest(http.MethodGet, "/qos-test-echo?flag", nil) }, 200, ""},
+		{"form in body order", func() *http.Request {
+			req := httptest.NewRequest(http.MethodPost, "/qos-test-echo", strings.NewReader("b=2&a=1&b=3"))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			return req
+		}, 200, "2|1|3"},
+		{"multipart form", func() *http.Request {
+			req := httptest.NewRequest(http.MethodPost, "/qos-test-echo", bytes.NewReader(multipartBody.Bytes()))
+			req.Header.Set("Content-Type", mw.FormDataContentType())
+			return req
+		}, 200, "first|second"},
+		{"post with path argument", func() *http.Request { return httptest.NewRequest(http.MethodPost, "/qos-test-echo/x", nil) }, 404, ""},
+		{"other method", func() *http.Request { return httptest.NewRequest(http.MethodPut, "/qos-test-echo", nil) }, 404, ""},
+		{"root", func() *http.Request { return httptest.NewRequest(http.MethodGet, "/", nil) }, 404, ""},
+		{"too deep", func() *http.Request { return httptest.NewRequest(http.MethodGet, "/qos-test-echo/a/b", nil) }, 404, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rec := serve(s, test.req(), "127.0.0.1")
+			assert.Equal(t, test.status, rec.Code)
+			assert.Equal(t, test.body, rec.Body.String())
+		})
+	}
+}
+
+func TestResponses(t *testing.T) {
+	echoArgs(t, "qos-test-private", PermissionPrivate)
+	registerTestCommand(t, Command{
+		Name:  "qos-test-status",
+		Level: PermissionPublic,
+		Run: func(context.Context, *Request) (Result, error) {
+			return Result{Status: http.StatusAccepted, Body: "accepted"}, nil
+		},
+	})
+	registerTestCommand(t, Command{
+		Name:  "qos-test-fail",
+		Level: PermissionPublic,
+		Run: func(context.Context, *Request) (Result, error) {
+			return Result{}, errors.New("broken")
+		},
+	})
+	s := defaultTestServer(Config{})
+
+	rec := serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-private", nil), "127.0.0.1")
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "text/plain; charset=utf-8", rec.Header().Get("Content-Type"))
+	assert.Equal(t, "close", rec.Header().Get("Connection"))
+
+	rec = serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-status", nil), "192.168.1.9")
+	assert.Equal(t, http.StatusAccepted, rec.Code)
+	assert.Equal(t, "accepted", rec.Body.String())
+
+	rec = serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-private", nil), "192.168.1.9")
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Empty(t, rec.Body.String())
+	assert.Equal(t, "text/plain", rec.Header().Get("Content-Type"))
+
+	// An unknown command is reported before permissions are checked, as in
+	// Dubbo Java.
+	rec = serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-missing", nil), "192.168.1.9")
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Empty(t, rec.Body.String())
+
+	rec = serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-fail", nil), "127.0.0.1")
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Equal(t, "broken", rec.Body.String())
+
+	refusing := defaultTestServer(Config{AnonymousAccessPermissionLevel: PermissionNone})
+	rec = serve(refusing, httptest.NewRequest(http.MethodGet, "/live", nil), "192.168.1.9")
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Equal(t, foreignIPNotPermitted, rec.Body.String())
+	rec = serve(refusing, httptest.NewRequest(http.MethodGet, "/qos-test-private", nil), "127.0.0.1")
+	assert.Equal(t, http.StatusOK, rec.Code)
+}
+
+// TestProbeCommands checks that the probe commands follow the server state
+// that the probe package tracks.
+func TestProbeCommands(t *testing.T) {
+	probe.UseInternalState()
+	t.Cleanup(func() {
+		probe.SetReady(false)
+		probe.SetStartupComplete(false)
+	})
+	s := defaultTestServer(Config{})
+	get := func(path string) (int, string) {
+		rec := serve(s, httptest.NewRequest(http.MethodGet, path, nil), "192.168.1.9")
+		return rec.Code, rec.Body.String()
+	}
+
+	probe.SetStartupComplete(false)
+	probe.SetReady(false)
+	code, body := get("/live")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "true", body)
+	code, body = get("/startup")
+	assert.Equal(t, http.StatusServiceUnavailable, code)
+	assert.Equal(t, "false", body)
+	code, _ = get("/ready")
+	assert.Equal(t, http.StatusServiceUnavailable, code)
+
+	probe.SetStartupComplete(true)
+	probe.SetReady(true)
+	code, body = get("/startup")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "true", body)
+	code, body = get("/ready")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "true", body)
+
+	// Graceful shutdown clears readiness first.
+	probe.SetReady(false)
+	code, body = get("/ready")
+	assert.Equal(t, http.StatusServiceUnavailable, code)
+	assert.Equal(t, "false", body)
+}
+
+func TestHelpAndVersion(t *testing.T) {
+	s := defaultTestServer(Config{})
+	get := func(path string) string {
+		rec := serve(s, httptest.NewRequest(http.MethodGet, path, nil), "127.0.0.1")
+		require.Equal(t, http.StatusOK, rec.Code, path)
+		return rec.Body.String()
+	}
+
+	assert.Regexp(t, `^dubbo version "[^"]+"$`, get("/version"))
+
+	main := get("/help")
+	for _, name := range []string{"help", "version", "live", "ready", "startup"} {
+		assert.Regexp(t, `(?m)^\| +`+name+` \| `, main, "help lists %s", name)
+	}
+
+	sep := "+--------------+" + strings.Repeat("-", 82) + "+\n"
+	want := sep +
+		"| COMMAND NAME | version" + strings.Repeat(" ", 73) + " |\n" +
+		sep +
+		"|      EXAMPLE | version" + strings.Repeat(" ", 73) + " |\n" +
+		sep
+	assert.Equal(t, want, get("/help/version"))
+	assert.Equal(t, "no such command:nope", get("/help/nope"))
+
+	// help itself needs PROTECTED, so a foreign caller is refused.
+	rec := serve(s, httptest.NewRequest(http.MethodGet, "/help", nil), "192.168.1.9")
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+}
+
+func TestRenderTableWrapsLongCells(t *testing.T) {
+	table := renderTable([][2]string{{"a", strings.Repeat("x", 85)}})
+	lines := strings.Split(strings.TrimSuffix(table, "\n"), "\n")
+	require.Len(t, lines, 4)
+	assert.Equal(t, "| a | "+strings.Repeat("x", 80)+" |", lines[1])
+	assert.Equal(t, "|   | xxxxx"+strings.Repeat(" ", 75)+" |", lines[2])
+}
+
+// resetStart lets a test start the process-wide server again.
+func resetStart(t *testing.T) {
+	t.Helper()
+	stop := func() {
+		startMu.Lock()
+		defer startMu.Unlock()
+		if running != nil {
+			_ = running.stop(context.Background())
+		}
+		attempted, running = false, nil
+	}
+	stop()
+	t.Cleanup(stop)
+}
+
+func enabledApp(port string) *global.ApplicationConfig {
+	enabled := true
+	return &global.ApplicationConfig{QosEnable: &enabled, QosPort: port}
+}
+
+func httpGet(t *testing.T, url string) (int, string) {
+	t.Helper()
+	resp, err := http.Get(url)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, string(body)
+}
+
+func TestStart(t *testing.T) {
+	resetStart(t)
+	disabled := false
+	require.NoError(t, Start(&global.ApplicationConfig{QosEnable: &disabled}, true))
+	require.NoError(t, Start(nil, true))
+	assert.Nil(t, running, "disabled QoS starts nothing")
+
+	require.NoError(t, Start(enabledApp("0"), false))
+	require.NotNil(t, running)
+	first := running
+	require.NoError(t, Start(enabledApp("0"), true))
+	assert.Same(t, first, running, "the server starts once per process")
+
+	code, body := httpGet(t, "http://"+running.listener.Addr().String()+"/live")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "true", body)
+}
+
+func TestStartBindFailure(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer occupied.Close()
+	_, port, _ := net.SplitHostPort(occupied.Addr().String())
+
+	resetStart(t)
+	app := enabledApp(port)
+	app.QosHost = "127.0.0.1"
+	require.NoError(t, Start(app, true), "without qos-check a bind failure is only logged")
+	assert.Nil(t, running)
+	require.NoError(t, Start(app, true), "without qos-check the start is not retried")
+
+	resetStart(t)
+	check := true
+	app.QosCheck = &check
+	require.NoError(t, Start(app, false), "a client only logs the failure")
+	err = Start(app, true)
+	require.Error(t, err, "with qos-check a server retries and fails")
+	assert.Contains(t, err.Error(), port)
+	require.Error(t, Start(app, true), "and so does every later server")
+
+	require.NoError(t, occupied.Close())
+	require.NoError(t, Start(app, true), "the port is free again")
+	assert.NotNil(t, running)
+}
+
+func TestShareProbe(t *testing.T) {
+	resetStart(t)
+	assert.False(t, ShareProbe(&probe.Config{Port: "22222"}), "nothing to share before QoS starts")
+
+	app := enabledApp("0")
+	app.QosAnonymousAccessPermissionLevel = "NONE"
+	require.NoError(t, Start(app, true))
+	port := strconv.Itoa(running.port())
+	assert.False(t, ShareProbe(&probe.Config{Port: "1", LivenessPath: "/healthz"}), "a different port keeps its own server")
+
+	require.True(t, ShareProbe(&probe.Config{
+		Port:          "0" + port, // compared as a number
+		LivenessPath:  "/healthz",
+		ReadinessPath: "/ready",
+		StartupPath:   "/startup",
+	}))
+	base := "http://" + running.listener.Addr().String()
+	code, body := httpGet(t, base+"/healthz")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "ok", body, "a probe path outside the commands keeps the probe handler")
+	code, body = httpGet(t, base+"/live")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "true", body, "/live stays a QoS command")
+
+	// With anonymous access NONE, a foreign caller such as the kubelet still
+	// reaches the shared probe paths, as it did on the probe server, but no
+	// other command.
+	foreign := "192.168.1.9"
+	rec := serve(running, httptest.NewRequest(http.MethodGet, "/ready", nil), foreign)
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "/ready answers by the probe state")
+	rec = serve(running, httptest.NewRequest(http.MethodGet, "/healthz", nil), foreign)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	rec = serve(running, httptest.NewRequest(http.MethodGet, "/live", nil), foreign)
+	assert.Equal(t, http.StatusForbidden, rec.Code, "/live is not a probe path in this config")
+	rec = serve(running, httptest.NewRequest(http.MethodGet, "/version", nil), foreign)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+}
+
+func TestShareProbeOnlyOnAllInterfaces(t *testing.T) {
+	resetStart(t)
+	app := enabledApp("0")
+	app.QosHost = "127.0.0.1"
+	require.NoError(t, Start(app, true))
+	assert.False(t, ShareProbe(&probe.Config{Port: strconv.Itoa(running.port()), LivenessPath: "/healthz"}),
+		"a QoS server bound to one address would hide the probes")
+}
+
+func TestSharedProbePathNamingProtectedCommandStaysProtected(t *testing.T) {
+	s := defaultTestServer(Config{})
+	s.handleExtra("/version", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "probe") })
+	rec := serve(s, httptest.NewRequest(http.MethodGet, "/version", nil), "192.168.1.9")
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+}
+
+func TestCommandRegisteredAfterShareWins(t *testing.T) {
+	s := defaultTestServer(Config{})
+	s.handleExtra("/qos-test-late", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "probe") })
+	rec := serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-late", nil), "127.0.0.1")
+	assert.Equal(t, "probe", rec.Body.String())
+
+	echoArgs(t, "qos-test-late", PermissionPublic)
+	rec = serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-late/cmd", nil), "127.0.0.1")
+	assert.Equal(t, "cmd", rec.Body.String())
+	rec = serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-late", nil), "127.0.0.1")
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, rec.Body.String(), "the command answers its own path")
+}
+
+func TestRequestFailures(t *testing.T) {
+	echoArgs(t, "qos-test-echo", PermissionPublic)
+	echoArgs(t, "qos-test-private", PermissionPrivate)
+	registerTestCommand(t, Command{
+		Name:  "qos-test-panic",
+		Level: PermissionPublic,
+		Run: func(context.Context, *Request) (Result, error) {
+			panic("broken command")
+		},
+	})
+	s := defaultTestServer(Config{})
+	post := func(path string, body io.Reader, contentType string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, path, body)
+		req.Header.Set("Content-Type", contentType)
+		return req
+	}
+	form := "application/x-www-form-urlencoded"
+	big := strings.Repeat("a", maxFormBytes+1)
+
+	rec := serve(s, post("/qos-test-echo", strings.NewReader("x="+big), form), "127.0.0.1")
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+
+	rec = serve(s, post("/qos-test-echo", strings.NewReader("--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\ntruncated"), "multipart/form-data; boundary=x"), "127.0.0.1")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// The body is read only after the permission check.
+	rec = serve(s, post("/qos-test-private", strings.NewReader("x="+big), form), "192.168.1.9")
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	rec = serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-panic", nil), "127.0.0.1")
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Equal(t, "command failed", rec.Body.String(), "the panic value is not shown")
+
+	rec = serve(s, httptest.NewRequest(http.MethodGet, "/Ready", nil), "127.0.0.1")
+	assert.Equal(t, http.StatusNotFound, rec.Code, "command names are case-sensitive")
+}
+
+func TestRegisterCommandValidates(t *testing.T) {
+	run := func(context.Context, *Request) (Result, error) { return Result{}, nil }
+	require.Error(t, RegisterCommand(Command{Run: run}))
+	require.Error(t, RegisterCommand(Command{Name: "a/b", Run: run}))
+	require.Error(t, RegisterCommand(Command{Name: "qos-test-norun"}))
+	require.Error(t, RegisterCommand(Command{Name: "qos-test-none", Level: PermissionNone, Run: run}))
+	require.Error(t, RegisterCommand(Command{Name: "qos-test-seven", Level: 7, Run: run}))
+
+	registerTestCommand(t, Command{Name: "qos-test-default", Run: run})
+	cmd, ok := lookupCommand("qos-test-default")
+	require.True(t, ok)
+	assert.Equal(t, PermissionProtected, cmd.Level)
+}
+
+func TestServerBoundsRequests(t *testing.T) {
+	s := newServer(&Config{AnonymousAccessPermissionLevel: PermissionPublic})
+	assert.Positive(t, s.http.ReadTimeout, "a slow body cannot hold a connection forever")
+	assert.Positive(t, s.http.ReadHeaderTimeout)
+	assert.Positive(t, s.http.MaxHeaderBytes)
+	assert.NotNil(t, s.http.ErrorLog)
+}
