@@ -19,6 +19,7 @@ package base
 
 import (
 	"strconv"
+	"sync"
 	"testing"
 )
 
@@ -58,6 +59,40 @@ func TestEndCount(t *testing.T) {
 	assert.Equal(t, int32(-1), urlStatus.active.Load())
 	assert.Equal(t, int32(1), methodStatus.total.Load())
 	assert.Equal(t, int32(1), urlStatus.total.Load())
+}
+
+func TestEndCountMaxElapsedConcurrent(t *testing.T) {
+	defer CleanAllStatus()
+
+	url, _ := common.NewURL(mockCommonDubboUrl)
+	const method = "test"
+	const requests = 64
+	statuses := []*RPCStatus{GetURLStatus(url), GetMethodStatus(url, method)}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for elapsed := int64(1); elapsed <= requests; elapsed++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			EndCount(url, method, elapsed, elapsed%2 == 1)
+			for _, status := range statuses {
+				status.GetMaxElapsed()
+				status.GetSucceededMaxElapsed()
+				status.GetFailedMaxElapsed()
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+
+	for _, status := range statuses {
+		assert.Equal(t, int64(requests), status.GetMaxElapsed())
+		assert.Equal(t, int64(requests-1), status.GetSucceededMaxElapsed())
+		assert.Equal(t, int64(requests), status.GetFailedMaxElapsed())
+	}
 }
 
 func TestGetMethodStatus(t *testing.T) {
