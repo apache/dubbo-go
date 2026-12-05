@@ -29,8 +29,16 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
+)
+
+import (
+	"github.com/dubbogo/gost/log/logger"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 import (
@@ -205,8 +213,9 @@ func (g *grpcHandler) NewConn(
 			Addr:     request.RemoteAddr,
 			Protocol: protocolName,
 		},
-		bufferPool: g.BufferPool,
-		protobuf:   g.Codecs.Protobuf(), // for errors
+		bufferPool:  g.BufferPool,
+		protobuf:    g.Codecs.Protobuf(), // for errors
+		sendTimeout: streamSendTimeout(g.Spec, g.StreamSendTimeout),
 		marshaler: grpcMarshaler{
 			envelopeWriter: envelopeWriter{
 				writer:           responseWriter,
@@ -330,6 +339,11 @@ func (g *grpcClient) NewConn(
 		responseHeader:  make(http.Header),
 		responseTrailer: make(http.Header),
 	}
+	if _, ok := call.(*duplexHTTPCall); ok && spec.StreamType != StreamTypeUnary && g.StreamSendTimeout > 0 {
+		// The send timeout bounds stream Sends only; unary calls have their
+		// own deadline.
+		conn.sendTimeout = g.StreamSendTimeout
+	}
 	call.SetValidateResponse(conn.validateResponse)
 	conn.readTrailers = func(_ *grpcUnmarshaler, call unaryClientCall) http.Header {
 		// To access HTTP trailers, we need to read the body to EOF.
@@ -344,6 +358,7 @@ type grpcClientConn struct {
 	spec             Spec
 	peer             Peer
 	call             unaryClientCall
+	sendTimeout      time.Duration
 	compressionPools readOnlyCompressionPools
 	bufferPool       *bufferPool
 	protobuf         Codec // for errors
@@ -363,7 +378,14 @@ func (cc *grpcClientConn) Peer() Peer {
 }
 
 func (cc *grpcClientConn) Send(msg any) error {
-	if err := cc.marshaler.Marshal(msg); err != nil {
+	send := func() *Error { return cc.marshaler.Marshal(msg) }
+	var err *Error
+	if call, ok := cc.call.(*duplexHTTPCall); ok && cc.sendTimeout > 0 {
+		err = call.sendWithin(cc.sendTimeout, send)
+	} else {
+		err = send()
+	}
+	if err != nil {
 		return err
 	}
 	return nil // must be a literal nil: nil *Error is a non-nil error
@@ -467,6 +489,7 @@ type grpcHandlerConn struct {
 	wroteToBody     bool
 	request         *http.Request
 	unmarshaler     grpcUnmarshaler
+	sendTimeout     time.Duration
 }
 
 func (hc *grpcHandlerConn) Spec() Spec {
@@ -546,16 +569,82 @@ func IsWhitelistedHeader(hdr string) bool {
 }
 
 func (hc *grpcHandlerConn) Send(msg any) error {
-	defer flushResponseWriter(hc.responseWriter)
-	if !hc.wroteToBody {
-		mergeHeaders(hc.responseWriter.Header(), hc.responseHeader)
-		hc.wroteToBody = true
+	if hc.sendTimeout > 0 {
+		return hc.sendWithin(msg)
 	}
-	if err := hc.marshaler.Marshal(msg); err != nil {
+	defer flushResponseWriter(hc.responseWriter)
+	if err := hc.writeMessage(msg); err != nil {
 		return err
 	}
 	return nil // must be a literal nil: nil *Error is a non-nil error
 }
+
+func (hc *grpcHandlerConn) writeMessage(msg any) *Error {
+	if !hc.wroteToBody {
+		mergeHeaders(hc.responseWriter.Header(), hc.responseHeader)
+		hc.wroteToBody = true
+	}
+	return hc.marshaler.Marshal(msg)
+}
+
+// sendWithin sends msg under a write deadline of hc.sendTimeout. When the
+// deadline passes, the HTTP/2 servers unblock the write and reset the stream;
+// over HTTP/3 the stream is reset here.
+func (hc *grpcHandlerConn) sendWithin(msg any) error {
+	controller := http.NewResponseController(hc.responseWriter)
+	deadline := time.Now().Add(hc.sendTimeout)
+	if err := controller.SetWriteDeadline(deadline); err != nil {
+		if !errors.Is(err, http.ErrNotSupported) {
+			return errorf(CodeInternal, "set stream send deadline: %w", err)
+		}
+		warnSendTimeoutUnsupported.Do(func() {
+			logger.Warnf("[Triple][Handler] stream send timeout is not enforced: the response writer does not support write deadlines")
+		})
+		defer flushResponseWriter(hc.responseWriter)
+		if err := hc.writeMessage(msg); err != nil {
+			return err
+		}
+		return nil
+	}
+	err := hc.writeMessage(msg)
+	if err == nil {
+		if flushErr := controller.Flush(); flushErr != nil && !errors.Is(flushErr, http.ErrNotSupported) {
+			err = errorf(CodeUnknown, "flush message: %w", flushErr)
+		}
+	}
+	if err != nil && !time.Now().Before(deadline) {
+		hc.resetHTTP3Stream()
+		return errorf(CodeDeadlineExceeded, "stream send timed out after %v", hc.sendTimeout)
+	}
+	_ = controller.SetWriteDeadline(time.Time{})
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// resetHTTP3Stream resets the stream of an HTTP/3 response, whose write
+// deadline only interrupts the write.
+func (hc *grpcHandlerConn) resetHTTP3Stream() {
+	if streamer, ok := hc.responseWriter.(http3.HTTPStreamer); ok {
+		stream := streamer.HTTPStream()
+		stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeInternalError))
+		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeInternalError))
+	}
+}
+
+// streamSendTimeout returns the send timeout that applies to calls of spec:
+// timeout for streams, none for unary calls, which have their own deadline.
+func streamSendTimeout(spec Spec, timeout time.Duration) time.Duration {
+	if spec.StreamType == StreamTypeUnary {
+		return 0
+	}
+	return timeout
+}
+
+// warnSendTimeoutUnsupported logs once that a handler could not enforce its
+// stream send timeout.
+var warnSendTimeoutUnsupported sync.Once
 
 func (hc *grpcHandlerConn) ResponseHeader() http.Header {
 	return hc.responseHeader

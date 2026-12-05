@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 )
 
 import (
@@ -482,6 +483,7 @@ type handlerConfig struct {
 	BufferPool                  *bufferPool
 	ReadMaxBytes                int
 	SendMaxBytes                int
+	StreamSendTimeout           time.Duration
 	Group                       string
 	Version                     string
 	Cors                        *CorsConfig
@@ -544,6 +546,7 @@ func (c *handlerConfig) newProtocolHandlers(streamType StreamType) []protocolHan
 			BufferPool:                  c.BufferPool,
 			ReadMaxBytes:                c.ReadMaxBytes,
 			SendMaxBytes:                c.SendMaxBytes,
+			StreamSendTimeout:           c.StreamSendTimeout,
 			RequireTripleProtocolHeader: c.RequireTripleProtocolHeader,
 			IdempotencyLevel:            c.IdempotencyLevel,
 		}))
