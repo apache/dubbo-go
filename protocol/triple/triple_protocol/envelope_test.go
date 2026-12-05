@@ -66,6 +66,23 @@ func TestEnvelopeRead(t *testing.T) {
 		assert.Nil(t, rdr.Read(env))
 		assert.Equal(t, payload, env.Data.Bytes())
 	})
+	t.Run("emptyReadThenByteByByte", func(t *testing.T) {
+		t.Parallel()
+		source := byteByByteReader{reader: bytes.NewReader(payload)}
+		emptyRead := true
+		rdr := envelopeReader{reader: io.MultiReader(bytes.NewReader(prefixes[:]), envelopeReadFunc(func(p []byte) (int, error) {
+			if emptyRead {
+				emptyRead = false
+				return 0, nil
+			}
+			return source.Read(p)
+		}))}
+		env := &envelope{Data: &bytes.Buffer{}}
+
+		assert.Nil(t, rdr.Read(env))
+		assert.Equal(t, env.Data.Bytes(), payload)
+		assert.False(t, emptyRead)
+	})
 }
 
 // byteByByteReader is test reader that reads a single byte at a time.

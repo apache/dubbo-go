@@ -345,7 +345,28 @@ func (r *envelopeReader) Read(env *envelope) *Error {
 		// forever if the message is malformed.
 		remaining := int64(size)
 		for remaining > 0 {
-			bytesRead, err := io.CopyN(env.Data, r.reader, remaining)
+			// Grow reserved the whole frame. Read into that space directly: CopyN
+			// selects Buffer.ReadFrom, which can grow again just to probe for EOF.
+			data := env.Data.AvailableBuffer()[:int(remaining)]
+			var (
+				bytesRead int
+				err       error
+			)
+			// Accumulate a chunk until an error or the frame boundary, as CopyN
+			// did, so a separate EOF after partial progress still allows a retry.
+			for bytesRead < len(data) && err == nil {
+				var n int
+				n, err = r.reader.Read(data[bytesRead:])
+				if n < 0 || n > len(data)-bytesRead {
+					panic("triple: invalid Read count")
+				}
+				bytesRead += n
+			}
+			_, _ = env.Data.Write(data[:bytesRead])
+			// Like CopyN, accept a complete frame even if its final read has an error.
+			if int64(bytesRead) == remaining {
+				err = nil
+			}
 			if err != nil && !errors.Is(err, io.EOF) {
 				if tripleErr, ok := asError(err); ok {
 					// For example the end of the call's context.
@@ -370,7 +391,7 @@ func (r *envelopeReader) Read(env *envelope) *Error {
 					int64(size)-remaining,
 				)
 			}
-			remaining -= bytesRead
+			remaining -= int64(bytesRead)
 		}
 	}
 	env.Flags = prefixes[0]
