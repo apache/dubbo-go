@@ -20,6 +20,7 @@ package triple_protocol_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -92,10 +93,7 @@ func TestBidiStreamCloseResponseDoesNotDrainResponse(t *testing.T) {
 	sent := make(chan struct{})
 	// This test drives the stream into a known in-flight state through a handler
 	// signal rather than through Receive, and a bidi client never closes its own
-	// request side. With write buffering on, the setup message would sit in the
-	// buffer and the server would never see it, so the test runs on the
-	// unbuffered write path. CloseResponse semantics are what it covers; the
-	// buffered path has its own coverage in write_buffering_bidi_ext_test.go.
+	// request side, so the setup message reaches the server through Send alone.
 	client := newCloseLifecyclePingClient(t, &pluggablePingServer{
 		cumSum: func(ctx context.Context, stream *triple.BidiStream) error {
 			req := &pingv1.CumSumRequest{}
@@ -110,7 +108,7 @@ func TestBidiStreamCloseResponseDoesNotDrainResponse(t *testing.T) {
 			<-release
 			return nil
 		},
-	}, triple.WithoutWriteBuffering())
+	})
 
 	stream, err := client.CumSum(context.Background())
 	assert.Nil(t, err)
@@ -151,9 +149,6 @@ func TestBidiStreamCloseResponseDoesNotDrainResponse(t *testing.T) {
 func TestBidiStreamCloseResponseAfterServerStopsReading(t *testing.T) {
 	serverReceived := make(chan struct{})
 	serverReturn := make(chan struct{})
-	// Same reason as TestBidiStreamCloseResponseDoesNotDrainResponse: the setup
-	// request is sequenced by a handler signal, so it needs the unbuffered write
-	// path to reach the server before the close verification starts.
 	client := newCloseLifecyclePingClient(t, &pluggablePingServer{
 		cumSum: func(ctx context.Context, stream *triple.BidiStream) error {
 			req := &pingv1.CumSumRequest{}
@@ -164,7 +159,7 @@ func TestBidiStreamCloseResponseAfterServerStopsReading(t *testing.T) {
 			<-serverReturn
 			return triple.NewError(triple.CodeUnavailable, errors.New("server stopped reading"))
 		},
-	}, triple.WithoutWriteBuffering())
+	})
 
 	stream, err := client.CumSum(context.Background())
 	assert.Nil(t, err)
@@ -300,45 +295,55 @@ func TestServerStreamCloseBeforeFirstResponse(t *testing.T) {
 }
 
 // TestBidiStreamCloseResponseBeforeFirstResponse verifies that CloseResponse
-// returns at once while the server has not sent anything, and that the server
-// sees the call canceled. The setup message must reach the server before
-// CloseResponse, so the test runs on the unbuffered write path.
+// returns at once while the server has not sent anything, that the server sees
+// the call canceled, and that the stream then reports Canceled. The setup
+// message reaches the server through Send alone on both write paths.
 func TestBidiStreamCloseResponseBeforeFirstResponse(t *testing.T) {
-	received := make(chan struct{})
-	ended := make(chan error, 1)
-	client := newCloseLifecyclePingClient(t, &pluggablePingServer{
-		cumSum: func(ctx context.Context, stream *triple.BidiStream) error {
-			if err := stream.Receive(&pingv1.CumSumRequest{}); err != nil {
-				return err
+	for _, writeBuffering := range []bool{true, false} {
+		t.Run(fmt.Sprintf("buffering=%v", writeBuffering), func(t *testing.T) {
+			received := make(chan struct{})
+			ended := make(chan error, 1)
+			var opts []triple.ClientOption
+			if !writeBuffering {
+				opts = append(opts, triple.WithoutWriteBuffering())
 			}
-			close(received)
-			<-ctx.Done()
-			ended <- ctx.Err()
-			return ctx.Err()
-		},
-	}, triple.WithoutWriteBuffering())
+			client := newCloseLifecyclePingClient(t, &pluggablePingServer{
+				cumSum: func(ctx context.Context, stream *triple.BidiStream) error {
+					if err := stream.Receive(&pingv1.CumSumRequest{}); err != nil {
+						return err
+					}
+					close(received)
+					<-ctx.Done()
+					ended <- ctx.Err()
+					return ctx.Err()
+				},
+			}, opts...)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stream, err := client.CumSum(ctx)
-	assert.Nil(t, err)
-	assert.Nil(t, stream.Send(&pingv1.CumSumRequest{Number: 1}))
-	select {
-	case <-received:
-	case <-time.After(closeTestTimeout):
-		t.Fatal("the server never received the setup message")
-	}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stream, err := client.CumSum(ctx)
+			assert.Nil(t, err)
+			assert.Nil(t, stream.Send(&pingv1.CumSumRequest{Number: 1}))
+			select {
+			case <-received:
+			case <-time.After(closeTestTimeout):
+				t.Fatal("the server never received the setup message")
+			}
 
-	done := make(chan error, 1)
-	go func() {
-		done <- stream.CloseResponse()
-	}()
-	assert.Nil(t, assertCloseReturnsPromptly(t, done, cancel, "BidiStreamForClient.CloseResponse waited for the first response"))
-	select {
-	case err := <-ended:
-		assert.ErrorIs(t, err, context.Canceled)
-	case <-time.After(closeTestTimeout):
-		t.Fatal("the server handler was not canceled")
+			done := make(chan error, 1)
+			go func() {
+				done <- stream.CloseResponse()
+			}()
+			assert.Nil(t, assertCloseReturnsPromptly(t, done, cancel, "BidiStreamForClient.CloseResponse waited for the first response"))
+			select {
+			case endErr := <-ended:
+				assert.ErrorIs(t, endErr, context.Canceled)
+			case <-time.After(closeTestTimeout):
+				t.Fatal("the server handler was not canceled")
+			}
+			err = stream.Receive(&pingv1.CumSumResponse{})
+			assert.Equal(t, triple.CodeOf(err), triple.CodeCanceled, assert.Sprintf("Receive after CloseResponse: %v", err))
+		})
 	}
 }
 

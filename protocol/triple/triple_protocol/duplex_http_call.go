@@ -44,13 +44,14 @@ type duplexHTTPCall struct {
 
 	// We'll use a pipe as the request body. We hand the read side of the pipe to
 	// net/http, and we write to the write side (naturally). The two ends are
-	// safe to use concurrently.
+	// safe to use concurrently. With write buffering, the pipe is a
+	// bufferedPipe; otherwise it is an io.Pipe.
 	//
 	// requestBodyWriter is assigned once here and never reassigned, so it's
 	// always non-nil; don't move this allocation into a lazy/first-send path
 	// (see connect-go#919 and duplex_http_call_test.go).
-	requestBodyReader *io.PipeReader
-	requestBodyWriter *io.PipeWriter
+	requestBodyReader io.ReadCloser
+	requestBodyWriter requestBodyWriter
 
 	sendRequestOnce sync.Once
 	// stopCancelWatch stops the watch that resets the stream when ctx ends.
@@ -68,12 +69,20 @@ type duplexHTTPCall struct {
 	err   error
 }
 
+// requestBodyWriter is the write half of the request body pipe, implemented
+// by *io.PipeWriter and *bufferedPipeWriter.
+type requestBodyWriter interface {
+	io.WriteCloser
+	CloseWithError(err error) error
+}
+
 func newDuplexHTTPCall(
 	ctx context.Context,
 	httpClient HTTPClient,
 	url *url.URL,
 	spec Spec,
 	header http.Header,
+	writeBuffering bool,
 ) *duplexHTTPCall {
 	// ensure we make a copy of the url before we pass along to the
 	// Request. This ensures if a transport out of our control wants
@@ -84,7 +93,13 @@ func newDuplexHTTPCall(
 	url.Path = spec.Procedure
 	// RawPath must align with Path; clearing avoids stale values.
 	url.RawPath = ""
-	pipeReader, pipeWriter := io.Pipe()
+	var pipeReader io.ReadCloser
+	var pipeWriter requestBodyWriter
+	if writeBuffering {
+		pipeReader, pipeWriter = newBufferedPipe()
+	} else {
+		pipeReader, pipeWriter = io.Pipe()
+	}
 	requestCtx, cancelRequest := context.WithCancel(ctx)
 
 	// todo(DMwangnima): remove cloneURL logic in WithContext
@@ -128,8 +143,10 @@ func newDuplexHTTPCall(
 func (d *duplexHTTPCall) Write(data []byte) (int, error) {
 	// ensure stream has been initialized
 	d.ensureRequestMade()
-	if err := d.checkBeforeWrite(); err != nil {
-		return 0, err
+	// Before we send any data, check if the context has been canceled.
+	if err := d.ctx.Err(); err != nil {
+		d.SetError(err)
+		return 0, wrapIfContextError(err)
 	}
 	// It's safe to write to this side of the pipe while net/http concurrently
 	// reads from the other side.
@@ -145,17 +162,6 @@ func (d *duplexHTTPCall) Write(data []byte) (int, error) {
 		return bytesWritten, io.EOF
 	}
 	return bytesWritten, err
-}
-
-// checkBeforeWrite checks cancellation without starting a live request, so
-// buffered writes can keep request headers mutable until their first flush.
-func (d *duplexHTTPCall) checkBeforeWrite() error {
-	if err := d.ctx.Err(); err != nil {
-		d.ensureRequestMade()
-		d.SetError(err)
-		return wrapIfContextError(err)
-	}
-	return nil
 }
 
 // CloseWrite closes the request body. Callers *must* call CloseWrite before Read when
@@ -176,6 +182,14 @@ func (d *duplexHTTPCall) CloseWrite() error {
 	// forever. To make sure users don't have to worry about this, the generated
 	// code for unary, client streaming, and server streaming RPCs must call
 	// CloseWrite automatically rather than requiring the user to do it.
+	if err := d.ctx.Err(); err != nil {
+		// A clean close would end the request normally, so the server would
+		// see the stream finish before it sees the cancellation. Fail the
+		// request body instead, which makes the transport reset the stream.
+		err = wrapIfContextError(err)
+		_ = d.requestBodyWriter.CloseWithError(err)
+		return err
+	}
 	return d.requestBodyWriter.Close()
 }
 

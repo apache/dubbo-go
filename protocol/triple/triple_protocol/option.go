@@ -96,12 +96,12 @@ func (o *withoutUnaryFastPathOption) applyToClient(config *clientConfig) {
 // Buffering is on by default; disable it to restore the baseline write path, or
 // as a rollback switch when buffering misbehaves under a specific workload.
 //
-// Buffering trades a little first-byte latency for throughput: the first Send
-// no longer puts the request headers on the wire, they leave with the first
-// flush. The win comes from streams that queue several sends before reading, or
-// that only flush when the request side closes; a strictly alternating
-// Send-then-Receive pattern flushes one message per Receive, so the batch size
-// collapses to one and saves no syscalls.
+// With buffering, Send copies the message into a 32 KiB request buffer and
+// returns, and the HTTP transport takes everything buffered on each read. A
+// message sent while the transport is idle goes out at once; messages sent
+// while it is still writing earlier ones leave together, so a burst of small
+// messages costs one transport write per batch. Without buffering, each Send
+// waits until the transport has read its message.
 //
 // It applies to every call routed through duplexHTTPCall, covering both the
 // gRPC and the Triple wire, streaming calls, and unary calls that don't take
