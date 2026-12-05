@@ -18,6 +18,9 @@
 package hessian2
 
 import (
+	"bufio"
+	"bytes"
+	"errors"
 	"reflect"
 	"sync"
 	"testing"
@@ -25,6 +28,7 @@ import (
 
 import (
 	hessian "github.com/apache/dubbo-go-hessian2"
+	"github.com/apache/dubbo-go-hessian2/java_exception"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -231,4 +235,85 @@ func TestVersion2Int(t *testing.T) {
 
 	v = version2Int("2.1.3.4.5")
 	assert.Equal(t, 201030405, v)
+}
+
+func TestPackResponsePlainError(t *testing.T) {
+	header := DubboHeader{
+		SerialID:       2,
+		Type:           PackageResponse,
+		ID:             1,
+		ResponseStatus: Response_OK,
+	}
+
+	t.Run("plain Go error encodes as RuntimeException and survives decode", func(t *testing.T) {
+		raw, err := packResponse(header, &DubboResponse{
+			Exception: errors.New("plain provider error"),
+		})
+		require.NoError(t, err)
+
+		decoder := hessian.NewDecoder(raw[HEADER_LENGTH:])
+		rspType, err := decoder.Decode()
+		require.NoError(t, err)
+		assert.EqualValues(t, RESPONSE_WITH_EXCEPTION, rspType)
+
+		expt, err := decoder.Decode()
+		require.NoError(t, err)
+		throwabler, ok := expt.(java_exception.Throwabler)
+		require.True(t, ok, "expected java_exception.Throwabler, got %T", expt)
+		assert.Equal(t, "java.lang.RuntimeException", throwabler.JavaClassName())
+		assert.Equal(t, "plain provider error", throwabler.Error())
+
+		codecR := NewHessianCodec(bufio.NewReader(bytes.NewReader(raw)))
+		gotHeader := &DubboHeader{}
+		require.NoError(t, codecR.ReadHeader(gotHeader))
+		gotResp := &DubboResponse{}
+		require.NoError(t, codecR.ReadBody(gotResp))
+		require.Error(t, gotResp.Exception)
+		assert.Contains(t, gotResp.Exception.Error(), "plain provider error")
+		ge, ok := gotResp.Exception.(*hessian.GenericException)
+		require.True(t, ok, "expected *hessian.GenericException, got %T", gotResp.Exception)
+		assert.Equal(t, "java.lang.RuntimeException", ge.ExceptionClass)
+		assert.Equal(t, "plain provider error", ge.ExceptionMessage)
+	})
+
+	t.Run("explicit Throwabler keeps its Java class name", func(t *testing.T) {
+		raw, err := packResponse(header, &DubboResponse{
+			Exception: java_exception.NewThrowable("explicit throwable"),
+		})
+		require.NoError(t, err)
+
+		decoder := hessian.NewDecoder(raw[HEADER_LENGTH:])
+		rspType, err := decoder.Decode()
+		require.NoError(t, err)
+		assert.EqualValues(t, RESPONSE_WITH_EXCEPTION, rspType)
+
+		expt, err := decoder.Decode()
+		require.NoError(t, err)
+		throwabler, ok := expt.(java_exception.Throwabler)
+		require.True(t, ok, "expected java_exception.Throwabler, got %T", expt)
+		assert.Equal(t, "java.lang.Throwable", throwabler.JavaClassName())
+		assert.Equal(t, "explicit throwable", throwabler.Error())
+	})
+
+	t.Run("GenericException keeps its Java class name", func(t *testing.T) {
+		raw, err := packResponse(header, &DubboResponse{
+			Exception: &hessian.GenericException{
+				ExceptionClass:   "com.example.BizException",
+				ExceptionMessage: "biz failure",
+			},
+		})
+		require.NoError(t, err)
+
+		decoder := hessian.NewDecoder(raw[HEADER_LENGTH:])
+		rspType, err := decoder.Decode()
+		require.NoError(t, err)
+		assert.EqualValues(t, RESPONSE_WITH_EXCEPTION, rspType)
+
+		expt, err := decoder.Decode()
+		require.NoError(t, err)
+		dge, ok := expt.(*java_exception.DubboGenericException)
+		require.True(t, ok, "expected *java_exception.DubboGenericException, got %T", expt)
+		assert.Equal(t, "com.example.BizException", dge.ExceptionClass)
+		assert.Equal(t, "biz failure", dge.ExceptionMessage)
+	})
 }

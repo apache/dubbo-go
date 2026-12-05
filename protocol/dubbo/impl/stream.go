@@ -274,7 +274,7 @@ func (w streamWriter) EncodeException(err error) error {
 	case java_exception.Throwabler:
 		value = ex
 	default:
-		value = java_exception.NewThrowable(err.Error())
+		value = java_exception.NewRuntimeException(err.Error())
 	}
 	return w.Encode(value)
 }
