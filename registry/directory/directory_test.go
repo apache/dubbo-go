@@ -36,6 +36,7 @@ import (
 
 import (
 	"dubbo.apache.org/dubbo-go/v3/cluster/cluster"
+	_ "dubbo.apache.org/dubbo-go/v3/cluster/cluster/failover"
 	_ "dubbo.apache.org/dubbo-go/v3/cluster/router/tag"
 	"dubbo.apache.org/dubbo-go/v3/common"
 	common_cfg "dubbo.apache.org/dubbo-go/v3/common/config"
@@ -217,6 +218,64 @@ func Test_Destroy(t *testing.T) {
 	assert.Empty(t, registryDirectory.snapshotCacheInvokers())
 	assert.Zero(t, registry.CountSyncMapEntries(registryDirectory.cacheInvokersMap))
 	assert.False(t, registryDirectory.IsAvailable())
+}
+
+func TestRegistryDirectoryRemovesRPCStatus(t *testing.T) {
+	dir := newRegistryDirectoryForConcurrencyTest(t)
+	dir.GetURL().SubURL.SetParam(constant.ClusterKey, constant.DefaultCluster)
+	t.Cleanup(func() {
+		if !dir.IsDestroyed() {
+			dir.Destroy()
+		}
+	})
+
+	const method = "test"
+	type invokerStatus struct {
+		url     *common.URL
+		service *protocolbase.RPCStatus
+		method  *protocolbase.RPCStatus
+	}
+	cacheInvoker := func(rawURL string) invokerStatus {
+		t.Helper()
+		url := mustURL(t, rawURL)
+		dir.cacheInvokersMap.Store(url.GetCacheInvokerMapKey(), protocolbase.NewBaseInvoker(url))
+		t.Cleanup(func() { protocolbase.RemoveURLStatus(url) })
+		protocolbase.BeginCount(url, method)
+		protocolbase.EndCount(url, method, 100, true)
+		serviceStatus := protocolbase.GetURLStatus(url)
+		methodStatus := protocolbase.GetMethodStatus(url, method)
+		require.Equal(t, int32(1), serviceStatus.GetTotal())
+		require.Equal(t, int32(1), methodStatus.GetTotal())
+		return invokerStatus{url: url, service: serviceStatus, method: methodStatus}
+	}
+	closing := cacheInvoker("dubbo://127.0.0.1:20000/RPCStatusService?group=g1")
+	remaining := []invokerStatus{
+		cacheInvoker("dubbo://127.0.0.1:20001/RPCStatusService?group=g1"),
+		cacheInvoker("dubbo://127.0.0.1:20002/RPCStatusService?group=g1"),
+		cacheInvoker("dubbo://127.0.0.1:20003/RPCStatusService?group=g2"),
+	}
+	dir.setNewInvokers()
+
+	assertStatusCleared := func(previous invokerStatus) {
+		t.Helper()
+		serviceStatus := protocolbase.GetURLStatus(previous.url)
+		methodStatus := protocolbase.GetMethodStatus(previous.url, method)
+		assert.NotSame(t, previous.service, serviceStatus, previous.url.Location)
+		assert.NotSame(t, previous.method, methodStatus, previous.url.Location)
+		assert.Equal(t, &protocolbase.RPCStatus{}, serviceStatus, previous.url.Location)
+		assert.Equal(t, &protocolbase.RPCStatus{}, methodStatus, previous.url.Location)
+	}
+	require.True(t, dir.RemoveClosingInstance(closing.url.GetCacheInvokerMapKey()))
+	assertStatusCleared(closing)
+	require.Len(t, dir.snapshotCacheInvokers(), 2)
+	for _, status := range remaining {
+		assert.Same(t, status.service, protocolbase.GetURLStatus(status.url), status.url.Location)
+		assert.Same(t, status.method, protocolbase.GetMethodStatus(status.url, method), status.url.Location)
+	}
+	dir.Destroy()
+	for _, status := range remaining {
+		assertStatusCleared(status)
+	}
 }
 
 func Test_List(t *testing.T) {

@@ -612,6 +612,7 @@ func (dir *RegistryDirectory) uncacheInvokerWithKey(key string) protocolbase.Inv
 		if !valid {
 			return nil
 		}
+		protocolbase.RemoveURLStatus(invoker.GetURL())
 		return invoker
 	}
 	return nil
@@ -846,13 +847,17 @@ func (dir *RegistryDirectory) Destroy() {
 		}
 
 		invokers := dir.swapCacheInvokers()
+		// The invoker list may contain group wrappers. Clear each cached provider's status before destruction.
+		dir.cacheInvokersMap.Range(func(key, value any) bool {
+			dir.cacheInvokersMap.Delete(key)
+			if ivk, valid := cachedInvoker(key, value); valid {
+				protocolbase.RemoveURLStatus(ivk.GetURL())
+			}
+			return true
+		})
 		for _, ivk := range invokers {
 			ivk.Destroy()
 		}
-		dir.cacheInvokersMap.Range(func(key, value any) bool {
-			dir.cacheInvokersMap.Delete(key)
-			return true
-		})
 		dir.registerLock.Lock()
 		dir.cachedProviderEvents = nil
 		dir.registerLock.Unlock()

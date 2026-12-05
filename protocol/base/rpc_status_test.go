@@ -97,6 +97,34 @@ func TestEndCountMaxElapsedConcurrent(t *testing.T) {
 	}
 }
 
+func TestRemoveURLStatus(t *testing.T) {
+	defer CleanAllStatus()
+
+	url1, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	url2, err := common.NewURL("dubbo://localhost:20001/com.ikurento.user.UserProvider")
+	require.NoError(t, err)
+	const method = "test"
+	for _, url := range []*common.URL{url1, url2} {
+		BeginCount(url, method)
+		EndCount(url, method, 100, true)
+	}
+	url2ServiceStatus := GetURLStatus(url2)
+	url2MethodStatus := GetMethodStatus(url2, method)
+
+	RemoveURLStatus(url1)
+	assert.NotPanics(t, func() { RemoveURLStatus(nil) })
+
+	_, serviceExists := serviceStatistic.Load(url1.Key())
+	assert.False(t, serviceExists)
+	_, methodsExist := methodStatistics.Load(url1.Key())
+	assert.False(t, methodsExist)
+	assert.Same(t, url2ServiceStatus, GetURLStatus(url2))
+	assert.Same(t, url2MethodStatus, GetMethodStatus(url2, method))
+	assert.Equal(t, int32(1), url2ServiceStatus.GetTotal())
+	assert.Equal(t, int32(1), url2MethodStatus.GetTotal())
+}
+
 func TestGetMethodStatus(t *testing.T) {
 	defer CleanAllStatus()
 

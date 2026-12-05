@@ -199,6 +199,16 @@ func CleanAllStatus() {
 	invokerBlackList.Range(delete3)
 }
 
+// RemoveURLStatus removes the service and method statistics for the URL.
+func RemoveURLStatus(url *common.URL) {
+	if url == nil {
+		return
+	}
+	key := url.Key()
+	methodStatistics.Delete(key)
+	serviceStatistic.Delete(key)
+}
+
 // GetInvokerHealthyStatus get invoker's conn healthy status
 func GetInvokerHealthyStatus(invoker Invoker) bool {
 	_, found := invokerBlackList.Load(invoker.GetURL().GetCacheInvokerMapKey())
