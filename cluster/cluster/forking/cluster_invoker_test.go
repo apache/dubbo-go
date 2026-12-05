@@ -19,6 +19,7 @@ package forking
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -126,5 +127,143 @@ func TestForkingInvokeCancelsOutstandingCalls(t *testing.T) {
 			}
 			require.NoError(t, ctx.Err(), "fork cancellation must not cancel the caller's context")
 		})
+	}
+}
+
+func TestForkingInvokeIgnoresFastErrorAndReturnsFirstSuccess(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	u := common.NewURLWithOptions(common.WithProtocol("dubbo"))
+	u.AddParam(constant.ForksKey, "-1")
+	u.AddParam(constant.TimeoutKey, "0s") // Disable the Forking timer.
+	fastFailed := make(chan struct{})
+	want := &result.RPCResult{Rest: "healthy provider"}
+	providers := []base.Invoker{
+		&contextTestInvoker{
+			BaseInvoker: base.NewBaseInvoker(u),
+			invoke: func(context.Context) result.Result {
+				close(fastFailed)
+				return &result.RPCResult{Err: errors.New("fast provider failed")}
+			},
+		},
+		&contextTestInvoker{
+			BaseInvoker: base.NewBaseInvoker(u),
+			invoke: func(ctx context.Context) result.Result {
+				<-fastFailed
+				select {
+				case <-time.After(30 * time.Millisecond):
+					if err := ctx.Err(); err != nil {
+						return &result.RPCResult{Err: err}
+					}
+					return want
+				case <-ctx.Done():
+					return &result.RPCResult{Err: ctx.Err()}
+				}
+			},
+		},
+	}
+	clusterInvoker := newForkingClusterInvoker(static.NewDirectory(providers))
+	got := clusterInvoker.Invoke(ctx, &invocation.RPCInvocation{})
+	require.NoError(t, got.Error())
+	require.Same(t, want, got)
+}
+
+func TestForkingInvokeAllFailed(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	u := common.NewURLWithOptions(common.WithProtocol("dubbo"))
+	u.AddParam(constant.ForksKey, "-1")
+	u.AddParam(constant.TimeoutKey, "5s")
+	fastFailed := make(chan struct{})
+	lastErr := errors.New("second provider failed")
+	providers := []base.Invoker{
+		&contextTestInvoker{
+			BaseInvoker: base.NewBaseInvoker(u),
+			invoke: func(context.Context) result.Result {
+				close(fastFailed)
+				return &result.RPCResult{Err: errors.New("first provider failed")}
+			},
+		},
+		&contextTestInvoker{
+			BaseInvoker: base.NewBaseInvoker(u),
+			invoke: func(ctx context.Context) result.Result {
+				<-fastFailed
+				select {
+				case <-time.After(30 * time.Millisecond):
+					return &result.RPCResult{Err: lastErr}
+				case <-ctx.Done():
+					return &result.RPCResult{Err: ctx.Err()}
+				}
+			},
+		},
+	}
+	clusterInvoker := newForkingClusterInvoker(static.NewDirectory(providers))
+	start := time.Now()
+	got := clusterInvoker.Invoke(t.Context(), &invocation.RPCInvocation{})
+	require.Less(t, time.Since(start), time.Second)
+	require.ErrorIs(t, got.Error(), lastErr)
+	require.NotEqual(t, lastErr, got.Error(), "the cluster error should wrap the provider error")
+}
+
+func TestForkingInvokeHonorsContextCancellation(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	u := common.NewURLWithOptions(common.WithProtocol("dubbo"))
+	u.AddParam(constant.ForksKey, "-1")
+	u.AddParam(constant.TimeoutKey, "5s")
+	const calls = 2
+	started := make(chan struct{}, calls)
+	canceled := make(chan error, calls)
+	release := make(chan struct{})
+	defer close(release)
+	providers := make([]base.Invoker, 0, calls)
+	for range calls {
+		providers = append(providers, &contextTestInvoker{
+			BaseInvoker: base.NewBaseInvoker(u),
+			invoke: func(ctx context.Context) result.Result {
+				started <- struct{}{}
+				<-ctx.Done()
+				canceled <- ctx.Err()
+				// Hold provider results until the caller has checked that Invoke returned.
+				<-release
+				return &result.RPCResult{Err: ctx.Err()}
+			},
+		})
+	}
+	clusterInvoker := newForkingClusterInvoker(static.NewDirectory(providers))
+	returned := make(chan result.Result, 1)
+	go func() {
+		returned <- clusterInvoker.Invoke(ctx, &invocation.RPCInvocation{})
+	}()
+	startDeadline := time.NewTimer(time.Second)
+	defer startDeadline.Stop()
+	for range calls {
+		select {
+		case <-started:
+		case <-startDeadline.C:
+			t.Fatal("forked calls did not start")
+		}
+	}
+	cancelTimer := time.AfterFunc(30*time.Millisecond, cancel)
+	defer cancelTimer.Stop()
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	select {
+	case got := <-returned:
+		require.ErrorIs(t, got.Error(), context.Canceled)
+	case <-deadline.C:
+		t.Fatal("forking Invoke did not return promptly after the caller canceled")
+	}
+	for range calls {
+		select {
+		case err := <-canceled:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-deadline.C:
+			t.Fatal("forked calls did not observe cancellation")
+		}
 	}
 }

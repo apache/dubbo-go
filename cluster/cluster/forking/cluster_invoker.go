@@ -26,12 +26,6 @@ import (
 )
 
 import (
-	"github.com/Workiva/go-datastructures/queue"
-
-	"github.com/dubbogo/gost/log/logger"
-)
-
-import (
 	"dubbo.apache.org/dubbo-go/v3/cluster/cluster/base"
 	"dubbo.apache.org/dubbo-go/v3/cluster/directory"
 	"dubbo.apache.org/dubbo-go/v3/common"
@@ -77,49 +71,63 @@ func (invoker *forkingClusterInvoker) Invoke(ctx context.Context, invocation pro
 		}
 	}
 
-	resultQ := queue.New(1)
-	// Dispose on every exit so late results cannot accumulate in a discarded queue.
-	defer resultQ.Dispose()
+	if err := ctx.Err(); err != nil {
+		return &result.RPCResult{Err: err}
+	}
+	if len(selected) == 0 {
+		return &result.RPCResult{Err: errors.New("forking invocation selected no providers")}
+	}
+
+	// Each fork can send its result even if Invoke has already returned.
+	resCh := make(chan result.Result, len(selected))
 	forkCtx, cancel := context.WithCancel(ctx)
 	// Cancellation is best-effort: providers must honor the context to stop early.
 	defer cancel()
 
 	for _, ivk := range selected {
 		go func(k protocolbase.Invoker) {
-			result := k.Invoke(forkCtx, invocation)
-			if err := resultQ.Put(result); err != nil {
-				if errors.Is(err, queue.ErrDisposed) {
-					logger.Debugf("[Cluster][Forking] resultQ already disposed: %v", err)
-				} else {
-					logger.Errorf("[Cluster][Forking] resultQ put failed with exception err=%v", err)
-				}
-			}
+			resCh <- k.Invoke(forkCtx, invocation)
 		}(ivk)
 	}
 
-	rsps, err := resultQ.Poll(1, timeout)
-	// Stop remaining calls as soon as polling completes, including on timeout.
-	cancel()
-	if err != nil {
-		return &result.RPCResult{
-			Err: fmt.Errorf("failed to forking invoke provider %v, "+
-				"but no luck to perform the invocation. Last error is: %v", selected, err),
+	// A non-positive timeout disables the Forking timer.
+	var timeoutCh <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+	var lastErr error
+	for range selected {
+		select {
+		case res := <-resCh:
+			// A provider may send its result as the caller's context is canceled.
+			if err := ctx.Err(); err != nil {
+				return &result.RPCResult{Err: err}
+			}
+			if res == nil {
+				lastErr = errors.New("forking provider returned a nil result")
+				continue
+			}
+			lastErr = res.Error()
+			if lastErr == nil {
+				return res
+			}
+		case <-ctx.Done():
+			return &result.RPCResult{Err: ctx.Err()}
+		case <-timeoutCh:
+			if err := ctx.Err(); err != nil {
+				return &result.RPCResult{Err: err}
+			}
+			return &result.RPCResult{Err: fmt.Errorf("forking invocation timed out after %s", timeout)}
 		}
 	}
-	if len(rsps) == 0 {
-		return &result.RPCResult{Err: fmt.Errorf("failed to forking invoke provider %v, but no resp", selected)}
-	}
-
-	res, ok := rsps[0].(result.Result)
-	if !ok {
-		return &result.RPCResult{Err: fmt.Errorf("failed to forking invoke provider %v, but not legal resp", selected)}
-	}
-	return res
+	return &result.RPCResult{Err: fmt.Errorf("all forked providers failed: %w", lastErr)}
 }
 
-// getTimeout returns how long to wait for the first forked result, which is the
-// timeout the forked calls run with: the per-call timeout if one is set,
-// otherwise the reference timeout. Both are duration strings such as "3s".
+// getTimeout returns how long to wait for a successful forked result.
+// It uses the per-call timeout if set, otherwise the reference timeout.
+// Both are duration strings such as "3s".
 func getTimeout(url *common.URL, invocation protocolbase.Invocation) time.Duration {
 	if v, ok := invocation.GetAttachment(constant.TimeoutKey); ok {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
