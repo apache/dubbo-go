@@ -19,10 +19,14 @@ package getty
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 )
 
 import (
+	getty "github.com/apache/dubbo-getty"
+
 	"github.com/opentracing/opentracing-go"
 	"github.com/opentracing/opentracing-go/mocktracer"
 
@@ -33,6 +37,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
+	"dubbo.apache.org/dubbo-go/v3/remoting"
 )
 
 // test rebuild the ctx
@@ -74,4 +79,99 @@ func rebuildCtx(inv *invocation.RPCInvocation) context.Context {
 		ctx = context.WithValue(ctx, constant.TracingRemoteSpanCtx, spanCtx)
 	}
 	return ctx
+}
+
+// mockServerSession embeds getty.Session and overrides only the methods reached by
+// OnMessage/OnCron/bindRequestContext. GetActive returns the zero time so OnCron always
+// sees a timeout. The attribute store mirrors getty: per-session lock, discarded on Close.
+type mockServerSession struct {
+	getty.Session
+	mu    sync.RWMutex
+	attrs map[any]any
+}
+
+func (s *mockServerSession) Stat() string { return "mock-session" }
+
+func (s *mockServerSession) GetActive() time.Time { return time.Time{} }
+
+func (s *mockServerSession) WritePkg(any, time.Duration) (int, int, error) { return 0, 0, nil }
+
+func (s *mockServerSession) SetAttribute(key, value any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.attrs == nil {
+		s.attrs = make(map[any]any)
+	}
+	s.attrs[key] = value
+}
+
+func (s *mockServerSession) GetAttribute(key any) any {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.attrs[key]
+}
+
+func (s *mockServerSession) Close() {
+	s.mu.Lock()
+	s.attrs = nil
+	s.mu.Unlock()
+}
+
+// TestRpcServerHandlerConcurrentReqNum guards reqNum against lost updates and data
+// races: OnMessage increments it atomically outside the lock, OnCron reads it atomically.
+func TestRpcServerHandlerConcurrentReqNum(t *testing.T) {
+	// zero sessionTimeout sends OnCron down the timeout branch, the only reader of reqNum
+	h := NewRpcServerHandler(1, 0, &Server{})
+	session := &mockServerSession{}
+	require.NoError(t, h.OnOpen(session))
+	h.rwlock.RLock()
+	rs := h.sessionMap[session]
+	h.rwlock.RUnlock()
+	require.NotNil(t, rs)
+
+	pkg := &remoting.DecodeResult{IsRequest: true, Result: &remoting.Request{Event: true}}
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Go(func() {
+			h.OnMessage(session, pkg)
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, int32(100), rs.GetReqNum())
+
+	// OnCron releases the timed-out session mid-flight, so the count is only bounded;
+	// the real check here is that -race reports nothing.
+	for range 100 {
+		wg.Go(func() {
+			h.OnMessage(session, pkg)
+		})
+	}
+	wg.Go(func() {
+		h.OnCron(session)
+	})
+	wg.Wait()
+	assert.LessOrEqual(t, rs.GetReqNum(), int32(200))
+}
+
+// TestRpcServerHandlerBindRequestContext covers the session states a request can
+// observe: live (ctx usable), released (ctx canceled), closed (attribute gone).
+func TestRpcServerHandlerBindRequestContext(t *testing.T) {
+	h := NewRpcServerHandler(1, 0, &Server{})
+	session := &mockServerSession{}
+	require.NoError(t, h.OnOpen(session))
+	invoc := invocation.NewRPCInvocation("method", nil, nil)
+
+	cancel := h.bindRequestContext(session, invoc)
+	require.NoError(t, invoc.Context().Err())
+	cancel()
+
+	h.releaseSession(session)
+	cancel = h.bindRequestContext(session, invoc)
+	require.ErrorIs(t, invoc.Context().Err(), context.Canceled)
+	cancel()
+
+	session.Close()
+	cancel = h.bindRequestContext(session, invoc)
+	require.ErrorIs(t, invoc.Context().Err(), context.Canceled)
+	cancel()
 }
