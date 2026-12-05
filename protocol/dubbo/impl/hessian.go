@@ -135,7 +135,7 @@ func encodeResponseException(encoder valueEncoder, exception error) error {
 	case java_exception.Throwabler:
 		value = ex
 	default:
-		value = java_exception.NewThrowable(exception.Error())
+		value = java_exception.NewRuntimeException(exception.Error())
 	}
 	return encodeHessianValue(encoder, value, "response exception")
 }
