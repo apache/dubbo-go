@@ -104,7 +104,7 @@ Every RPC series carries exactly these labels, on both sides:
 | `hostname` | Local host name | 1 per process |
 | `ip` | Local IP | 1 per process |
 | `interface` | Service interface, e.g. `org.apache.dubbo.UserService` | Bounded by code |
-| `method` | RPC method name | Bounded by code |
+| `method` | RPC method name; for a generic call, the method it invokes | Bounded by code |
 | `group` | Service group, empty when unset | Bounded by config |
 | `version` | Service version, empty when unset | Bounded by config |
 | `protocol` | RPC protocol from the service URL: `dubbo`, `tri`, ... | Bounded by config |
@@ -136,7 +136,7 @@ Provider and consumer share one taxonomy. It mirrors Java Dubbo's
 | Category | Metric suffix | Java code | Sources in dubbo-go |
 | --- | --- | --- | --- |
 | timeout | `requests_timeout_total` | `TIMEOUT_EXCEPTION`, `TIMEOUT_TERMINATE` | Triple `DeadlineExceeded`; expired `context` deadline; Getty client read timeout; Dubbo `CLIENT_TIMEOUT`/`SERVER_TIMEOUT` status |
-| limit | `requests_limit_total` | `LIMIT_EXCEEDED_EXCEPTION` | Triple `ResourceExhausted`; Sentinel default fallback (consumer side, see known limits) |
+| limit | `requests_limit_total` | `LIMIT_EXCEEDED_EXCEPTION` | Triple `ResourceExhausted`; provider `tps` and `execute` rejections; Sentinel default fallback (provider and consumer) |
 | service_unavailable | `requests_failed_service_unavailable_total` | `FORBIDDEN_EXCEPTION`, `NO_INVOKER_AVAILABLE_AFTER_FILTER`, `METHOD_NOT_FOUND` | Triple `Unavailable`/`PermissionDenied`; destroyed invoker; closed remoting client; provider service or method not found; Dubbo `SERVICE_NOT_FOUND` status |
 | business | `requests_business_failed_total` | `BIZ_EXCEPTION` | Triple `BizError`; error returned by the provider service implementation; Dubbo exception payload with status `OK` |
 | network | `requests_failed_network_total` | `NETWORK_EXCEPTION` | Confirmed transport failure (`net.OpError` at Getty write / Triple HTTP Do); no Getty session; closed Getty client |
@@ -166,12 +166,19 @@ Known limits:
   payload. The wire cannot tell them apart from application exceptions, so the
   consumer counts them as business. The provider counts them precisely.
 - A failure is only visible to metrics if the metrics filter wraps the filter
-  that produced it. The framework places the metrics filter with the default
-  filters: on the consumer, configured reference filters such as
-  `sentinel-consumer` run inside it, so their rejections count as limit. On the
-  provider, a configured `service.filter` such as `sentinel-provider` runs
-  outside it, so the provider does not count those rejections, and a Dubbo
-  consumer sees them as business (status `OK` plus an exception payload).
+  that produced it.
+  - Provider: `metrics` runs before every other filter, after
+    `otelServerTrace`, so rejections by `tps`, `execute`, `sentinel-provider`
+    and the adaptive service filter are counted. `tps` and `execute`
+    rejections count as limit; adaptive service rejections count as unknown.
+  - Consumer: configured reference filters such as `sentinel-consumer` run
+    inside `metrics` unless they are placed before `default`.
+- A custom rejected handler for `tps` or `execute` still counts as limit when
+  it returns a plain error. An error that carries its own classification, such
+  as a Triple `ResourceExhausted` status or an `rpcerror` kind, keeps it.
+- Consumers see a provider's `tps` or `execute` rejection differently by
+  protocol: a Triple consumer as service_unavailable (`UNAVAILABLE`), a Dubbo
+  protocol consumer as business (status `OK` plus an exception payload).
 - Failures raised by the cluster before a provider invoker is selected, such
   as "no provider available", happen outside the per-invoker filter chain, so
   consumer metrics do not count them. Java counts them as service_unavailable.

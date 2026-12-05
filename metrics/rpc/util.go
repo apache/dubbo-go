@@ -46,7 +46,7 @@ func buildLabels(url *common.URL, invocation base.Invocation) map[string]string 
 		constant.TagHostname:           common.GetLocalHostName(),
 		constant.TagIp:                 common.GetLocalIp(),
 		constant.TagInterface:          url.Service(),
-		constant.TagMethod:             invocation.MethodName(),
+		constant.TagMethod:             invocation.ActualMethodName(),
 		constant.TagGroup:              url.Group(),
 		constant.TagVersion:            url.GetParam(constant.VersionKey, ""),
 		constant.TagProtocol:           metricProtocol(url),

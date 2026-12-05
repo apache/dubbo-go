@@ -407,14 +407,18 @@ func (svcOpts *ServiceOptions) getUrlMap() url.Values {
 	if svcConf.Filter == "" {
 		filters = constant.DefaultServiceFilters
 	}
+	if metrics.Enable != nil && *metrics.Enable {
+		// Before the other provider filters (after tracing, as in Dubbo Java),
+		// so limit-filter rejections are counted by provider metrics.
+		// MergeFilterNames below deduplicates an already listed metrics filter
+		// and honors -metrics suppression.
+		filters = constant.MetricsFilterKey + "," + filters
+	}
 	filters = extension.MergeFilterNames(filters, svcOpts.srvOpts.extensionFilterNames)
 	if svcOpts.Provider != nil && svcOpts.Provider.AdaptiveService {
 		// Merge rather than append: a service that already lists the filter
 		// must run it once, or each call would take two limiter slots.
 		filters = extension.MergeFilterNames(filters, []string{constant.AdaptiveServiceProviderFilterKey})
-	}
-	if metrics.Enable != nil && *metrics.Enable {
-		filters += fmt.Sprintf(",%s", constant.MetricsFilterKey)
 	}
 	if tracing.Enable != nil && *tracing.Enable {
 		// First, as in Dubbo Java, so the other provider filters run inside the

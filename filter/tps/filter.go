@@ -45,6 +45,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/filter"
 	_ "dubbo.apache.org/dubbo-go/v3/filter/handler"
 	_ "dubbo.apache.org/dubbo-go/v3/filter/tps/limiter"
@@ -97,6 +98,7 @@ func (t *tpsLimitFilter) Invoke(ctx context.Context, invoker base.Invoker, invoc
 		if err != nil {
 			logger.CtxWarnf(ctx, "[Filter][TPS] get rejected execution handler failed, err=%v", err)
 		} else {
+			rpcerror.RecordKind(ctx, rpcerror.KindLimit)
 			return rejectedExecutionHandler.RejectedExecution(url, invocation)
 		}
 	}
