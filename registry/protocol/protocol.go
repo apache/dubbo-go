@@ -22,8 +22,10 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -81,12 +83,18 @@ func newRegistryProtocol() *registryProtocol {
 	}
 }
 
-func (proto *registryProtocol) getRegistry(registryUrl *common.URL) registry.Registry {
-	namespace := registryUrl.GetParam(constant.RegistryNamespaceKey, "")
+// registryCacheKey identifies a registry: two registry URLs with the same key
+// share one registry instance.
+func registryCacheKey(registryUrl *common.URL) string {
 	cacheKey := registryUrl.PrimitiveURL
-	if namespace != "" {
+	if namespace := registryUrl.GetParam(constant.RegistryNamespaceKey, ""); namespace != "" {
 		cacheKey = cacheKey + "?" + constant.NacosNamespaceID + "=" + namespace
 	}
+	return cacheKey
+}
+
+func (proto *registryProtocol) getRegistry(registryUrl *common.URL) registry.Registry {
+	cacheKey := registryCacheKey(registryUrl)
 	if actualReg, loaded := proto.registries.Load(cacheKey); loaded {
 		reg, ok := cachedRegistry(actualReg, cacheKey)
 		if !ok {
@@ -305,6 +313,7 @@ func (proto *registryProtocol) Export(originInvoker base.Invoker) base.Exporter 
 		registeredProviderUrl := getUrlToRegistry(providerUrl, registryUrl)
 
 		err := reg.Register(registeredProviderUrl)
+		exporter.recordRegistration(registryUrl, reg, registeredProviderUrl, err == nil)
 		if err != nil {
 			logger.Errorf("[Registry] provider service %v register registry %v error, err=%s",
 				providerUrl.Key(), registryUrl.Key(), err.Error())
@@ -346,6 +355,12 @@ func (proto *registryProtocol) reExport(invoker base.Invoker, newUrl *common.URL
 	if oldExporter, loaded := proto.bounds.Load(key); loaded {
 		wrappedNewInvoker := newInvokerDelegate(invoker, newUrl)
 		oldExporter.(base.Exporter).UnExport()
+		// Only the registry of this invoker registers the new URL; keep what
+		// the other registries hold so that shutdown still unregisters it.
+		var carried []*registration
+		if old, ok := oldExporter.(*exporterChangeableWrapper); ok {
+			carried = old.registrationsExcept(registryCacheKey(getRegistryUrl(invoker)))
+		}
 		proto.bounds.Delete(key)
 
 		oldProviderURL := getProviderUrl(invoker)
@@ -357,7 +372,9 @@ func (proto *registryProtocol) reExport(invoker base.Invoker, newUrl *common.URL
 		if err := registerServiceMap(invoker); err != nil {
 			logger.Errorf("[Registry] reExport failed, err=%s", err.Error())
 		}
-		proto.Export(wrappedNewInvoker)
+		if exporter, ok := proto.Export(wrappedNewInvoker).(*exporterChangeableWrapper); ok {
+			exporter.adoptRegistrations(carried)
+		}
 		// TODO:  unregister & unsubscribe
 	}
 }
@@ -538,18 +555,13 @@ func getSubscribedOverrideUrl(providerUrl *common.URL) *common.URL {
 
 // Destroy registry protocol
 func (proto *registryProtocol) Destroy() {
+	proto.unregisterAll()
 	proto.bounds.Range(func(key, value any) bool {
 		// protocol holds the exporters actually, instead, registry holds them in order to avoid export repeatedly, so
 		// the work for unexport should be finished in protocol.UnExport(), see also config.destroyProviderProtocols().
 		exporter := value.(*exporterChangeableWrapper)
-		reg := proto.getRegistry(getRegistryUrl(exporter.originInvoker))
-		if reg == nil {
-			logger.Warnf("[Registry] skip unregister because no valid registry was found, url=%s", exporter.registerUrl.String())
-		} else {
-			if err := reg.UnRegister(exporter.registerUrl); err != nil {
-				logger.Warnf("[Registry] unRegister consumer url failed, url=%s err=%v", exporter.registerUrl.String(), err)
-			}
-			proto.unsubscribeOverrideListener(reg, exporter.subscribeUrl)
+		for _, r := range exporter.allRegistrations() {
+			proto.unsubscribeOverrideListener(r.reg, exporter.subscribeUrl)
 		}
 		proto.serviceConfigurationListeners.Delete(getProviderUrl(exporter.originInvoker).ServiceKey())
 
@@ -607,18 +619,85 @@ func destroyWaitDuration(url *common.URL) time.Duration {
 // UnregisterRegistries only unregisters exported services from registries during graceful shutdown.
 // Protocol servers keep running until the later destroy phase.
 func (proto *registryProtocol) UnregisterRegistries() {
+	proto.unregisterAll()
+}
+
+// unregisterAll removes every registered export from every registry it was
+// registered to. An interface-level registry drops each provider URL that is
+// recorded as registered. An application-level registry drops its whole
+// instance once, which also clears its metadata. It does so whenever any
+// export was recorded for it, registered or not: a failed per-service update
+// can leave the record behind the instance, and the instance must not outlive
+// the shutdown.
+func (proto *registryProtocol) unregisterAll() {
+	instanceRegistries := make(map[string]registry.ServiceDiscoveryRegistry)
+	instanceRecords := make(map[string][]*registration)
 	proto.bounds.Range(func(_, value any) bool {
 		exporter := value.(*exporterChangeableWrapper)
-		reg := proto.getRegistry(getRegistryUrl(exporter.originInvoker))
-		if reg == nil {
-			logger.Warnf("[Registry] skip unregister because no valid registry was found, url=%s", exporter.registerUrl.String())
-			return true
-		}
-		if err := reg.UnRegister(exporter.registerUrl); err != nil {
-			logger.Warnf("[Registry] unRegister consumer url failed, url=%s err=%v", exporter.registerUrl.String(), err)
+		for _, r := range exporter.allRegistrations() {
+			if sdr, ok := r.reg.(registry.ServiceDiscoveryRegistry); ok {
+				instanceRegistries[r.registryKey] = sdr
+				instanceRecords[r.registryKey] = append(instanceRecords[r.registryKey], r)
+				continue
+			}
+			// Claim the entry so that a concurrent unregister does not
+			// unregister it twice, and give it back on failure.
+			if !r.registered.CompareAndSwap(true, false) {
+				continue
+			}
+			if err := r.reg.UnRegister(r.registeredURL); err != nil {
+				r.registered.Store(true)
+				logger.Warnf("[Registry] unregister provider url failed, url=%s registry=%s err=%v",
+					r.registeredURL.String(), r.registryKey, err)
+			}
 		}
 		return true
 	})
+	for key, sdr := range instanceRegistries {
+		if err := sdr.UnRegisterService(); err != nil {
+			logger.Warnf("[Registry] unregister application instance failed, registry=%s err=%v", key, err)
+			continue
+		}
+		for _, r := range instanceRecords[key] {
+			r.registered.Store(false)
+		}
+	}
+}
+
+// registrationState tells whether one exported service is registered to one
+// registry. A service exported to several registries has one state per
+// registry.
+type registrationState struct {
+	serviceKey    string
+	registryURL   *common.URL
+	registeredURL *common.URL
+	registered    bool
+}
+
+// registrationStates lists the registration state of every exported service
+// for every registry it was exported to, ordered by service key and then by
+// registry URL.
+func (proto *registryProtocol) registrationStates() []registrationState {
+	var states []registrationState
+	proto.bounds.Range(func(_, value any) bool {
+		exporter := value.(*exporterChangeableWrapper)
+		for _, r := range exporter.allRegistrations() {
+			states = append(states, registrationState{
+				serviceKey:    r.registeredURL.ServiceKey(),
+				registryURL:   r.registryURL.Clone(),
+				registeredURL: r.registeredURL.Clone(),
+				registered:    r.registered.Load(),
+			})
+		}
+		return true
+	})
+	sort.Slice(states, func(i, j int) bool {
+		if states[i].serviceKey != states[j].serviceKey {
+			return states[i].serviceKey < states[j].serviceKey
+		}
+		return states[i].registryURL.String() < states[j].registryURL.String()
+	})
+	return states
 }
 
 func (proto *registryProtocol) unsubscribeOverrideListener(reg registry.Registry, overrideURL *common.URL) {
@@ -696,6 +775,87 @@ type exporterChangeableWrapper struct {
 	exporter      base.Exporter
 	registerUrl   *common.URL
 	subscribeUrl  *common.URL
+
+	// registrations holds one entry per registry this export was registered
+	// to. The local export is shared by every registry of the same provider
+	// URL, so the registry dimension lives here. Guarded by registrationsMu.
+	registrations   []*registration
+	registrationsMu sync.RWMutex
+}
+
+// registration records whether an exported service is registered to one
+// registry.
+type registration struct {
+	registryKey   string
+	registryURL   *common.URL
+	reg           registry.Registry
+	registeredURL *common.URL
+	registered    atomic.Bool
+}
+
+// recordRegistration stores the outcome of registering to one registry,
+// replacing an earlier entry of the same registry.
+func (e *exporterChangeableWrapper) recordRegistration(registryURL *common.URL, reg registry.Registry,
+	registeredURL *common.URL, registered bool) {
+	// The registry URL carries the provider URL as its sub URL, which the
+	// caller keeps changing for the next registry; record it without.
+	recordedURL := registryURL.Clone()
+	recordedURL.SubURL = nil
+	r := &registration{
+		registryKey:   registryCacheKey(registryURL),
+		registryURL:   recordedURL,
+		reg:           reg,
+		registeredURL: registeredURL,
+	}
+	r.registered.Store(registered)
+
+	e.registrationsMu.Lock()
+	defer e.registrationsMu.Unlock()
+	for i, existing := range e.registrations {
+		if existing.registryKey == r.registryKey {
+			e.registrations[i] = r
+			return
+		}
+	}
+	e.registrations = append(e.registrations, r)
+}
+
+// allRegistrations returns the registrations of every registry.
+func (e *exporterChangeableWrapper) allRegistrations() []*registration {
+	return e.registrationsExcept("")
+}
+
+// registrationsExcept returns the registrations of every registry other than
+// the one with the given key.
+func (e *exporterChangeableWrapper) registrationsExcept(registryKey string) []*registration {
+	e.registrationsMu.RLock()
+	defer e.registrationsMu.RUnlock()
+	res := make([]*registration, 0, len(e.registrations))
+	for _, r := range e.registrations {
+		if r.registryKey != registryKey {
+			res = append(res, r)
+		}
+	}
+	return res
+}
+
+// adoptRegistrations adds registrations carried over from a replaced export,
+// keeping the entries this export recorded itself.
+func (e *exporterChangeableWrapper) adoptRegistrations(registrations []*registration) {
+	e.registrationsMu.Lock()
+	defer e.registrationsMu.Unlock()
+	for _, r := range registrations {
+		known := false
+		for _, existing := range e.registrations {
+			if existing.registryKey == r.registryKey {
+				known = true
+				break
+			}
+		}
+		if !known {
+			e.registrations = append(e.registrations, r)
+		}
+	}
 }
 
 func (e *exporterChangeableWrapper) UnExport() {
