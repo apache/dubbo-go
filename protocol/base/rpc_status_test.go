@@ -25,6 +25,7 @@ import (
 
 import (
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 import (
@@ -64,7 +65,8 @@ func TestEndCount(t *testing.T) {
 func TestEndCountMaxElapsedConcurrent(t *testing.T) {
 	defer CleanAllStatus()
 
-	url, _ := common.NewURL(mockCommonDubboUrl)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
 	const method = "test"
 	const requests = 64
 	statuses := []*RPCStatus{GetURLStatus(url), GetMethodStatus(url, method)}
@@ -74,6 +76,7 @@ func TestEndCountMaxElapsedConcurrent(t *testing.T) {
 	for elapsed := int64(1); elapsed <= requests; elapsed++ {
 		wg.Go(func() {
 			<-start
+			BeginCount(url, method)
 			EndCount(url, method, elapsed, elapsed%2 == 1)
 			for _, status := range statuses {
 				status.GetMaxElapsed()
@@ -87,6 +90,7 @@ func TestEndCountMaxElapsedConcurrent(t *testing.T) {
 	wg.Wait()
 
 	for _, status := range statuses {
+		assert.Equal(t, int32(0), status.GetActive())
 		assert.Equal(t, int64(requests), status.GetMaxElapsed())
 		assert.Equal(t, int64(requests-1), status.GetSucceededMaxElapsed())
 		assert.Equal(t, int64(requests), status.GetFailedMaxElapsed())
@@ -161,8 +165,8 @@ func TestAll(t *testing.T) {
 	request(url, "test", 200, false, false)
 	assert.Equal(t, int32(2), methodStatus.successiveRequestFailureCount.Load())
 	assert.Equal(t, int32(2), urlStatus.successiveRequestFailureCount.Load())
-	assert.Equal(t, int64(200), methodStatus.maxElapsed)
-	assert.Equal(t, int64(200), urlStatus.maxElapsed)
+	assert.Equal(t, int64(200), methodStatus.maxElapsed.Load())
+	assert.Equal(t, int64(200), urlStatus.maxElapsed.Load())
 
 	request(url, "test1", 200, false, false)
 	request(url, "test1", 200, false, false)
