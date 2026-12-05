@@ -393,12 +393,22 @@ func WithServerTpsLimiter(limiter string) ServerOption {
 	}
 }
 
-// WithServerTpsLimitRate sets the default maximum request rate enforced by the selected TPS
-// limiter. Use it to express the sustainable throughput of services. It has no effect until
-// WithServerTpsLimiter selects a limiter.
+// WithServerTpsLimitRate sets the default maximum number of requests per limiter interval
+// enforced by the selected TPS limiter; the interval defaults to 60 seconds, as in Dubbo Java,
+// and a rate of 0 or below leaves services unlimited. Use it to express the sustainable
+// throughput of services. It has no effect until WithServerTpsLimiter selects a limiter.
 func WithServerTpsLimitRate(rate int) ServerOption {
 	return func(opts *ServerOptions) {
 		opts.Provider.TpsLimitRate = strconv.Itoa(rate)
+	}
+}
+
+// WithServerTpsLimitInterval sets the default window, in milliseconds, over which the TPS
+// limit rate is counted. It defaults to 60000, as in Dubbo Java; for example, a rate of 100
+// with an interval of 1000 allows 100 requests per second.
+func WithServerTpsLimitInterval(intervalMs int) ServerOption {
+	return func(opts *ServerOptions) {
+		opts.Provider.TpsLimitInterval = strconv.Itoa(intervalMs)
 	}
 }
 
@@ -421,8 +431,8 @@ func WithServerTpsLimitRejectedHandler(rejHandler string) ServerOption {
 }
 
 // WithServerExecuteLimit caps concurrent in-flight provider invocations by default. The value
-// must be an integer string; a negative value disables the cap, while an invalid value returns
-// an empty result without invoking the service. Use it when concurrency, rather than request
+// must be an integer string; a negative value disables the cap, while an invalid value fails
+// the call with an error without invoking the service. Use it when concurrency, rather than request
 // rate, is the scarce resource, such as a bounded database connection pool.
 func WithServerExecuteLimit(exeLimit string) ServerOption {
 	return func(opts *ServerOptions) {
@@ -1077,23 +1087,34 @@ func WithAccesslog(accesslog string) ServiceOption {
 	}
 }
 
-// WithTpsLimiter enables the named requests-per-second limiter for this service. An empty name
+// WithTpsLimiter enables the named request rate limiter for this service. An empty name
 // disables TPS limiting; an unregistered name causes service validation to panic. Use it to
 // protect this provider from request bursts, together with rate and rejection settings. For
 // example, use WithTpsLimiter("default") and WithTpsLimitRate(100) to allow 100 requests per
-// configured limiter interval before invoking the default rejection handler.
+// limiter interval, 60 seconds unless WithTpsLimitInterval sets it, before invoking the default
+// rejection handler.
 func WithTpsLimiter(limiter string) ServiceOption {
 	return func(opts *ServiceOptions) {
 		opts.Service.TpsLimiter = limiter
 	}
 }
 
-// WithTpsLimitRate sets the maximum request rate enforced by this service's selected TPS
-// limiter. Set it to the service's sustainable throughput; it has no effect until WithTpsLimiter
-// selects a limiter.
+// WithTpsLimitRate sets the maximum number of requests per limiter interval enforced by this
+// service's selected TPS limiter; the interval defaults to 60 seconds, as in Dubbo Java, and a
+// rate of 0 or below leaves the service unlimited. Set it to the service's sustainable
+// throughput; it has no effect until WithTpsLimiter selects a limiter.
 func WithTpsLimitRate(rate int) ServiceOption {
 	return func(opts *ServiceOptions) {
 		opts.Service.TpsLimitRate = strconv.Itoa(rate)
+	}
+}
+
+// WithTpsLimitInterval sets the window, in milliseconds, over which this service's TPS limit
+// rate is counted. It defaults to 60000, as in Dubbo Java; for example, WithTpsLimitRate(100)
+// with WithTpsLimitInterval(1000) allows 100 requests per second.
+func WithTpsLimitInterval(intervalMs int) ServiceOption {
+	return func(opts *ServiceOptions) {
+		opts.Service.TpsLimitInterval = strconv.Itoa(intervalMs)
 	}
 }
 
@@ -1116,8 +1137,8 @@ func WithTpsLimitRejectedHandler(rejHandler string) ServiceOption {
 }
 
 // WithExecuteLimit caps concurrent in-flight invocations of this service. The value must be an
-// integer string; a negative value disables the cap, while an invalid value returns an empty
-// result without invoking the service. Use it when concurrency is bounded by resources such as
+// integer string; a negative value disables the cap, while an invalid value fails the call with
+// an error without invoking the service. Use it when concurrency is bounded by resources such as
 // database connections. For example, WithExecuteLimit("32") allows at most 32 simultaneous
 // invocations; method-level execution limits can override it.
 func WithExecuteLimit(exeLimit string) ServiceOption {

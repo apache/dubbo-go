@@ -154,7 +154,7 @@ const (
 	TPSLimitRateKey                    = "tps.limit.rate"
 	DefaultTPSLimitRate                = -1
 	TPSLimitIntervalKey                = "tps.limit.interval"
-	DefaultTPSLimitInterval            = -1
+	DefaultTPSLimitInterval            = 60000 // milliseconds, as in Dubbo Java
 	TPSLimitStrategyKey                = "tps.limit.strategy"
 	ExecuteLimitKey                    = "execute.limit"
 	DefaultExecuteLimit                = "-1"
