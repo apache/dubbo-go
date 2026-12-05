@@ -63,6 +63,60 @@ func TestBuildLabels(t *testing.T) {
 	assert.Len(t, labels, 9, "the label contract must not grow silently")
 }
 
+func TestBuildLabelsGenericInvocation(t *testing.T) {
+	roles := []struct {
+		name string
+		role common.RoleType
+	}{
+		{name: "provider", role: common.PROVIDER},
+		{name: "consumer", role: common.CONSUMER},
+	}
+
+	tests := []struct {
+		name       string
+		methodName string
+		args       []any
+		wantMethod string
+	}{
+		{
+			name:       "generic sync invocation uses actual method name",
+			methodName: constant.Generic,
+			args:       []any{"SayHello", []string{"java.lang.String"}, []any{"world"}},
+			wantMethod: "SayHello",
+		},
+		{
+			name:       "generic async invocation uses actual method name",
+			methodName: constant.GenericAsync,
+			args:       []any{"SayHelloAsync", []string{"java.lang.String"}, []any{"world"}},
+			wantMethod: "SayHelloAsync",
+		},
+		{
+			name:       "malformed generic invocation falls back to method name",
+			methodName: constant.Generic,
+			args:       []any{123, []string{}, []any{}},
+			wantMethod: constant.Generic,
+		},
+	}
+
+	for _, r := range roles {
+		t.Run(r.name, func(t *testing.T) {
+			url := common.NewURLWithOptions(
+				common.WithProtocol("dubbo"),
+				common.WithParamsValue(constant.ApplicationKey, "test-app"),
+				common.WithParamsValue(constant.InterfaceKey, "com.example.Service"),
+				common.WithParamsValue(constant.RegistryRoleKey, strconv.Itoa(int(r.role))),
+			)
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					inv := invocation.NewRPCInvocation(tt.methodName, tt.args, nil)
+					labels := buildLabels(url, inv)
+					assert.Equal(t, tt.wantMethod, labels[constant.TagMethod])
+				})
+			}
+		})
+	}
+}
+
 func TestMetricProtocol(t *testing.T) {
 	tri := common.NewURLWithOptions(common.WithProtocol("tri"))
 	assert.Equal(t, "tri", metricProtocol(tri))

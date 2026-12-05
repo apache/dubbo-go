@@ -18,6 +18,7 @@
 package server
 
 import (
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -31,6 +32,8 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	_ "dubbo.apache.org/dubbo-go/v3/filter/metrics"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 )
@@ -358,6 +361,86 @@ func TestGetUrlMapWithAdaptiveService(t *testing.T) {
 	svcOpts.Service.Filter = constant.AdaptiveServiceProviderFilterKey + ",echo"
 	assert.Equal(t, constant.AdaptiveServiceProviderFilterKey+",echo",
 		svcOpts.getUrlMap().Get(constant.ServiceFilterKey))
+}
+
+func TestGetUrlMapWithMetricsFilterOrder(t *testing.T) {
+	newSvcOpts := func(metricsEnable, tracingEnable bool, serviceFilter string) *ServiceOptions {
+		return &ServiceOptions{
+			Service: &global.ServiceConfig{
+				Interface: "com.example.Service",
+				Filter:    serviceFilter,
+				Params:    map[string]string{},
+			},
+			Provider:    &global.ProviderConfig{},
+			Application: &global.ApplicationConfig{},
+			srvOpts: &ServerOptions{
+				Metrics: &global.MetricsConfig{Enable: &metricsEnable},
+				Otel: &global.OtelConfig{
+					TracingConfig: &global.OtelTraceConfig{Enable: &tracingEnable},
+				},
+			},
+		}
+	}
+
+	t.Run("default filters with tracing off", func(t *testing.T) {
+		filters := strings.Split(newSvcOpts(true, false, "").getUrlMap().Get(constant.ServiceFilterKey), ",")
+		metricsIdx := slices.Index(filters, constant.MetricsFilterKey)
+		tpsIdx := slices.Index(filters, constant.TpsLimitFilterKey)
+		execIdx := slices.Index(filters, constant.ExecuteLimitFilterKey)
+		assert.Equal(t, 0, metricsIdx)
+		assert.Less(t, metricsIdx, tpsIdx)
+		assert.Less(t, metricsIdx, execIdx)
+		assert.NotContains(t, filters, constant.OTELServerTraceKey)
+	})
+
+	t.Run("default filters with tracing on", func(t *testing.T) {
+		filters := strings.Split(newSvcOpts(true, true, "").getUrlMap().Get(constant.ServiceFilterKey), ",")
+		traceIdx := slices.Index(filters, constant.OTELServerTraceKey)
+		metricsIdx := slices.Index(filters, constant.MetricsFilterKey)
+		tpsIdx := slices.Index(filters, constant.TpsLimitFilterKey)
+		execIdx := slices.Index(filters, constant.ExecuteLimitFilterKey)
+		assert.Equal(t, 0, traceIdx)
+		assert.Equal(t, 1, metricsIdx)
+		assert.Less(t, metricsIdx, tpsIdx)
+		assert.Less(t, metricsIdx, execIdx)
+	})
+
+	t.Run("service filter with -metrics removes metrics", func(t *testing.T) {
+		require.True(t, extension.HasFilter(constant.MetricsFilterKey))
+		for _, tc := range []struct {
+			name          string
+			tracingEnable bool
+			serviceFilter string
+		}{
+			{name: "with other filter", tracingEnable: false, serviceFilter: "echo,-" + constant.MetricsFilterKey},
+			{name: "only -metrics", tracingEnable: false, serviceFilter: "-" + constant.MetricsFilterKey},
+			{name: "with tracing on", tracingEnable: true, serviceFilter: "echo,-" + constant.MetricsFilterKey},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := newSvcOpts(true, tc.tracingEnable, tc.serviceFilter).getUrlMap().Get(constant.ServiceFilterKey)
+				filters := strings.Split(raw, ",")
+				assert.NotContains(t, filters, constant.MetricsFilterKey)
+				assert.NotContains(t, filters, "-"+constant.MetricsFilterKey)
+			})
+		}
+	})
+
+	t.Run("service filter already listing metrics keeps it once", func(t *testing.T) {
+		for _, serviceFilter := range []string{
+			"echo," + constant.MetricsFilterKey + "," + constant.TpsLimitFilterKey,
+			constant.MetricsFilterKey + ",echo," + constant.TpsLimitFilterKey,
+		} {
+			filters := strings.Split(newSvcOpts(true, false, serviceFilter).getUrlMap().Get(constant.ServiceFilterKey), ",")
+			count := 0
+			for _, f := range filters {
+				if f == constant.MetricsFilterKey {
+					count++
+				}
+			}
+			assert.Equal(t, 1, count, "filters=%v", filters)
+			assert.Equal(t, 0, slices.Index(filters, constant.MetricsFilterKey), "filters=%v", filters)
+		}
+	})
 }
 
 // Test getUrlMap with custom params
