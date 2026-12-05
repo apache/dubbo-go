@@ -45,17 +45,25 @@ func GetMetadataInfo(registryId string) *info.MetadataInfo {
 }
 
 func AddService(registryId string, url *common.URL) {
+	getOrCreateMetadataInfo(registryId, url).AddService(url)
+}
+
+// AddServiceAndResetRevision adds a service and clears the revision in the
+// same step; see MetadataInfo.AddServiceAndResetRevision.
+func AddServiceAndResetRevision(registryId string, url *common.URL) {
+	getOrCreateMetadataInfo(registryId, url).AddServiceAndResetRevision(url)
+}
+
+func getOrCreateMetadataInfo(registryId string, url *common.URL) *info.MetadataInfo {
 	registryMetadataLock.Lock()
+	defer registryMetadataLock.Unlock()
 	if _, exist := registryMetadataInfo[registryId]; !exist {
 		registryMetadataInfo[registryId] = info.NewMetadataInfo(
 			url.GetParam(constant.ApplicationKey, ""),
 			url.GetParam(constant.ApplicationTagKey, ""),
 		)
 	}
-	metaInfo := registryMetadataInfo[registryId]
-	registryMetadataLock.Unlock()
-
-	metaInfo.AddService(url)
+	return registryMetadataInfo[registryId]
 }
 
 func AddSubscribeURL(registryId string, url *common.URL) {
