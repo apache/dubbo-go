@@ -20,10 +20,15 @@ package exec_limit
 import (
 	"context"
 	"net/url"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 import (
+	"github.com/modern-go/concurrent"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -31,6 +36,8 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	"dubbo.apache.org/dubbo-go/v3/filter"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
@@ -127,4 +134,181 @@ func TestFilterInvokeRejectedFails(t *testing.T) {
 	res := newFilter().Invoke(context.Background(), base.NewBaseInvoker(invokeURL), invocation.NewRPCInvocation("Greet", nil, nil))
 	require.Error(t, res.Error())
 	assert.Equal(t, tri.CodeUnavailable, tri.CodeOf(res.Error()))
+}
+
+// newTestFilter returns a filter with its own state, so a test cannot leak
+// slots into another.
+func newTestFilter() *executeLimitFilter {
+	return &executeLimitFilter{executeState: concurrent.NewMap()}
+}
+
+// registerRejectedHandler registers handler under name for the test.
+func registerRejectedHandler(t *testing.T, name string, handler filter.RejectedExecutionHandler) {
+	t.Helper()
+	extension.SetRejectedExecutionHandler(name, func() filter.RejectedExecutionHandler { return handler })
+	t.Cleanup(func() { extension.UnregisterRejectedExecutionHandler(name) })
+}
+
+// receive waits for ch, failing the test after a timeout.
+func receive[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}
+
+// silentHandler rejects with Unavailable without logging.
+type silentHandler struct{}
+
+func (silentHandler) RejectedExecution(*common.URL, base.Invocation) result.Result {
+	return &result.RPCResult{Err: tri.NewError(tri.CodeUnavailable, nil)}
+}
+
+// blockingHandler holds each rejected call until released.
+type blockingHandler struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *blockingHandler) RejectedExecution(*common.URL, base.Invocation) result.Result {
+	h.entered <- struct{}{}
+	<-h.release
+	return &result.RPCResult{Err: tri.NewError(tri.CodeUnavailable, nil)}
+}
+
+// blockingInvoker holds each call until released, after signaling started.
+type blockingInvoker struct {
+	*base.BaseInvoker
+	started chan struct{}
+	release chan struct{}
+}
+
+func (i *blockingInvoker) Invoke(context.Context, base.Invocation) result.Result {
+	i.started <- struct{}{}
+	<-i.release
+	return &result.RPCResult{}
+}
+
+// TestFilterInvokeRejectedCallTakesNoSlot checks that a rejected call does not
+// count against the limit while its rejected execution handler runs, so a
+// call that fits under the limit is admitted.
+func TestFilterInvokeRejectedCallTakesNoSlot(t *testing.T) {
+	// Buffered, so calls left behind by a failure do not block forever.
+	handler := &blockingHandler{entered: make(chan struct{}, 4), release: make(chan struct{})}
+	registerRejectedHandler(t, "exec-limit-blocking-test", handler)
+	invokeURL := common.NewURLWithOptions(
+		common.WithParams(url.Values{}),
+		common.WithParamsValue(constant.InterfaceKey, "slot.SlotService"),
+		common.WithParamsValue(constant.ExecuteLimitKey, "1"),
+		common.WithParamsValue(constant.ExecuteRejectedExecutionHandlerKey, "exec-limit-blocking-test"),
+	)
+	invoker := &blockingInvoker{
+		BaseInvoker: base.NewBaseInvoker(invokeURL),
+		started:     make(chan struct{}, 4),
+		release:     make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		close(handler.release)
+		close(invoker.release)
+	})
+	limitFilter := newTestFilter()
+	invoc := invocation.NewRPCInvocation("Call", nil, nil)
+	invoke := func() <-chan result.Result {
+		done := make(chan result.Result, 1)
+		go func() { done <- limitFilter.Invoke(context.Background(), invoker, invoc) }()
+		return done
+	}
+
+	first := invoke()
+	receive(t, invoker.started, "the first call to run")
+	invoke()
+	receive(t, handler.entered, "the second call to be rejected")
+	invoker.release <- struct{}{}
+	require.NoError(t, receive(t, first, "the first call to return").Error())
+
+	// The rejected call is still in its handler and nothing runs: the next
+	// call is admitted.
+	invoke()
+	select {
+	case <-invoker.started:
+	case <-handler.entered:
+		t.Fatal("a call under the limit was rejected while a rejected call was in its handler")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call neither ran nor was rejected")
+	}
+}
+
+// TestFilterInvokeMissingHandlerTakesNoSlot checks that a rejected call whose
+// rejected execution handler is not registered still runs, as before, without
+// taking a slot.
+func TestFilterInvokeMissingHandlerTakesNoSlot(t *testing.T) {
+	invokeURL := common.NewURLWithOptions(
+		common.WithParams(url.Values{}),
+		common.WithParamsValue(constant.InterfaceKey, "missing.MissingService"),
+		common.WithParamsValue(constant.ExecuteLimitKey, "0"),
+		common.WithParamsValue(constant.ExecuteRejectedExecutionHandlerKey, "exec-limit-not-registered"),
+	)
+	invoker := &countingInvoker{BaseInvoker: base.NewBaseInvoker(invokeURL)}
+	limitFilter := newTestFilter()
+
+	res := limitFilter.Invoke(context.Background(), invoker, invocation.NewRPCInvocation("Call", nil, nil))
+	require.NoError(t, res.Error())
+	assert.Equal(t, 1, invoker.calls)
+	state, ok := limitFilter.executeState.Load(invokeURL.ServiceKey())
+	require.True(t, ok)
+	assert.Zero(t, atomic.LoadInt64(&state.(*ExecuteState).concurrentCount))
+}
+
+// TestFilterInvokeConcurrentLimit checks that concurrent calls never run more
+// than the limit at once, and that every slot is released afterwards.
+func TestFilterInvokeConcurrentLimit(t *testing.T) {
+	const limit = 3
+	registerRejectedHandler(t, "exec-limit-silent-test", silentHandler{})
+	invokeURL := common.NewURLWithOptions(
+		common.WithParams(url.Values{}),
+		common.WithParamsValue(constant.InterfaceKey, "concurrent.ConcurrentService"),
+		common.WithParamsValue(constant.ExecuteLimitKey, "3"),
+		common.WithParamsValue(constant.ExecuteRejectedExecutionHandlerKey, "exec-limit-silent-test"),
+	)
+	var running, peak atomic.Int64
+	invoker := &trackingInvoker{BaseInvoker: base.NewBaseInvoker(invokeURL), running: &running, peak: &peak}
+	limitFilter := newTestFilter()
+	invoc := invocation.NewRPCInvocation("Call", nil, nil)
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 25 {
+				limitFilter.Invoke(context.Background(), invoker, invoc)
+			}
+		})
+	}
+	wg.Wait()
+	assert.LessOrEqual(t, peak.Load(), int64(limit))
+	state, ok := limitFilter.executeState.Load(invokeURL.ServiceKey())
+	require.True(t, ok)
+	assert.Zero(t, atomic.LoadInt64(&state.(*ExecuteState).concurrentCount), "every slot is released")
+}
+
+// trackingInvoker records how many calls run at once.
+type trackingInvoker struct {
+	*base.BaseInvoker
+	running, peak *atomic.Int64
+}
+
+func (i *trackingInvoker) Invoke(context.Context, base.Invocation) result.Result {
+	n := i.running.Add(1)
+	defer i.running.Add(-1)
+	for {
+		p := i.peak.Load()
+		if n <= p || i.peak.CompareAndSwap(p, n) {
+			break
+		}
+	}
+	time.Sleep(10 * time.Microsecond)
+	return &result.RPCResult{}
 }

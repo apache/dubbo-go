@@ -136,9 +136,10 @@ func (f *executeLimitFilter) Invoke(ctx context.Context, invoker base.Invoker, i
 		concurrentCount: 0,
 	})
 
-	concurrentCount := state.(*ExecuteState).increase()
-	defer state.(*ExecuteState).decrease()
-	if concurrentCount > limitRate {
+	executeState := state.(*ExecuteState)
+	if executeState.tryAcquire(limitRate) {
+		defer executeState.release()
+	} else {
 		// The URL can hold credentials, so the span gets the limit target only.
 		spanErr := fmt.Errorf("[Filter][ExecLimit] the invocation was rejected due to over the execute limitation, target=%s", limitTarget)
 		logger.CtxErrorf(dubboLogger.WithSpanError(ctx, spanErr),
@@ -161,10 +162,23 @@ func (f *executeLimitFilter) OnResponse(_ context.Context, result result.Result,
 	return result
 }
 
-func (state *ExecuteState) increase() int64 {
-	return atomic.AddInt64(&state.concurrentCount, 1)
+// tryAcquire takes a slot only when fewer than limit calls run, with a
+// compare-and-set loop like Dubbo Java's RpcStatus.beginCount. A rejected call
+// leaves the count alone, so it cannot crowd out calls that fit under the
+// limit.
+func (state *ExecuteState) tryAcquire(limit int64) bool {
+	for {
+		count := atomic.LoadInt64(&state.concurrentCount)
+		if count >= limit {
+			return false
+		}
+		if atomic.CompareAndSwapInt64(&state.concurrentCount, count, count+1) {
+			return true
+		}
+	}
 }
 
-func (state *ExecuteState) decrease() {
+// release frees the slot of an admitted call.
+func (state *ExecuteState) release() {
 	atomic.AddInt64(&state.concurrentCount, -1)
 }
