@@ -21,6 +21,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 import (
@@ -65,9 +66,23 @@ func (l *dataListener) UnSubscribeURL(url *common.URL) config_center.Configurati
 	if listener == nil {
 		return nil
 	}
-	listener.(*configurationListener).Close()
+	if cl, ok := listener.(*configurationListener); ok {
+		cl.Close()
+	}
 	delete(l.subscribed, url.ServiceKey())
 	return listener
+}
+
+// hasService reports whether any subscribed entry still watches the given service interface.
+// Caller must hold l.mutex.
+func (l *dataListener) hasService(service string) bool {
+	for serviceKey := range l.subscribed {
+		intf, _, _ := common.ParseServiceKey(serviceKey)
+		if intf == service {
+			return true
+		}
+	}
+	return false
 }
 
 // DataChange processes the data change event from registry center of etcd
@@ -111,23 +126,31 @@ func (l *dataListener) Close() {
 	defer l.mutex.Unlock()
 	l.closed = true
 	for _, listener := range l.subscribed {
-		listener.(*configurationListener).Close()
+		if cl, ok := listener.(*configurationListener); ok {
+			cl.Close()
+		}
 	}
 }
 
 type configurationListener struct {
-	registry  *etcdV3Registry
-	events    *gxchan.UnboundedChan
-	isClosed  bool
-	close     chan struct{}
-	closeOnce sync.Once
+	registry     *etcdV3Registry
+	subscribeURL *common.URL
+	events       *gxchan.UnboundedChan
+	isClosed     atomic.Bool
+	close        chan struct{}
+	closeOnce    sync.Once
 }
 
 // NewConfigurationListener for listening the event of etcdv3.
-func NewConfigurationListener(reg *etcdV3Registry) *configurationListener {
+func NewConfigurationListener(reg *etcdV3Registry, subscribeURL *common.URL) *configurationListener {
 	// add a new waiter
 	reg.WaitGroup().Add(1)
-	return &configurationListener{registry: reg, events: gxchan.NewUnboundedChan(32), close: make(chan struct{}, 1)}
+	return &configurationListener{
+		registry:     reg,
+		subscribeURL: subscribeURL,
+		events:       gxchan.NewUnboundedChan(32),
+		close:        make(chan struct{}),
+	}
 }
 
 // Process data change event from config center of etcd
@@ -166,8 +189,8 @@ func (l *configurationListener) Next() (*registry.ServiceEvent, error) {
 func (l *configurationListener) Close() {
 	// ensure that the listener will be closed at most once.
 	l.closeOnce.Do(func() {
-		l.isClosed = true
-		l.close <- struct{}{}
+		l.isClosed.Store(true)
+		close(l.close)
 		l.registry.WaitGroup().Done()
 	})
 }

@@ -87,6 +87,13 @@ func TestDoUnregister(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestDoUnregisterNilClient(t *testing.T) {
+	r := &etcdV3Registry{}
+	err := r.DoUnregister("/dubbo/com.example.Service/providers", "test-node")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "etcd client is not valid")
+}
+
 // ---------- DoSubscribe tests ----------
 
 func TestDoSubscribe(t *testing.T) {
@@ -154,14 +161,33 @@ func TestDoSubscribeReusesExistingListener(t *testing.T) {
 func TestDoSubscribeExistingListenerClosed(t *testing.T) {
 	r := newTestEtcdV3Registry(t)
 
-	cl := NewConfigurationListener(r)
-	cl.Close()
 	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	cl := NewConfigurationListener(r, conf)
+	cl.Close()
 	r.dataListener.SubscribeURL(conf, cl)
 
 	_, err := r.DoSubscribe(conf)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "configListener already been closed")
+}
+
+func TestDoSubscribeErrorDoesNotLeakWaitGroup(t *testing.T) {
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+
+	// Case 1: listener and client are nil
+	r1 := &etcdV3Registry{dataListener: NewRegistryDataListener()}
+	_, err := r1.DoSubscribe(conf)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "etcd client broken")
+	r1.WaitGroup().Wait()
+
+	// Case 2: dataListener is already closed
+	r2 := &etcdV3Registry{dataListener: NewRegistryDataListener()}
+	r2.dataListener.Close()
+	_, err = r2.DoSubscribe(conf)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "dataListener already been closed")
+	r2.WaitGroup().Wait()
 }
 
 // ---------- DoUnsubscribe tests ----------
@@ -182,10 +208,80 @@ func TestDoUnsubscribe(t *testing.T) {
 	cl, err := r.DoUnsubscribe(conf)
 	assert.NoError(t, err)
 	assert.NotNil(t, cl)
-	assert.True(t, cl.(*configurationListener).isClosed)
+	assert.True(t, cl.(*configurationListener).isClosed.Load())
 
 	// Verify removed from dataListener
 	assert.NotContains(t, r.dataListener.subscribed, conf.ServiceKey())
+}
+
+func TestDoUnsubscribeAndResubscribe(t *testing.T) {
+	r := newTestEtcdV3Registry(t)
+
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.ResubService?interface=com.example.ResubService")
+	providerKey := "/dubbo/com.example.ResubService/providers/dubbo%3A%2F%2F127.0.0.1%3A20000%2Fcom.example.ResubService%3Finterface%3Dcom.example.ResubService"
+	err := r.client.Put(providerKey, "")
+	require.NoError(t, err)
+	defer r.client.Delete(providerKey)
+
+	// First subscribe
+	l1, err := r.DoSubscribe(conf)
+	require.NoError(t, err)
+	done1 := make(chan struct{})
+	var se1 *registry.ServiceEvent
+	var err1 error
+	go func() {
+		se1, err1 = l1.Next()
+		close(done1)
+	}()
+	select {
+	case <-done1:
+		require.NoError(t, err1)
+		require.NotNil(t, se1)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for initial subscribe event")
+	}
+
+	// Unsubscribe
+	_, err = r.DoUnsubscribe(conf)
+	require.NoError(t, err)
+
+	// Re-subscribe should trigger GetChildren again and receive the existing provider
+	l2, err := r.DoSubscribe(conf)
+	require.NoError(t, err)
+	assert.NotEqual(t, l1, l2)
+
+	done2 := make(chan struct{})
+	var se2 *registry.ServiceEvent
+	var err2 error
+	go func() {
+		se2, err2 = l2.Next()
+		close(done2)
+	}()
+	select {
+	case <-done2:
+		assert.NoError(t, err2)
+		assert.NotNil(t, se2)
+		assert.Equal(t, remoting.EventTypeAdd, se2.Action)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for re-subscribe event")
+	}
+}
+
+func TestDoUnsubscribeNilEventListener(t *testing.T) {
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	r := &etcdV3Registry{dataListener: NewRegistryDataListener()}
+	cl := NewConfigurationListener(r, conf)
+	r.dataListener.SubscribeURL(conf, cl)
+
+	_, err := r.DoUnsubscribe(conf)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "etcd event listener is null")
+	// Should not have closed or removed the subscribed listener when failing pre-check
+	assert.False(t, cl.isClosed.Load())
+	assert.Contains(t, r.dataListener.subscribed, conf.ServiceKey())
+
+	cl.Close()
+	r.WaitGroup().Wait()
 }
 
 func TestDoUnsubscribeNotSubscribed(t *testing.T) {
@@ -232,17 +328,58 @@ func TestInitListeners(t *testing.T) {
 	assert.NotNil(t, r.dataListener.subscribed)
 }
 
+func TestInitListenersRecoversSubscriptions(t *testing.T) {
+	r := newTestEtcdV3Registry(t)
+
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.RecoverService?interface=com.example.RecoverService")
+	providerKey := "/dubbo/com.example.RecoverService/providers/dubbo%3A%2F%2F127.0.0.1%3A20000%2Fcom.example.RecoverService%3Finterface%3Dcom.example.RecoverService"
+	err := r.client.Put(providerKey, "")
+	require.NoError(t, err)
+	defer r.client.Delete(providerKey)
+
+	oldListener, err := r.DoSubscribe(conf)
+	require.NoError(t, err)
+	oldCL := oldListener.(*configurationListener)
+
+	// Simulate reconnect callback calling InitListeners
+	r.InitListeners()
+
+	// Old listener must be closed
+	assert.True(t, oldCL.isClosed.Load())
+
+	// Subscription must be recovered on the new dataListener
+	newListener, err := r.DoSubscribe(conf)
+	require.NoError(t, err)
+	assert.NotEqual(t, oldListener, newListener)
+
+	done := make(chan struct{})
+	var se *registry.ServiceEvent
+	var nextErr error
+	go func() {
+		se, nextErr = newListener.Next()
+		close(done)
+	}()
+	select {
+	case <-done:
+		assert.NoError(t, nextErr)
+		assert.NotNil(t, se)
+		assert.Equal(t, remoting.EventTypeAdd, se.Action)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for recovered subscription event")
+	}
+}
+
 // ---------- CloseListener tests ----------
 
 func TestCloseListener(t *testing.T) {
 	r := newTestEtcdV3Registry(t)
 
-	cl := NewConfigurationListener(r)
 	url, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	cl := NewConfigurationListener(r, url)
 	r.dataListener.SubscribeURL(url, cl)
 
 	r.CloseListener()
-	assert.True(t, cl.isClosed)
+	assert.True(t, cl.isClosed.Load())
 }
 
 func TestCloseListenerNil(t *testing.T) {

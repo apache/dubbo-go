@@ -39,7 +39,7 @@ import (
 type EventListener struct {
 	client     *gxetcd.Client
 	keyMapLock sync.RWMutex
-	keyMap     map[string]struct{}
+	keyMap     map[string]chan struct{}
 	wg         sync.WaitGroup
 }
 
@@ -47,13 +47,17 @@ type EventListener struct {
 func NewEventListener(client *gxetcd.Client) *EventListener {
 	return &EventListener{
 		client: client,
-		keyMap: make(map[string]struct{}),
+		keyMap: make(map[string]chan struct{}),
 	}
 }
 
 // ListenServiceNodeEvent Listen on a spec key.It will return true when spec key deleted,
 // and return false when deep layer connection lose
 func (l *EventListener) ListenServiceNodeEvent(key string, listener ...remoting.DataListener) bool {
+	return l.listenServiceNodeEvent(key, nil, listener...)
+}
+
+func (l *EventListener) listenServiceNodeEvent(key string, stopCh <-chan struct{}, listener ...remoting.DataListener) bool {
 	defer l.wg.Done()
 	for {
 		wc, err := l.client.Watch(key)
@@ -63,6 +67,9 @@ func (l *EventListener) ListenServiceNodeEvent(key string, listener ...remoting.
 		}
 
 		select {
+		case <-stopCh:
+			logger.Infof("[Remoting][Etcdv3] stop listening service node event, key=%s", key)
+			return false
 
 		// client stopped
 		case <-l.client.Done():
@@ -133,6 +140,10 @@ func (l *EventListener) handleEvents(event *clientv3.Event, listeners ...remotin
 
 // ListenServiceNodeEventWithPrefix listens on a set of key with spec prefix
 func (l *EventListener) ListenServiceNodeEventWithPrefix(prefix string, listener ...remoting.DataListener) {
+	l.listenServiceNodeEventWithPrefix(prefix, nil, listener...)
+}
+
+func (l *EventListener) listenServiceNodeEventWithPrefix(prefix string, stopCh <-chan struct{}, listener ...remoting.DataListener) {
 	defer l.wg.Done()
 	for {
 		wc, err := l.client.WatchWithPrefix(prefix)
@@ -141,6 +152,9 @@ func (l *EventListener) ListenServiceNodeEventWithPrefix(prefix string, listener
 		}
 
 		select {
+		case <-stopCh:
+			logger.Infof("[Remoting][Etcdv3] stop listening service node event with prefix, key=%s", prefix)
+			return
 
 		// client stopped
 		case <-l.client.Done():
@@ -175,16 +189,14 @@ func (l *EventListener) ListenServiceNodeEventWithPrefix(prefix string, listener
 // registry.go:Listen -> listenServiceEvent -> listenDirEvent -> listenServiceNodeEvent
 // registry.go:Listen -> listenServiceEvent -> listenServiceNodeEvent
 func (l *EventListener) ListenServiceEvent(key string, listener remoting.DataListener) {
-	l.keyMapLock.RLock()
-	_, ok := l.keyMap[key]
-	l.keyMapLock.RUnlock()
-	if ok {
+	l.keyMapLock.Lock()
+	if _, ok := l.keyMap[key]; ok {
+		l.keyMapLock.Unlock()
 		logger.Warnf("[Remoting][Etcdv3] etcdv3 key %s has already been listened", key)
 		return
 	}
-
-	l.keyMapLock.Lock()
-	l.keyMap[key] = struct{}{}
+	stopCh := make(chan struct{})
+	l.keyMap[key] = stopCh
 	l.keyMapLock.Unlock()
 
 	keyList, valueList, err := l.client.GetChildren(key)
@@ -203,21 +215,39 @@ func (l *EventListener) ListenServiceEvent(key string, listener remoting.DataLis
 		})
 	}
 
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
+
 	logger.Debugf("[Remoting][Etcdv3] listen dubbo provider key{%s} event and wait to get all provider etcdv3 nodes", key)
 	l.wg.Add(1)
 	go func(key string, listener remoting.DataListener) {
-		l.ListenServiceNodeEventWithPrefix(key, listener)
+		l.listenServiceNodeEventWithPrefix(key, stopCh, listener)
 		logger.Warnf("[Remoting][Etcdv3] listenDirEvent(key=%s) goroutine exit now", key)
 	}(key, listener)
 
 	logger.Infof("[Remoting][Etcdv3] listen dubbo service key{%s}", key)
 	l.wg.Add(1)
 	go func(key string) {
-		if l.ListenServiceNodeEvent(key) {
+		if l.listenServiceNodeEvent(key, stopCh) {
 			listener.DataChange(remoting.Event{Path: key, Action: remoting.EventTypeDel})
 		}
 		logger.Warnf("[Remoting][Etcdv3] listenSelf(etcd key=%s) goroutine exit now", key)
 	}(key)
+}
+
+// StopListenServiceEvent stops listening on the given key and removes it from keyMap
+// so that a subsequent ListenServiceEvent on the same key can re-subscribe.
+func (l *EventListener) StopListenServiceEvent(key string) {
+	l.keyMapLock.Lock()
+	stopCh, ok := l.keyMap[key]
+	if ok {
+		delete(l.keyMap, key)
+		close(stopCh)
+	}
+	l.keyMapLock.Unlock()
 }
 
 // Close waits for all spawned goroutines to finish.

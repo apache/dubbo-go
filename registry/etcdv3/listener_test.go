@@ -75,12 +75,24 @@ func TestDataListenerUnSubscribeURL(t *testing.T) {
 	url, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
 	dl := NewRegistryDataListener()
 
-	cl := NewConfigurationListener(reg)
+	cl := NewConfigurationListener(reg, url)
 	dl.SubscribeURL(url, cl)
 
 	returned := dl.UnSubscribeURL(url)
 	assert.NotNil(t, returned)
-	assert.True(t, cl.isClosed)
+	assert.True(t, cl.isClosed.Load())
+	assert.NotContains(t, dl.subscribed, url.ServiceKey())
+}
+
+func TestDataListenerUnSubscribeURLNonConfigListener(t *testing.T) {
+	url, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	dl := NewRegistryDataListener()
+	mock := &mockConfigListener{}
+	dl.SubscribeURL(url, mock)
+
+	// Should not panic when subscribed listener is not *configurationListener
+	returned := dl.UnSubscribeURL(url)
+	assert.Equal(t, mock, returned)
 	assert.NotContains(t, dl.subscribed, url.ServiceKey())
 }
 
@@ -156,17 +168,19 @@ func TestDataListenerClose(t *testing.T) {
 	dl := NewRegistryDataListener()
 	url1, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service1?interface=com.example.Service1")
 	url2, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service2?interface=com.example.Service2")
+	url3, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service3?interface=com.example.Service3")
 
-	c1 := NewConfigurationListener(reg)
-	c2 := NewConfigurationListener(reg)
+	c1 := NewConfigurationListener(reg, url1)
+	c2 := NewConfigurationListener(reg, url2)
 	dl.SubscribeURL(url1, c1)
 	dl.SubscribeURL(url2, c2)
+	dl.SubscribeURL(url3, &mockConfigListener{})
 	assert.False(t, dl.closed)
 
 	dl.Close()
 	assert.True(t, dl.closed)
-	assert.True(t, c1.isClosed)
-	assert.True(t, c2.isClosed)
+	assert.True(t, c1.isClosed.Load())
+	assert.True(t, c2.isClosed.Load())
 }
 
 func TestDataListenerCloseEmpty(t *testing.T) {
@@ -179,19 +193,21 @@ func TestDataListenerCloseEmpty(t *testing.T) {
 
 func TestNewConfigurationListener(t *testing.T) {
 	reg := &etcdV3Registry{}
-	cl := NewConfigurationListener(reg)
+	url, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	cl := NewConfigurationListener(reg, url)
 
 	assert.NotNil(t, cl)
-	assert.False(t, cl.isClosed)
+	assert.Equal(t, url, cl.subscribeURL)
+	assert.False(t, cl.isClosed.Load())
 	assert.NotNil(t, cl.close)
 	assert.NotNil(t, cl.events)
 }
 
 func TestConfigurationListenerProcessAndNext(t *testing.T) {
 	reg := &etcdV3Registry{}
-	cl := NewConfigurationListener(reg)
-
 	serviceURL, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	cl := NewConfigurationListener(reg, serviceURL)
+
 	event := &config_center.ConfigChangeEvent{
 		Key:        "test-key",
 		Value:      serviceURL,
@@ -225,11 +241,12 @@ type testResult struct {
 
 func TestConfigurationListenerClose(t *testing.T) {
 	reg := &etcdV3Registry{}
-	cl := NewConfigurationListener(reg)
+	url, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	cl := NewConfigurationListener(reg, url)
 
-	assert.False(t, cl.isClosed)
+	assert.False(t, cl.isClosed.Load())
 	cl.Close()
-	assert.True(t, cl.isClosed)
+	assert.True(t, cl.isClosed.Load())
 
 	// calling Close twice should not panic (closeOnce)
 	cl.Close()
@@ -237,10 +254,16 @@ func TestConfigurationListenerClose(t *testing.T) {
 
 func TestConfigurationListenerNextReturnsErrorAfterClose(t *testing.T) {
 	reg := &etcdV3Registry{}
-	cl := NewConfigurationListener(reg)
+	url, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	cl := NewConfigurationListener(reg, url)
 
 	cl.Close()
 	_, err := cl.Next()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "listener has been closed")
+
+	// Calling Next() again after Close() should immediately return error, not block.
+	_, err = cl.Next()
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "listener has been closed")
 }
