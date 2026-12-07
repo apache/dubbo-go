@@ -319,8 +319,8 @@ func WithSendMaxBytes(max int) Option {
 // peer to read. Clients apply it to the messages they send, handlers to their
 // responses. A Send that cannot hand its message to the transport within
 // timeout fails with CodeDeadlineExceeded and the stream is reset; a message
-// may have been partly written, so the stream cannot continue. Time between
-// Sends does not count.
+// may have been partly written, so the stream cannot continue. The time to
+// encode and compress the message counts; time between Sends does not.
 //
 // Zero or less, the default, lets Send wait for as long as the peer applies
 // backpressure.

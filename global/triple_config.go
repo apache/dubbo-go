@@ -67,8 +67,9 @@ type TripleConfig struct {
 	// peer to read, on the side whose Send it is: the server for its responses,
 	// the client for its requests. When a Send cannot hand its message to the
 	// transport in time, it fails with deadline_exceeded and the stream is
-	// reset. Unset, 0 or less, Send waits for as long as the peer applies
-	// backpressure, which is the default.
+	// reset. The time to encode and compress the message counts. Unset, 0 or
+	// less, Send waits for as long as the peer applies backpressure, which is
+	// the default.
 	StreamSendTimeout string `yaml:"stream-send-timeout" json:"stream-send-timeout,omitempty" property:"stream-send-timeout"`
 	// UnaryFastPath enables the unary fast path for client, on by default.
 	// It applies to unary calls on both the gRPC and the Triple (connect)

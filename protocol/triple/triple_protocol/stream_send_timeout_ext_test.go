@@ -173,6 +173,45 @@ func TestHandlerStreamSendTimeout(t *testing.T) {
 	}
 }
 
+// TestHandlerStreamSendTimeoutKeepsOtherErrors covers a handler Send that
+// fails after its deadline for a reason other than the deadline: the error
+// keeps its own code instead of becoming deadline_exceeded.
+func TestHandlerStreamSendTimeoutKeepsOtherErrors(t *testing.T) {
+	t.Parallel()
+	for _, transport := range []string{"tls", "h2c", "h3"} {
+		t.Run(transport, func(t *testing.T) {
+			t.Parallel()
+			sendErr := make(chan error, 1)
+			handler := triple.NewServerStreamHandler("/connect.ping.v1.PingService/CountUp",
+				func() any { return &pingv1.PingRequest{} },
+				func(ctx context.Context, _ *triple.Request, stream *triple.ServerStream) error {
+					err := stream.Send(&pingv1.PingResponse{Text: bigPingText})
+					sendErr <- err
+					return err
+				},
+				// The deadline passes before the message is encoded, and the
+				// encoder rejects the message before anything is written.
+				triple.WithStreamSendTimeout(time.Nanosecond),
+				triple.WithSendMaxBytes(1024),
+				triple.WithCompressMinBytes(math.MaxInt32))
+			client := newSendTimeoutServer(t, transport, "/connect.ping.v1.PingService/CountUp", handler)
+
+			stream, err := client.CallServerStream(t.Context(), triple.NewRequest(&pingv1.PingRequest{}), "CountUp")
+			assert.Nil(t, err)
+			go func() {
+				for stream.Receive(&pingv1.PingResponse{}) {
+				}
+			}()
+			select {
+			case err := <-sendErr:
+				assert.Equal(t, triple.CodeOf(err), triple.CodeResourceExhausted, assert.Sprintf("handler Send error: %v", err))
+			case <-time.After(sendTimeoutTestWait):
+				t.Fatal("the handler's Send did not return")
+			}
+		})
+	}
+}
+
 // TestClientStreamSendTimeout covers a consumer uploading to a provider that
 // never reads: with a send timeout, Send fails with deadline_exceeded and the
 // provider's handler is canceled.

@@ -103,7 +103,8 @@ func WithKeepAliveTimeout(timeout time.Duration) Option {
 // WithStreamSendTimeout bounds how long one Send on a stream may wait for the
 // peer to read: a server's responses, or a client's requests. A Send that
 // cannot hand its message to the transport within timeout fails with
-// deadline_exceeded and the stream is reset. Time between Sends does not count.
+// deadline_exceeded and the stream is reset. The time to encode and compress
+// the message counts; time between Sends does not.
 // If not set, Send waits for as long as the peer applies backpressure.
 func WithStreamSendTimeout(timeout time.Duration) Option {
 	return func(opts *Options) {

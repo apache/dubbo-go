@@ -26,6 +26,7 @@ import (
 	"math"
 	"net/http"
 	"net/textproto"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -702,7 +703,9 @@ func (hc *grpcHandlerConn) sendWithin(msg any) error {
 			err = errorf(CodeUnknown, "flush message: %w", flushErr)
 		}
 	}
-	if err != nil && !time.Now().Before(deadline) {
+	// Only a write the deadline interrupted is a timeout; a peer reset or a
+	// codec error keeps its own code.
+	if err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
 		hc.resetHTTP3Stream()
 		return errorf(CodeDeadlineExceeded, "stream send timed out after %v", hc.sendTimeout)
 	}
