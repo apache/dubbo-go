@@ -344,7 +344,8 @@ var (
 	startMu sync.Mutex
 	// attempted is set once a start was tried, so the server starts at most
 	// once per process, with the configuration of the first server or client
-	// that enables it.
+	// that enables it. A call with qos-check set tries again while no server
+	// runs.
 	attempted bool
 	running   *server
 )
@@ -354,8 +355,10 @@ var (
 // QoS on the first export or refer; only the first call that enables QoS
 // starts it.
 //
-// A port that cannot be bound is logged as a warning. With qos-check set, the
-// next call tries again, and a server call returns the error, as in Java.
+// A port that cannot be bound is logged as a warning. A call with qos-check
+// set tries again while no server runs, and a server call returns the error,
+// as in Java. After a failure with qos-check set, the next call of either kind
+// tries again.
 func Start(app *global.ApplicationConfig, isServer bool) error {
 	cfg := BuildConfig(app)
 	if cfg == nil {
@@ -363,7 +366,7 @@ func Start(app *global.ApplicationConfig, isServer bool) error {
 	}
 	startMu.Lock()
 	defer startMu.Unlock()
-	if attempted {
+	if running != nil || (attempted && !cfg.Check) {
 		return nil
 	}
 	attempted = true

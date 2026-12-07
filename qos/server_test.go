@@ -326,6 +326,36 @@ func TestStartBindFailure(t *testing.T) {
 	assert.NotNil(t, running)
 }
 
+// TestStartCheckAfterFailureWithoutCheck covers two applications with
+// different qos-check settings in one process: a failed start without
+// qos-check does not keep a later call with qos-check from trying again.
+func TestStartCheckAfterFailureWithoutCheck(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer occupied.Close()
+	_, port, _ := net.SplitHostPort(occupied.Addr().String())
+
+	resetStart(t)
+	unchecked := enabledApp(port)
+	unchecked.QosHost = "127.0.0.1"
+	require.NoError(t, Start(unchecked, false), "without qos-check a bind failure is only logged")
+
+	check := true
+	checked := enabledApp(port)
+	checked.QosHost = "127.0.0.1"
+	checked.QosCheck = &check
+	err = Start(checked, true)
+	require.Error(t, err, "a server with qos-check tries again and fails")
+	assert.Contains(t, err.Error(), port)
+
+	require.NoError(t, occupied.Close())
+	require.NoError(t, Start(checked, true), "the port is free again")
+	require.NotNil(t, running)
+	first := running
+	require.NoError(t, Start(checked, true))
+	assert.Same(t, first, running, "a running server is not started again")
+}
+
 func TestShareProbe(t *testing.T) {
 	resetStart(t)
 	assert.False(t, ShareProbe(&probe.Config{Port: "22222"}), "nothing to share before QoS starts")
