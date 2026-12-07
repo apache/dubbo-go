@@ -18,6 +18,7 @@
 package etcdv3
 
 import (
+	"net"
 	"path"
 	"testing"
 	"time"
@@ -32,15 +33,30 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/registry"
 	"dubbo.apache.org/dubbo-go/v3/remoting"
+	"dubbo.apache.org/dubbo-go/v3/remoting/etcdv3"
 )
 
 func newTestEtcdV3Registry(t *testing.T) *etcdV3Registry {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:2379", 200*time.Millisecond)
+	if err != nil {
+		t.Skipf("etcd server is not available on 127.0.0.1:2379: %v", err)
+	}
+	_ = conn.Close()
+
 	url, _ := common.NewURL("dubbo://127.0.0.1:2379")
 	reg, err := newETCDV3Registry(url)
 	require.NoError(t, err)
 	r := reg.(*etcdV3Registry)
 	t.Cleanup(func() { r.Destroy() })
 	return r
+}
+
+func newInMemoryEtcdV3Registry() *etcdV3Registry {
+	return &etcdV3Registry{
+		listener:     etcdv3.NewEventListener(nil),
+		dataListener: NewRegistryDataListener(),
+	}
 }
 
 // ---------- DoRegister tests ----------
@@ -159,7 +175,7 @@ func TestDoSubscribeReusesExistingListener(t *testing.T) {
 }
 
 func TestDoSubscribeExistingListenerClosed(t *testing.T) {
-	r := newTestEtcdV3Registry(t)
+	r := newInMemoryEtcdV3Registry()
 
 	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
 	cl := NewConfigurationListener(r, conf)
@@ -169,6 +185,7 @@ func TestDoSubscribeExistingListenerClosed(t *testing.T) {
 	_, err := r.DoSubscribe(conf)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "configListener already been closed")
+	r.WaitGroup().Wait()
 }
 
 func TestDoSubscribeErrorDoesNotLeakWaitGroup(t *testing.T) {
@@ -285,7 +302,7 @@ func TestDoUnsubscribeNilEventListener(t *testing.T) {
 }
 
 func TestDoUnsubscribeNotSubscribed(t *testing.T) {
-	r := newTestEtcdV3Registry(t)
+	r := newInMemoryEtcdV3Registry()
 
 	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
 
@@ -295,33 +312,25 @@ func TestDoUnsubscribeNotSubscribed(t *testing.T) {
 }
 
 func TestDoUnsubscribeAlreadyClosed(t *testing.T) {
-	r := newTestEtcdV3Registry(t)
+	r := newInMemoryEtcdV3Registry()
 
 	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
-
-	providerKey := "/dubbo/com.example.Service/providers/dubbo%3A%2F%2F127.0.0.1%3A20000%2Fcom.example.Service%3Finterface%3Dcom.example.Service"
-	err := r.client.Put(providerKey, "")
-	require.NoError(t, err)
-	defer r.client.Delete(providerKey)
-
-	_, err = r.DoSubscribe(conf)
-	require.NoError(t, err)
-
-	// Manually close the listener
-	cl, ok := r.dataListener.subscribed[conf.ServiceKey()].(*configurationListener)
-	require.True(t, ok)
+	cl := NewConfigurationListener(r, conf)
+	r.dataListener.SubscribeURL(conf, cl)
 	cl.Close()
 
 	// Unsubscribe should error because the existing listener is already closed
-	_, err = r.DoUnsubscribe(conf)
+	_, err := r.DoUnsubscribe(conf)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "configListener for service com.example.Service has already been closed")
+	r.WaitGroup().Wait()
 }
 
 // ---------- InitListeners tests ----------
 
 func TestInitListeners(t *testing.T) {
-	r := newTestEtcdV3Registry(t)
+	r := &etcdV3Registry{}
+	r.InitListeners()
 
 	assert.NotNil(t, r.listener)
 	assert.NotNil(t, r.dataListener)
@@ -372,7 +381,7 @@ func TestInitListenersRecoversSubscriptions(t *testing.T) {
 // ---------- CloseListener tests ----------
 
 func TestCloseListener(t *testing.T) {
-	r := newTestEtcdV3Registry(t)
+	r := newInMemoryEtcdV3Registry()
 
 	url, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
 	cl := NewConfigurationListener(r, url)
@@ -380,6 +389,7 @@ func TestCloseListener(t *testing.T) {
 
 	r.CloseListener()
 	assert.True(t, cl.isClosed.Load())
+	r.WaitGroup().Wait()
 }
 
 func TestCloseListenerNil(t *testing.T) {
