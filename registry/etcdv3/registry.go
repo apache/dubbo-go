@@ -39,7 +39,8 @@ import (
 )
 
 const (
-	Name = "etcdv3"
+	Name                 = "etcdv3"
+	providerPathTemplate = "/dubbo/%s/" + constant.DefaultCategory
 )
 
 func init() {
@@ -110,33 +111,43 @@ func (r *etcdV3Registry) InitListeners() {
 	r.dataListener = newDataListener
 	r.listenerLock.Unlock()
 
-	if oldDataListener != nil {
-		oldDataListener.mutex.Lock()
-		oldDataListener.closed = true
-		recovered := make([]*common.URL, 0, len(oldDataListener.subscribed))
-		for _, oldListener := range oldDataListener.subscribed {
-			if cl, ok := oldListener.(*configurationListener); ok {
-				cl.Close()
-				if cl.subscribeURL != nil {
-					recovered = append(recovered, cl.subscribeURL)
-				}
-			}
-		}
-		oldDataListener.mutex.Unlock()
+	if oldDataListener == nil {
+		return
+	}
 
-		if len(recovered) > 0 {
-			newDataListener.mutex.Lock()
-			for _, subURL := range recovered {
-				servicePath := fmt.Sprintf("/dubbo/%s/"+constant.DefaultCategory, subURL.Service())
-				if oldEventListener != nil {
-					oldEventListener.StopListenServiceEvent(servicePath)
-				}
-				newDataListener.SubscribeURL(subURL, NewConfigurationListener(r, subURL))
-				go newEventListener.ListenServiceEvent(servicePath, newDataListener)
-			}
-			newDataListener.mutex.Unlock()
+	recovered := closeOldDataListener(oldDataListener)
+	if len(recovered) == 0 {
+		return
+	}
+
+	newDataListener.mutex.Lock()
+	defer newDataListener.mutex.Unlock()
+	for _, subURL := range recovered {
+		servicePath := fmt.Sprintf(providerPathTemplate, subURL.Service())
+		if oldEventListener != nil {
+			oldEventListener.StopListenServiceEvent(servicePath)
+		}
+		newDataListener.SubscribeURL(subURL, NewConfigurationListener(r, subURL))
+		go newEventListener.ListenServiceEvent(servicePath, newDataListener)
+	}
+}
+
+func closeOldDataListener(oldDataListener *dataListener) []*common.URL {
+	oldDataListener.mutex.Lock()
+	defer oldDataListener.mutex.Unlock()
+	oldDataListener.closed = true
+	recovered := make([]*common.URL, 0, len(oldDataListener.subscribed))
+	for _, oldListener := range oldDataListener.subscribed {
+		cl, ok := oldListener.(*configurationListener)
+		if !ok {
+			continue
+		}
+		cl.Close()
+		if cl.subscribeURL != nil {
+			recovered = append(recovered, cl.subscribeURL)
 		}
 	}
+	return recovered
 }
 
 // DoRegister actually do the register job in the registry center of etcd
@@ -150,7 +161,7 @@ func (r *etcdV3Registry) DoUnregister(root string, node string) error {
 	r.cltLock.Lock()
 	defer r.cltLock.Unlock()
 	if r.client == nil || !r.client.Valid() {
-		return errors.New("etcd client is not valid.")
+		return errors.New("etcd client is not valid")
 	}
 	return r.client.Delete(path.Join(root, node))
 }
@@ -237,7 +248,7 @@ func (r *etcdV3Registry) getListener(conf *common.URL) (*configurationListener, 
 	etcdListener := NewConfigurationListener(r, conf)
 	dataListener.SubscribeURL(conf, etcdListener)
 	go eventListener.ListenServiceEvent(
-		fmt.Sprintf("/dubbo/%s/"+constant.DefaultCategory, conf.Service()),
+		fmt.Sprintf(providerPathTemplate, conf.Service()),
 		dataListener,
 	)
 
@@ -251,10 +262,10 @@ func (r *etcdV3Registry) getCloseListener(conf *common.URL) (*configurationListe
 	r.listenerLock.RUnlock()
 
 	if eventListener == nil {
-		return nil, errors.New("etcd event listener is null, can not close.")
+		return nil, errors.New("etcd event listener is null, can not close")
 	}
 	if dataListener == nil {
-		return nil, errors.New("etcd data listener is null, can not close.")
+		return nil, errors.New("etcd data listener is null, can not close")
 	}
 
 	var etcdListener *configurationListener
@@ -278,7 +289,7 @@ func (r *etcdV3Registry) getCloseListener(conf *common.URL) (*configurationListe
 
 	if shouldStopWatch {
 		eventListener.StopListenServiceEvent(
-			fmt.Sprintf("/dubbo/%s/"+constant.DefaultCategory, conf.Service()),
+			fmt.Sprintf(providerPathTemplate, conf.Service()),
 		)
 	}
 

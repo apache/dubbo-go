@@ -74,7 +74,7 @@ func TestDoRegister(t *testing.T) {
 
 	// Verify the key was created in etcd with a lease
 	val, err := r.client.Get(key)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Empty(t, val)
 }
 
@@ -100,13 +100,13 @@ func TestDoUnregister(t *testing.T) {
 
 	// Verify the key was deleted from etcd (Get now returns error)
 	_, err = r.client.Get(key)
-	assert.Error(t, err)
+	require.Error(t, err)
 }
 
 func TestDoUnregisterNilClient(t *testing.T) {
 	r := &etcdV3Registry{}
 	err := r.DoUnregister("/dubbo/com.example.Service/providers", "test-node")
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "etcd client is not valid")
 }
 
@@ -139,7 +139,7 @@ func TestDoSubscribe(t *testing.T) {
 
 	select {
 	case <-done:
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.NotNil(t, se)
 		assert.Equal(t, remoting.EventTypeAdd, se.Action)
 	case <-time.After(5 * time.Second):
@@ -170,7 +170,7 @@ func TestDoSubscribeReusesExistingListener(t *testing.T) {
 
 	// Second subscribe should return the same listener
 	listener2, err := r.DoSubscribe(conf)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, listener1, listener2)
 }
 
@@ -183,7 +183,7 @@ func TestDoSubscribeExistingListenerClosed(t *testing.T) {
 	r.dataListener.SubscribeURL(conf, cl)
 
 	_, err := r.DoSubscribe(conf)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "configListener already been closed")
 	r.WaitGroup().Wait()
 }
@@ -194,7 +194,7 @@ func TestDoSubscribeErrorDoesNotLeakWaitGroup(t *testing.T) {
 	// Case 1: listener and client are nil
 	r1 := &etcdV3Registry{dataListener: NewRegistryDataListener()}
 	_, err := r1.DoSubscribe(conf)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "etcd client broken")
 	r1.WaitGroup().Wait()
 
@@ -202,7 +202,7 @@ func TestDoSubscribeErrorDoesNotLeakWaitGroup(t *testing.T) {
 	r2 := &etcdV3Registry{dataListener: NewRegistryDataListener()}
 	r2.dataListener.Close()
 	_, err = r2.DoSubscribe(conf)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "dataListener already been closed")
 	r2.WaitGroup().Wait()
 }
@@ -223,7 +223,7 @@ func TestDoUnsubscribe(t *testing.T) {
 	require.NoError(t, err)
 
 	cl, err := r.DoUnsubscribe(conf)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.NotNil(t, cl)
 	assert.True(t, cl.(*configurationListener).isClosed.Load())
 
@@ -276,7 +276,7 @@ func TestDoUnsubscribeAndResubscribe(t *testing.T) {
 	}()
 	select {
 	case <-done2:
-		assert.NoError(t, err2)
+		require.NoError(t, err2)
 		assert.NotNil(t, se2)
 		assert.Equal(t, remoting.EventTypeAdd, se2.Action)
 	case <-time.After(5 * time.Second):
@@ -291,7 +291,7 @@ func TestDoUnsubscribeNilEventListener(t *testing.T) {
 	r.dataListener.SubscribeURL(conf, cl)
 
 	_, err := r.DoUnsubscribe(conf)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "etcd event listener is null")
 	// Should not have closed or removed the subscribed listener when failing pre-check
 	assert.False(t, cl.isClosed.Load())
@@ -307,7 +307,7 @@ func TestDoUnsubscribeNotSubscribed(t *testing.T) {
 	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
 
 	listener, err := r.DoUnsubscribe(conf)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Nil(t, listener)
 }
 
@@ -321,7 +321,7 @@ func TestDoUnsubscribeAlreadyClosed(t *testing.T) {
 
 	// Unsubscribe should error because the existing listener is already closed
 	_, err := r.DoUnsubscribe(conf)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "configListener for service com.example.Service has already been closed")
 	r.WaitGroup().Wait()
 }
@@ -370,7 +370,7 @@ func TestInitListenersRecoversSubscriptions(t *testing.T) {
 	}()
 	select {
 	case <-done:
-		assert.NoError(t, nextErr)
+		require.NoError(t, nextErr)
 		assert.NotNil(t, se)
 		assert.Equal(t, remoting.EventTypeAdd, se.Action)
 	case <-time.After(5 * time.Second):

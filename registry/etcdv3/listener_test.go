@@ -24,6 +24,7 @@ import (
 
 import (
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 import (
@@ -226,7 +227,7 @@ func TestConfigurationListenerProcessAndNext(t *testing.T) {
 
 	select {
 	case <-done:
-		assert.NoError(t, result.err)
+		require.NoError(t, result.err)
 		assert.NotNil(t, result.serviceEvent)
 		assert.Equal(t, remoting.EventTypeAdd, result.serviceEvent.Action)
 	case <-time.After(time.Second):
@@ -259,11 +260,11 @@ func TestConfigurationListenerNextReturnsErrorAfterClose(t *testing.T) {
 
 	cl.Close()
 	_, err := cl.Next()
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "listener has been closed")
 
 	// Calling Next() again after Close() should immediately return error, not block.
 	_, err = cl.Next()
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.Contains(t, err.Error(), "listener has been closed")
 }
