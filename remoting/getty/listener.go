@@ -65,6 +65,8 @@ func (s *rpcSession) GetReqNum() int32 {
 	return atomic.LoadInt32(&s.reqNum)
 }
 
+type rpcSessionKey struct{}
+
 // RpcClientHandler handles client-side getty session lifecycle and messages.
 type RpcClientHandler struct {
 	conn         *gettyRPCClient
@@ -205,9 +207,11 @@ func (h *RpcServerHandler) OnOpen(session getty.Session) error {
 
 	logger.Infof("[Remoting][Getty] got session=%s", session.Stat())
 	ctx, cancel := context.WithCancel(context.Background())
+	rs := &rpcSession{session: session, ctx: ctx, cancel: cancel}
 	h.rwlock.Lock()
-	h.sessionMap[session] = &rpcSession{session: session, ctx: ctx, cancel: cancel}
+	h.sessionMap[session] = rs
 	h.rwlock.Unlock()
+	session.SetAttribute(rpcSessionKey{}, rs)
 	return nil
 }
 
@@ -225,11 +229,9 @@ func (h *RpcServerHandler) OnClose(session getty.Session) {
 
 // OnMessage get request from getty client, update the session reqNum and reply response to client
 func (h *RpcServerHandler) OnMessage(session getty.Session, pkg any) {
-	h.rwlock.Lock()
-	if _, ok := h.sessionMap[session]; ok {
-		h.sessionMap[session].reqNum++
+	if rs, _ := session.GetAttribute(rpcSessionKey{}).(*rpcSession); rs != nil {
+		rs.AddReqNum(1)
 	}
-	h.rwlock.Unlock()
 
 	decodeResult, drOK := pkg.(*remoting.DecodeResult)
 	if !drOK || decodeResult == ((*remoting.DecodeResult)(nil)) {
@@ -304,7 +306,7 @@ func (h *RpcServerHandler) OnCron(session getty.Session) {
 		if h.sessionTimeout.Nanoseconds() < time.Since(active).Nanoseconds() {
 			flag = true
 			logger.Warnf("[Remoting][Getty] session timeout, session=%s timeout=%s reqNum=%d",
-				session.Stat(), time.Since(active).String(), h.sessionMap[session].reqNum)
+				session.Stat(), time.Since(active).String(), h.sessionMap[session].GetReqNum())
 		}
 	}
 	h.rwlock.RUnlock()
@@ -403,19 +405,18 @@ func (h *RpcServerHandler) cancelAll() {
 // on the invocation. The caller must cancel the returned function when the
 // request handler returns. Canceling one request does not close the session.
 //
-// If the session is already gone from the map (OnClose, OnError, or
-// cancelAll during Stop), the parent is an already-canceled context.
+// The *rpcSession is read from the session attribute. Once the session is
+// released (OnClose, OnError, cancelAll during Stop) its ctx is canceled, and
+// after Close the attribute is gone; both leave the parent canceled.
 // The server task pool can run a queued OnMessage after that: addTask
 // only checks IsClosed when the task starts, and Stop cancelAll runs
 // before tcpServer.Close. A Background parent would leave the business
 // context live for the rest of the invoke.
 func (h *RpcServerHandler) bindRequestContext(session getty.Session, invoc *invocation.RPCInvocation) context.CancelFunc {
-	h.rwlock.RLock()
 	var parent context.Context
-	if rs := h.sessionMap[session]; rs != nil {
+	if rs, _ := session.GetAttribute(rpcSessionKey{}).(*rpcSession); rs != nil {
 		parent = rs.ctx
 	}
-	h.rwlock.RUnlock()
 	if parent == nil {
 		canceled, cancel := context.WithCancel(context.Background())
 		cancel()
