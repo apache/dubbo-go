@@ -104,7 +104,7 @@ Every RPC series carries exactly these labels, on both sides:
 | `hostname` | Local host name | 1 per process |
 | `ip` | Local IP | 1 per process |
 | `interface` | Service interface, e.g. `org.apache.dubbo.UserService` | Bounded by code |
-| `method` | RPC method name; for a generic call, the method it invokes | Bounded by code |
+| `method` | RPC method name; for a generic call, the method it invokes, on the provider only when the service exports it and `$invoke` otherwise | Bounded by code |
 | `group` | Service group, empty when unset | Bounded by config |
 | `version` | Service version, empty when unset | Bounded by config |
 | `protocol` | RPC protocol from the service URL: `dubbo`, `tri`, ... | Bounded by config |
@@ -123,9 +123,9 @@ Deliberately **not** labels:
 The series count of one RPC metric is roughly
 `instances x interfaces x methods x groups x versions x protocols`.
 `interface`, `method` and `protocol` are bounded by your code and
-configuration. The real cardinality risks are (a) generic invocations whose
-method names come from untrusted input and (b) dynamically generated groups or
-versions. Avoid both, or drop those labels with Prometheus `metric_relabel_configs`.
+configuration. The real cardinality risks are (a) generic invocations on the
+consumer whose method names come from untrusted input and (b) dynamically
+generated groups or versions. Avoid both, or drop those labels with Prometheus `metric_relabel_configs`.
 Series are created lazily: success-only traffic never creates failure series.
 
 ### Failure taxonomy (#3337)

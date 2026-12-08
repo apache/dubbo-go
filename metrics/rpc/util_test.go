@@ -105,6 +105,7 @@ func TestBuildLabelsGenericInvocation(t *testing.T) {
 				common.WithParamsValue(constant.ApplicationKey, "test-app"),
 				common.WithParamsValue(constant.InterfaceKey, "com.example.Service"),
 				common.WithParamsValue(constant.RegistryRoleKey, strconv.Itoa(int(r.role))),
+				common.WithMethods([]string{"SayHello", "SayHelloAsync"}),
 			)
 			for _, tt := range tests {
 				t.Run(tt.name, func(t *testing.T) {
@@ -115,6 +116,34 @@ func TestBuildLabelsGenericInvocation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBuildLabelsGenericMethodOnProvider checks that on the provider a
+// generic call is labeled with the method it invokes only when the service
+// exports that method, since the name comes from the request.
+func TestBuildLabelsGenericMethodOnProvider(t *testing.T) {
+	exported := common.NewURLWithOptions(
+		common.WithProtocol("tri"),
+		common.WithParamsValue(constant.InterfaceKey, "com.example.Service"),
+		common.WithMethods([]string{"SayHello"}),
+	)
+	wrapped := common.NewURLWithOptions(common.WithProtocol(constant.RegistryProtocol))
+	wrapped.SubURL = exported
+	consumer := common.NewURLWithOptions(
+		common.WithProtocol("tri"),
+		common.WithParamsValue(constant.RegistryRoleKey, strconv.Itoa(int(common.CONSUMER))),
+	)
+	generic := func(method string) *invocation.RPCInvocation {
+		return invocation.NewRPCInvocation(constant.Generic, []any{method, []string{}, []any{}}, nil)
+	}
+
+	for name, url := range map[string]*common.URL{"export URL": exported, "registry URL": wrapped} {
+		assert.Equal(t, "SayHello", buildLabels(url, generic("SayHello"))[constant.TagMethod], name)
+		assert.Equal(t, constant.Generic, buildLabels(url, generic("random-1f3a"))[constant.TagMethod],
+			"%s: a method the service does not export", name)
+	}
+	assert.Equal(t, "random-1f3a", buildLabels(consumer, generic("random-1f3a"))[constant.TagMethod],
+		"the consumer names the method in its own code")
 }
 
 func TestMetricProtocol(t *testing.T) {
