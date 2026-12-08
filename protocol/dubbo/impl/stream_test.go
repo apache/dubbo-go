@@ -30,6 +30,8 @@ import (
 )
 
 import (
+	hessian "github.com/apache/dubbo-go-hessian2"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,6 +82,8 @@ func TestStreamBaselineFixtures(t *testing.T) {
 			encoded, err := stream.Marshal(pkg)
 			require.NoError(t, err)
 			// Check both directions against the original bytes and legacy decoder.
+			// The exception fixture keeps the historical java.lang.Throwable bytes;
+			// the encoders now emit java.lang.RuntimeException.
 			decode := func(serializer Serializer, data []byte) *DubboPackage {
 				p := &DubboPackage{Header: pkg.Header}
 				if !p.IsRequest() {
@@ -94,7 +98,19 @@ func TestStreamBaselineFixtures(t *testing.T) {
 			require.Equal(t, old.Service, migrated.Service)
 			require.Equal(t, old.Service, reverse.Service)
 			require.Equal(t, old.Body, migrated.Body)
-			require.Equal(t, old.Body, reverse.Body)
+			if fixture.Name == "response-exception" {
+				want := *old.Body.(*ResponsePayload)
+				oldException, ok := want.Exception.(*hessian.GenericException)
+				require.True(t, ok, "fixture exception is %T", want.Exception)
+				want.Exception = &hessian.GenericException{
+					ExceptionClass:   "java.lang.RuntimeException",
+					ExceptionMessage: oldException.ExceptionMessage,
+				}
+				require.Equal(t, &want, reverse.Body)
+				require.Equal(t, decode(stream, encoded).Body, reverse.Body)
+			} else {
+				require.Equal(t, old.Body, reverse.Body)
+			}
 			if fixture.Name == "response-value" || fixture.Name == "response-null" || fixture.Name == "heartbeat" {
 				require.Equal(t, original, encoded)
 			}
