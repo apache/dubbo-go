@@ -62,11 +62,15 @@ func TestFilterInvokeIgnored(t *testing.T) {
 // countingInvoker counts the calls that reach the service.
 type countingInvoker struct {
 	*base.BaseInvoker
-	calls int
+	calls    int
+	onInvoke func()
 }
 
 func (c *countingInvoker) Invoke(context.Context, base.Invocation) result.Result {
 	c.calls++
+	if c.onInvoke != nil {
+		c.onInvoke()
+	}
 	return &result.RPCResult{Rest: "OK"}
 }
 
@@ -242,25 +246,29 @@ func TestFilterInvokeRejectedCallTakesNoSlot(t *testing.T) {
 	}
 }
 
-// TestFilterInvokeMissingHandlerTakesNoSlot checks that a rejected call whose
-// rejected execution handler is not registered still runs, as before, without
-// taking a slot.
-func TestFilterInvokeMissingHandlerTakesNoSlot(t *testing.T) {
+// TestFilterInvokeMissingHandlerCountsCall checks that a rejected call whose
+// rejected execution handler is not registered still runs, as before, and
+// counts as running while it does.
+func TestFilterInvokeMissingHandlerCountsCall(t *testing.T) {
 	invokeURL := common.NewURLWithOptions(
 		common.WithParams(url.Values{}),
 		common.WithParamsValue(constant.InterfaceKey, "missing.MissingService"),
 		common.WithParamsValue(constant.ExecuteLimitKey, "0"),
 		common.WithParamsValue(constant.ExecuteRejectedExecutionHandlerKey, "exec-limit-not-registered"),
 	)
-	invoker := &countingInvoker{BaseInvoker: base.NewBaseInvoker(invokeURL)}
 	limitFilter := newTestFilter()
+	count := func() int64 {
+		state, ok := limitFilter.executeState.Load(invokeURL.ServiceKey())
+		require.True(t, ok)
+		return atomic.LoadInt64(&state.(*ExecuteState).concurrentCount)
+	}
+	invoker := &countingInvoker{BaseInvoker: base.NewBaseInvoker(invokeURL)}
+	invoker.onInvoke = func() { assert.EqualValues(t, 1, count(), "the running call is counted") }
 
 	res := limitFilter.Invoke(context.Background(), invoker, invocation.NewRPCInvocation("Call", nil, nil))
 	require.NoError(t, res.Error())
 	assert.Equal(t, 1, invoker.calls)
-	state, ok := limitFilter.executeState.Load(invokeURL.ServiceKey())
-	require.True(t, ok)
-	assert.Zero(t, atomic.LoadInt64(&state.(*ExecuteState).concurrentCount))
+	assert.Zero(t, count(), "the slot is released when the call returns")
 }
 
 // TestFilterInvokeConcurrentLimit checks that concurrent calls never run more

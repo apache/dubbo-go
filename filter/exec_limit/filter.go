@@ -149,6 +149,9 @@ func (f *executeLimitFilter) Invoke(ctx context.Context, invoker base.Invoker, i
 		rejectedExecutionHandler, err := extension.GetRejectedExecutionHandler(rejectedHandlerConfig)
 		if err != nil {
 			logger.CtxWarnf(ctx, "[Filter][ExecLimit] get rejected execution handler failed, err=%v", err)
+			// The call runs anyway, so it counts as running.
+			atomic.AddInt64(&executeState.concurrentCount, 1)
+			defer executeState.release()
 		} else {
 			return rejectedExecutionHandler.RejectedExecution(ivkURL, invocation)
 		}
