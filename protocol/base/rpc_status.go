@@ -47,9 +47,9 @@ type RPCStatus struct {
 	total                         atomic.Int32
 	totalElapsed                  atomic.Int64
 	failedElapsed                 atomic.Int64
-	maxElapsed                    int64
-	failedMaxElapsed              int64
-	succeededMaxElapsed           int64
+	maxElapsed                    atomic.Int64
+	failedMaxElapsed              atomic.Int64
+	succeededMaxElapsed           atomic.Int64
 	successiveRequestFailureCount atomic.Int32
 	lastRequestFailedTimestamp    atomic.Int64
 }
@@ -81,17 +81,17 @@ func (rpc *RPCStatus) GetFailedElapsed() int64 {
 
 // GetMaxElapsed gets max elapsed.
 func (rpc *RPCStatus) GetMaxElapsed() int64 {
-	return atomic.LoadInt64(&rpc.maxElapsed)
+	return rpc.maxElapsed.Load()
 }
 
 // GetFailedMaxElapsed gets failed max elapsed.
 func (rpc *RPCStatus) GetFailedMaxElapsed() int64 {
-	return atomic.LoadInt64(&rpc.failedMaxElapsed)
+	return rpc.failedMaxElapsed.Load()
 }
 
 // GetSucceededMaxElapsed gets succeeded max elapsed.
 func (rpc *RPCStatus) GetSucceededMaxElapsed() int64 {
-	return atomic.LoadInt64(&rpc.succeededMaxElapsed)
+	return rpc.succeededMaxElapsed.Load()
 }
 
 // GetLastRequestFailedTimestamp gets last request failed timestamp.
@@ -153,21 +153,24 @@ func endCount0(rpcStatus *RPCStatus, elapsed int64, succeeded bool) {
 	rpcStatus.total.Add(1)
 	rpcStatus.totalElapsed.Add(elapsed)
 
-	if rpcStatus.maxElapsed < elapsed {
-		atomic.StoreInt64(&rpcStatus.maxElapsed, elapsed)
-	}
+	updateMaxInt64(&rpcStatus.maxElapsed, elapsed)
 	if succeeded {
-		if rpcStatus.succeededMaxElapsed < elapsed {
-			atomic.StoreInt64(&rpcStatus.succeededMaxElapsed, elapsed)
-		}
+		updateMaxInt64(&rpcStatus.succeededMaxElapsed, elapsed)
 		rpcStatus.successiveRequestFailureCount.Store(0)
 	} else {
 		rpcStatus.lastRequestFailedTimestamp.Store(CurrentTimeMillis())
 		rpcStatus.successiveRequestFailureCount.Add(1)
 		rpcStatus.failed.Add(1)
 		rpcStatus.failedElapsed.Add(elapsed)
-		if rpcStatus.failedMaxElapsed < elapsed {
-			atomic.StoreInt64(&rpcStatus.failedMaxElapsed, elapsed)
+		updateMaxInt64(&rpcStatus.failedMaxElapsed, elapsed)
+	}
+}
+
+func updateMaxInt64(dst *atomic.Int64, val int64) {
+	for {
+		current := dst.Load()
+		if val <= current || dst.CompareAndSwap(current, val) {
+			return
 		}
 	}
 }
