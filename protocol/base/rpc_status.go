@@ -208,10 +208,7 @@ func GetInvokerHealthyStatus(invoker Invoker) bool {
 func SetInvokerUnhealthyStatus(invoker Invoker) {
 	key := invoker.GetURL().GetCacheInvokerMapKey()
 	blackListMu.Lock()
-	if _, loaded := invokerBlackList.LoadOrStore(key, invoker); loaded {
-		// A new invoker can reuse the same cache key.
-		invokerBlackList.Store(key, invoker)
-	} else {
+	if _, loaded := invokerBlackList.Swap(key, invoker); !loaded {
 		blackListSize.Add(1)
 	}
 	blackListMu.Unlock()
