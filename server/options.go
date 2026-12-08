@@ -140,7 +140,11 @@ func initQosAndProbe(srvOpts *ServerOptions) error {
 		probe.UseInternalState()
 	}
 	if cfg := probe.BuildProbeConfig(probeCfg); cfg != nil {
-		if qos.ShareProbe(cfg) {
+		shared, err := qos.ShareProbe(cfg)
+		if err != nil {
+			return err
+		}
+		if shared {
 			// Covers a QoS server started by a client whose application
 			// config enables QoS while this server's does not.
 			if cfg.UseInternalState {

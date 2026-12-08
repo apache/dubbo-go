@@ -403,25 +403,24 @@ func Start(app *global.ApplicationConfig, isServer bool) error {
 //
 // The QoS server takes the probe paths over only when it listens on all
 // interfaces, as the probe server does. Bound to one address, it would hide
-// the probes from the kubelet, so the probe server keeps its own listener.
-func ShareProbe(cfg *probe.Config) bool {
+// the probes from the kubelet, and the probe server cannot bind the port
+// either on most systems, so the configuration is rejected with an error.
+func ShareProbe(cfg *probe.Config) (bool, error) {
 	startMu.Lock()
 	s := running
 	startMu.Unlock()
 	if s == nil || cfg == nil {
-		return false
+		return false, nil
 	}
 	if port, err := strconv.Atoi(cfg.Port); err != nil || port != s.port() {
-		return false
+		return false, nil
 	}
 	if !s.listensOnAllInterfaces() {
-		logger.Errorf("[QoS] metrics.probe.port %s is also the QoS port, but qos-host %s binds the QoS server to one address, "+
-			"which would hide the probes. The probe server keeps its own listener on all interfaces, which can fail to bind; "+
-			"leave qos-host empty or use another probe port.", cfg.Port, s.cfg.Host)
-		return false
+		return false, fmt.Errorf("metrics.probe.port %s is also the QoS port, but qos-host %s binds the QoS server "+
+			"to one address, which would hide the probes; leave qos-host empty or use another probe port", cfg.Port, s.cfg.Host)
 	}
 	for path, handler := range probe.Handlers(cfg) {
 		s.handleExtra(path, handler)
 	}
-	return true
+	return true, nil
 }

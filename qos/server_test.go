@@ -358,20 +358,26 @@ func TestStartCheckAfterFailureWithoutCheck(t *testing.T) {
 
 func TestShareProbe(t *testing.T) {
 	resetStart(t)
-	assert.False(t, ShareProbe(&probe.Config{Port: "22222"}), "nothing to share before QoS starts")
+	shared, err := ShareProbe(&probe.Config{Port: "22222"})
+	require.NoError(t, err)
+	assert.False(t, shared, "nothing to share before QoS starts")
 
 	app := enabledApp("0")
 	app.QosAnonymousAccessPermissionLevel = "NONE"
 	require.NoError(t, Start(app, true))
 	port := strconv.Itoa(running.port())
-	assert.False(t, ShareProbe(&probe.Config{Port: "1", LivenessPath: "/healthz"}), "a different port keeps its own server")
+	shared, err = ShareProbe(&probe.Config{Port: "1", LivenessPath: "/healthz"})
+	require.NoError(t, err)
+	assert.False(t, shared, "a different port keeps its own server")
 
-	require.True(t, ShareProbe(&probe.Config{
+	shared, err = ShareProbe(&probe.Config{
 		Port:          "0" + port, // compared as a number
 		LivenessPath:  "/healthz",
 		ReadinessPath: "/ready",
 		StartupPath:   "/startup",
-	}))
+	})
+	require.NoError(t, err)
+	require.True(t, shared)
 	base := "http://" + running.listener.Addr().String()
 	code, body := httpGet(t, base+"/healthz")
 	assert.Equal(t, http.StatusOK, code)
@@ -394,13 +400,20 @@ func TestShareProbe(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 }
 
-func TestShareProbeOnlyOnAllInterfaces(t *testing.T) {
+func TestShareProbeRejectsQosBoundToOneAddress(t *testing.T) {
 	resetStart(t)
 	app := enabledApp("0")
 	app.QosHost = "127.0.0.1"
 	require.NoError(t, Start(app, true))
-	assert.False(t, ShareProbe(&probe.Config{Port: strconv.Itoa(running.port()), LivenessPath: "/healthz"}),
-		"a QoS server bound to one address would hide the probes")
+	port := strconv.Itoa(running.port())
+	shared, err := ShareProbe(&probe.Config{Port: port, LivenessPath: "/healthz"})
+	assert.False(t, shared, "a QoS server bound to one address would hide the probes")
+	require.Error(t, err, "and the probe server could not bind the port, so the configuration is rejected")
+	assert.Contains(t, err.Error(), "qos-host 127.0.0.1")
+
+	shared, err = ShareProbe(&probe.Config{Port: "1", LivenessPath: "/healthz"})
+	require.NoError(t, err, "a probe on another port is fine")
+	assert.False(t, shared)
 }
 
 func TestSharedProbePathNamingProtectedCommandStaysProtected(t *testing.T) {
