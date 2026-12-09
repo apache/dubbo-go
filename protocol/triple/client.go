@@ -212,6 +212,15 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		cliOpts = append(cliOpts, tri.WithoutWriteBuffering())
 	}
 
+	// Without a stream send timeout, Send waits under backpressure.
+	sendTimeout, err := resolveStreamSendTimeout(tripleConf)
+	if err != nil {
+		return nil, err
+	}
+	if sendTimeout > 0 {
+		cliOpts = append(cliOpts, tri.WithStreamSendTimeout(sendTimeout))
+	}
+
 	// Build the HTTP transport used by the Triple client.
 	var transport http.RoundTripper
 

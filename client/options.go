@@ -538,6 +538,8 @@ func WithProtocol(protocol string) ReferenceOption {
 // WithRequestTimeout limits how long each invocation on this reference may wait before it
 // fails with a timeout. Set it to the service's expected latency budget so stalled providers do
 // not hold resources indefinitely. A call-level WithCallRequestTimeout takes precedence.
+// Triple applies it to unary calls only: a Triple stream is bounded by the deadline of the
+// context it is started with, which covers the whole stream.
 func WithRequestTimeout(timeout time.Duration) ReferenceOption {
 	return func(opts *ReferenceOptions) {
 		opts.Reference.RequestTimeout = timeout.String()
@@ -1207,6 +1209,8 @@ func WithClientProtocol(opts ...protocol.ClientOption) ClientOption {
 // WithClientRequestTimeout limits how long client calls wait by default before failing with
 // a timeout. Set it to the application's usual dependency latency budget so stalled calls do
 // not retain resources indefinitely. Reference and call-level timeouts take precedence.
+// Triple applies it to unary calls only: a Triple stream is bounded by the deadline of the
+// context it is started with, which covers the whole stream.
 func WithClientRequestTimeout(timeout time.Duration) ClientOption {
 	return func(opts *ClientOptions) {
 		opts.Consumer.RequestTimeout = timeout.String()
@@ -1323,6 +1327,8 @@ func newDefaultCallOptions() *CallOptions {
 // WithCallRequestTimeout limits one Triple or Dubbo invocation. Use it when an individual call
 // has a tighter or looser latency budget than the service default. It overrides WithRequestTimeout
 // and WithClientRequestTimeout for that call.
+// Triple applies it to unary calls only: a Triple stream is bounded by the deadline of the
+// context it is started with, which covers the whole stream.
 func WithCallRequestTimeout(timeout time.Duration) CallOption {
 	return func(opts *CallOptions) {
 		opts.RequestTimeout = timeout.String()

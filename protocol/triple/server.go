@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 import (
@@ -427,10 +428,32 @@ func resolveHandlerOptions(url *common.URL) ([]tri.HandlerOption, error) {
 		logger.Debugf("[Triple][Server] gzip compression minimum reduced from %d to %d for sendMaxBytes=%d", minBytes, effectiveMinBytes, sendMaxBytes)
 	}
 	handlerOpts = append(handlerOpts, tri.WithCompressMinBytes(effectiveMinBytes))
+	// Without a stream send timeout, Send waits under backpressure.
+	sendTimeout, err := resolveStreamSendTimeout(tripleConf)
+	if err != nil {
+		return nil, err
+	}
+	if sendTimeout > 0 {
+		handlerOpts = append(handlerOpts, tri.WithStreamSendTimeout(sendTimeout))
+	}
 	handlerOpts = append(handlerOpts, codecOpts...)
 	// Relay the messages of each served stream to the provider filters.
 	handlerOpts = append(handlerOpts, tri.WithInterceptors(streamMessageInterceptor{}))
 	return handlerOpts, nil
+}
+
+// resolveStreamSendTimeout parses TripleConfig.StreamSendTimeout. Unset, it
+// is 0, and so is any value of 0 or less in effect: Send then waits for as
+// long as the peer applies backpressure.
+func resolveStreamSendTimeout(tripleConf *global.TripleConfig) (time.Duration, error) {
+	if tripleConf == nil || tripleConf.StreamSendTimeout == "" {
+		return 0, nil
+	}
+	timeout, err := time.ParseDuration(tripleConf.StreamSendTimeout)
+	if err != nil {
+		return 0, fmt.Errorf("invalid triple stream-send-timeout %q: %w", tripleConf.StreamSendTimeout, err)
+	}
+	return timeout, nil
 }
 
 // serverCompressMinBytes caps the threshold at sendMaxBytes+1 so the send limit
