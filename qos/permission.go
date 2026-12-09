@@ -155,7 +155,8 @@ func (p *accessPolicy) whitelisted(ip net.IP) bool {
 }
 
 // isLoopback reports a loopback caller, which gets PRIVATE as in Dubbo Java.
-// Behind a local proxy, such as a sidecar, every caller is loopback.
+// Behind a service mesh sidecar every caller is loopback; see
+// WithAnonymousAccessPermissionLevel.
 func isLoopback(ip net.IP) bool {
 	return ip != nil && ip.IsLoopback()
 }

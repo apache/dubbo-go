@@ -784,7 +784,7 @@ func (cliOpts *ClientOptions) init(opts ...ClientOption) error {
 
 	// init graceful_shutdown
 	graceful_shutdown.Init(graceful_shutdown.SetShutdownConfig(cliOpts.Shutdown))
-	return qos.Start(cliOpts.Application, false)
+	return qos.Start(cliOpts.Application, false, nil)
 }
 
 type ClientOption func(*ClientOptions)

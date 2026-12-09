@@ -25,6 +25,10 @@ import (
 	"sync"
 )
 
+import (
+	"github.com/dubbogo/gost/log/logger"
+)
+
 // Command is a QoS command, reached over HTTP as /<Name>.
 type Command struct {
 	// Name is the command name used in the URL path.
@@ -52,7 +56,8 @@ type Request struct {
 
 // Result is what a command answers.
 type Result struct {
-	// Status is the HTTP status; 0 means 200.
+	// Status is the HTTP status, from 200 to 999; 0 means 200. Any other value
+	// is a command error and answers 500.
 	Status int
 	// Body is sent as text/plain.
 	Body string
@@ -81,6 +86,9 @@ func RegisterCommand(cmd Command) error {
 	}
 	commandsMu.Lock()
 	defer commandsMu.Unlock()
+	if _, exists := commands[cmd.Name]; exists {
+		logger.Warnf("[QoS] command %q is registered again and replaces the earlier one", cmd.Name)
+	}
 	commands[cmd.Name] = cmd
 	return nil
 }

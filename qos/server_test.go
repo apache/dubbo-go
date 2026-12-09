@@ -37,6 +37,7 @@ import (
 )
 
 import (
+	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 )
@@ -284,14 +285,14 @@ func httpGet(t *testing.T, url string) (int, string) {
 func TestStart(t *testing.T) {
 	resetStart(t)
 	disabled := false
-	require.NoError(t, Start(&global.ApplicationConfig{QosEnable: &disabled}, true))
-	require.NoError(t, Start(nil, true))
+	require.NoError(t, Start(&global.ApplicationConfig{QosEnable: &disabled}, true, nil))
+	require.NoError(t, Start(nil, true, nil))
 	assert.Nil(t, running, "disabled QoS starts nothing")
 
-	require.NoError(t, Start(enabledApp("0"), false))
+	require.NoError(t, Start(enabledApp("0"), false, nil))
 	require.NotNil(t, running)
 	first := running
-	require.NoError(t, Start(enabledApp("0"), true))
+	require.NoError(t, Start(enabledApp("0"), true, nil))
 	assert.Same(t, first, running, "the server starts once per process")
 
 	code, body := httpGet(t, "http://"+running.listener.Addr().String()+"/live")
@@ -308,21 +309,21 @@ func TestStartBindFailure(t *testing.T) {
 	resetStart(t)
 	app := enabledApp(port)
 	app.QosHost = "127.0.0.1"
-	require.NoError(t, Start(app, true), "without qos-check a bind failure is only logged")
+	require.NoError(t, Start(app, true, nil), "without qos-check a bind failure is only logged")
 	assert.Nil(t, running)
-	require.NoError(t, Start(app, true), "without qos-check the start is not retried")
+	require.NoError(t, Start(app, true, nil), "without qos-check the start is not retried")
 
 	resetStart(t)
 	check := true
 	app.QosCheck = &check
-	require.NoError(t, Start(app, false), "a client only logs the failure")
-	err = Start(app, true)
+	require.NoError(t, Start(app, false, nil), "a client only logs the failure")
+	err = Start(app, true, nil)
 	require.Error(t, err, "with qos-check a server retries and fails")
 	assert.Contains(t, err.Error(), port)
-	require.Error(t, Start(app, true), "and so does every later server")
+	require.Error(t, Start(app, true, nil), "and so does every later server")
 
 	require.NoError(t, occupied.Close())
-	require.NoError(t, Start(app, true), "the port is free again")
+	require.NoError(t, Start(app, true, nil), "the port is free again")
 	assert.NotNil(t, running)
 }
 
@@ -338,21 +339,21 @@ func TestStartCheckAfterFailureWithoutCheck(t *testing.T) {
 	resetStart(t)
 	unchecked := enabledApp(port)
 	unchecked.QosHost = "127.0.0.1"
-	require.NoError(t, Start(unchecked, false), "without qos-check a bind failure is only logged")
+	require.NoError(t, Start(unchecked, false, nil), "without qos-check a bind failure is only logged")
 
 	check := true
 	checked := enabledApp(port)
 	checked.QosHost = "127.0.0.1"
 	checked.QosCheck = &check
-	err = Start(checked, true)
+	err = Start(checked, true, nil)
 	require.Error(t, err, "a server with qos-check tries again and fails")
 	assert.Contains(t, err.Error(), port)
 
 	require.NoError(t, occupied.Close())
-	require.NoError(t, Start(checked, true), "the port is free again")
+	require.NoError(t, Start(checked, true, nil), "the port is free again")
 	require.NotNil(t, running)
 	first := running
-	require.NoError(t, Start(checked, true))
+	require.NoError(t, Start(checked, true, nil))
 	assert.Same(t, first, running, "a running server is not started again")
 }
 
@@ -364,7 +365,7 @@ func TestShareProbe(t *testing.T) {
 
 	app := enabledApp("0")
 	app.QosAnonymousAccessPermissionLevel = "NONE"
-	require.NoError(t, Start(app, true))
+	require.NoError(t, Start(app, true, nil))
 	port := strconv.Itoa(running.port())
 	shared, err = ShareProbe(&probe.Config{Port: "1", LivenessPath: "/healthz"})
 	require.NoError(t, err)
@@ -381,30 +382,50 @@ func TestShareProbe(t *testing.T) {
 	base := "http://" + running.listener.Addr().String()
 	code, body := httpGet(t, base+"/healthz")
 	assert.Equal(t, http.StatusOK, code)
-	assert.Equal(t, "ok", body, "a probe path outside the commands keeps the probe handler")
+	assert.Equal(t, "ok", body, "a probe path answers as on the probe server")
 	code, body = httpGet(t, base+"/live")
 	assert.Equal(t, http.StatusOK, code)
-	assert.Equal(t, "true", body, "/live stays a QoS command")
+	assert.Equal(t, "true", body, "/live is not a probe path here, so the QoS command answers")
 
-	// With anonymous access NONE, a foreign caller such as the kubelet still
-	// reaches the shared probe paths, as it did on the probe server, but no
-	// other command.
+	// Probe paths keep the probe server's contract, for every caller, also
+	// with anonymous access NONE: its status codes and bodies, GET only, and
+	// exact paths.
 	foreign := "192.168.1.9"
 	rec := serve(running, httptest.NewRequest(http.MethodGet, "/ready", nil), foreign)
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "/ready answers by the probe state")
+	assert.NotEqual(t, "false", strings.TrimSpace(rec.Body.String()), "the probe handler answers, not the QoS command")
+	assert.Empty(t, rec.Header().Get("Connection"), "a probe path keeps the probe server's headers")
+	rec = serve(running, httptest.NewRequest(http.MethodPost, "/ready", nil), foreign)
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
 	rec = serve(running, httptest.NewRequest(http.MethodGet, "/healthz", nil), foreign)
 	assert.Equal(t, http.StatusOK, rec.Code)
+	rec = serve(running, httptest.NewRequest(http.MethodGet, "/ready/x", nil), foreign)
+	assert.Equal(t, http.StatusForbidden, rec.Code, "a sub-path is not a probe path")
 	rec = serve(running, httptest.NewRequest(http.MethodGet, "/live", nil), foreign)
 	assert.Equal(t, http.StatusForbidden, rec.Code, "/live is not a probe path in this config")
 	rec = serve(running, httptest.NewRequest(http.MethodGet, "/version", nil), foreign)
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 }
 
+// TestShareProbeServesProbeByKind checks that a probe path runs the probe it
+// is configured for, not the QoS command of the same name.
+func TestShareProbeServesProbeByKind(t *testing.T) {
+	resetStart(t)
+	require.NoError(t, Start(enabledApp("0"), true, nil))
+	probe.UseInternalState() // not ready until the server serves
+	shared, err := ShareProbe(&probe.Config{Port: strconv.Itoa(running.port()), LivenessPath: "/ready"})
+	require.NoError(t, err)
+	require.True(t, shared)
+	rec := serve(running, httptest.NewRequest(http.MethodGet, "/ready", nil), "192.168.1.9")
+	assert.Equal(t, http.StatusOK, rec.Code, "the liveness probe answers, although the server is not ready")
+	assert.Equal(t, "ok", rec.Body.String())
+}
+
 func TestShareProbeRejectsQosBoundToOneAddress(t *testing.T) {
 	resetStart(t)
 	app := enabledApp("0")
 	app.QosHost = "127.0.0.1"
-	require.NoError(t, Start(app, true))
+	require.NoError(t, Start(app, true, nil))
 	port := strconv.Itoa(running.port())
 	shared, err := ShareProbe(&probe.Config{Port: port, LivenessPath: "/healthz"})
 	assert.False(t, shared, "a QoS server bound to one address would hide the probes")
@@ -416,25 +437,21 @@ func TestShareProbeRejectsQosBoundToOneAddress(t *testing.T) {
 	assert.False(t, shared)
 }
 
-func TestSharedProbePathNamingProtectedCommandStaysProtected(t *testing.T) {
+func TestProbePathWinsOverCommand(t *testing.T) {
 	s := defaultTestServer(Config{})
-	s.handleExtra("/version", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "probe") })
+	s.serveProbes(map[string]http.HandlerFunc{
+		"/version":       func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "probe") },
+		"/qos-test-late": func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "probe") },
+	})
 	rec := serve(s, httptest.NewRequest(http.MethodGet, "/version", nil), "192.168.1.9")
-	assert.Equal(t, http.StatusForbidden, rec.Code)
-}
-
-func TestCommandRegisteredAfterShareWins(t *testing.T) {
-	s := defaultTestServer(Config{})
-	s.handleExtra("/qos-test-late", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "probe") })
-	rec := serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-late", nil), "127.0.0.1")
+	assert.Equal(t, http.StatusOK, rec.Code, "a configured probe path is open, as on the probe server")
 	assert.Equal(t, "probe", rec.Body.String())
 
 	echoArgs(t, "qos-test-late", PermissionPublic)
-	rec = serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-late/cmd", nil), "127.0.0.1")
-	assert.Equal(t, "cmd", rec.Body.String())
 	rec = serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-late", nil), "127.0.0.1")
-	assert.Equal(t, http.StatusOK, rec.Code)
-	assert.Empty(t, rec.Body.String(), "the command answers its own path")
+	assert.Equal(t, "probe", rec.Body.String(), "a command registered later keeps off the probe path")
+	rec = serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-late/cmd", nil), "127.0.0.1")
+	assert.Equal(t, "cmd", rec.Body.String(), "the command answers its other paths")
 }
 
 func TestRequestFailures(t *testing.T) {
@@ -494,4 +511,73 @@ func TestServerBoundsRequests(t *testing.T) {
 	assert.Positive(t, s.http.ReadHeaderTimeout)
 	assert.Positive(t, s.http.MaxHeaderBytes)
 	assert.NotNil(t, s.http.ErrorLog)
+}
+
+func TestCommandArgumentCount(t *testing.T) {
+	registerTestCommand(t, Command{
+		Name:  "qos-test-argc",
+		Level: PermissionPublic,
+		Run: func(_ context.Context, req *Request) (Result, error) {
+			return Result{Body: strconv.Itoa(len(req.Args))}, nil
+		},
+	})
+	s := defaultTestServer(Config{})
+	rec := serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-argc", nil), "127.0.0.1")
+	assert.Equal(t, "0", rec.Body.String())
+	rec = serve(s, httptest.NewRequest(http.MethodGet, "/qos-test-argc?flag", nil), "127.0.0.1")
+	assert.Equal(t, "1", rec.Body.String(), "a query key without a value is one empty argument, as in Java")
+}
+
+func TestCommandInvalidStatusAnswers500(t *testing.T) {
+	for _, status := range []int{42, 101, 1000} {
+		registerTestCommand(t, Command{
+			Name:  "qos-test-status",
+			Level: PermissionPublic,
+			Run: func(context.Context, *Request) (Result, error) {
+				return Result{Status: status, Body: "x"}, nil
+			},
+		})
+		rec := serve(defaultTestServer(Config{}), httptest.NewRequest(http.MethodGet, "/qos-test-status", nil), "127.0.0.1")
+		assert.Equal(t, http.StatusInternalServerError, rec.Code, "status %d", status)
+	}
+}
+
+func TestStartRejectsProbeConflictBeforeBinding(t *testing.T) {
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	_, port, _ := net.SplitHostPort(free.Addr().String())
+	require.NoError(t, free.Close())
+
+	resetStart(t)
+	app := enabledApp(port)
+	app.QosHost = "127.0.0.1"
+	err = Start(app, true, &probe.Config{Enabled: true, Port: port})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "qos-host 127.0.0.1")
+	assert.Nil(t, running, "the QoS server is not left running")
+
+	require.NoError(t, Start(app, true, &probe.Config{Enabled: true, Port: "1"}), "a probe on another port is fine")
+	assert.NotNil(t, running)
+}
+
+func TestShutdownAllowsAnotherStart(t *testing.T) {
+	resetStart(t)
+	before := extension.GetAllCustomShutdownCallbacks().Len()
+	require.NoError(t, Start(enabledApp("0"), true, nil))
+	first := running
+	require.NotNil(t, first)
+
+	callbacks := extension.GetAllCustomShutdownCallbacks()
+	i := 0
+	for e := callbacks.Front(); e != nil; e = e.Next() {
+		if i >= before {
+			e.Value.(func())()
+		}
+		i++
+	}
+	assert.Nil(t, running, "a stopped server is forgotten")
+
+	require.NoError(t, Start(enabledApp("0"), true, nil))
+	assert.NotNil(t, running)
+	assert.NotSame(t, first, running, "a later start starts a new server")
 }

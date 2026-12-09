@@ -36,7 +36,7 @@ import (
 
 // TestNewServerSharesProbePortWithQos checks the wiring of a server that
 // enables QoS and the probe server on one port: QoS listens, serves the probe
-// paths, and its probe commands follow the server's state.
+// paths with the probe handlers, and they follow the server's state.
 func TestNewServerSharesProbePortWithQos(t *testing.T) {
 	free, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -64,7 +64,10 @@ func TestNewServerSharesProbePortWithQos(t *testing.T) {
 	assert.Equal(t, "ok", body, "the probe path is served on the QoS port")
 	code, body = get("/ready")
 	assert.Equal(t, http.StatusServiceUnavailable, code, "not ready before the server serves")
-	assert.Equal(t, "false", body, "answered by the QoS command")
+	assert.NotEqual(t, "false", body, "answered by the probe handler, as on the probe server")
+	code, body = get("/live")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "true", body, "/live is not a probe path here, so the QoS command answers")
 	code, _ = get("/version")
 	assert.Equal(t, http.StatusOK, code)
 }

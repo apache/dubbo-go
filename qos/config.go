@@ -59,12 +59,17 @@ func BuildConfig(app *global.ApplicationConfig) *Config {
 		logger.Warnf("[QoS] unsupported qos-port %q, using %s", port, DefaultPort)
 		port = DefaultPort
 	}
+	level := ParsePermissionLevel(app.QosAnonymousAccessPermissionLevel)
+	if raw := strings.TrimSpace(app.QosAnonymousAccessPermissionLevel); raw != "" && level == PermissionPublic &&
+		!strings.EqualFold(raw, PermissionPublic.String()) && raw != strconv.Itoa(int(PermissionPublic)) {
+		logger.Warnf("[QoS] unsupported qos-anonymous-access-permission-level %q, using PUBLIC", raw)
+	}
 	return &Config{
 		Host:                           strings.TrimSpace(app.QosHost),
 		Port:                           port,
 		AcceptForeignIP:                app.QosAcceptForeignIP != nil && *app.QosAcceptForeignIP,
 		AcceptForeignIPWhitelist:       app.QosAcceptForeignIPWhitelist,
-		AnonymousAccessPermissionLevel: ParsePermissionLevel(app.QosAnonymousAccessPermissionLevel),
+		AnonymousAccessPermissionLevel: level,
 		AnonymousAllowCommands:         app.QosAnonymousAllowCommands,
 		Check:                          app.QosCheck != nil && *app.QosCheck,
 	}
@@ -99,6 +104,9 @@ func WithPort(port int) Option {
 // WithAcceptForeignIP admits callers from any address when anonymous access
 // is turned off. With anonymous access on, every caller is admitted anyway and
 // a foreign caller still runs only commands at the anonymous level.
+//
+// With level NONE there is no per-command check, so together with this
+// option every caller can run every command, PRIVATE ones included.
 func WithAcceptForeignIP() Option {
 	return func(app *global.ApplicationConfig) {
 		accept := true
@@ -117,11 +125,17 @@ func WithAcceptForeignIPWhitelist(patterns ...string) Option {
 
 // WithAnonymousAccessPermissionLevel sets the level of callers that are
 // neither loopback nor whitelisted, PUBLIC by default. NONE refuses them and
-// lets admitted callers run every command.
+// lets every admitted caller run every command: loopback and whitelisted
+// callers, and anyone once WithAcceptForeignIP is set. So switching from
+// PUBLIC to NONE raises whitelisted callers from PROTECTED to PRIVATE.
 //
-// Loopback callers get PRIVATE, as in Dubbo Java. Behind a local proxy, such
-// as a service mesh sidecar, every caller arrives from loopback; bind the
-// server with WithHost to keep remote callers at the anonymous level.
+// Loopback callers get PRIVATE, as in Dubbo Java. A service mesh sidecar
+// forwards inbound traffic from a loopback address (Istio from 127.0.0.6,
+// Linkerd from 127.0.0.1), whatever address the server binds, so every caller
+// through the mesh gets PRIVATE. Exclude the QoS port from inbound
+// interception, for example with Istio's
+// traffic.sidecar.istio.io/excludeInboundPorts or Linkerd's
+// config.linkerd.io/skip-inbound-ports.
 func WithAnonymousAccessPermissionLevel(level PermissionLevel) Option {
 	return func(app *global.ApplicationConfig) {
 		app.QosAnonymousAccessPermissionLevel = level.String()

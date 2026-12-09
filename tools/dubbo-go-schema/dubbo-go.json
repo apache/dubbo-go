@@ -108,7 +108,7 @@
         "qos-accept-foreign-ip": {
           "type": "boolean",
           "default": false,
-          "description": "Admits callers from any address when the anonymous level is NONE."
+          "description": "Admits callers from any address when the anonymous level is NONE. Under NONE there is no per-command check, so this lets every caller run every command, PRIVATE ones included."
         },
         "qos-accept-foreign-ip-whitelist": {
           "type": "string",
@@ -117,7 +117,7 @@
         "qos-anonymous-access-permission-level": {
           "type": "string",
           "default": "PUBLIC",
-          "description": "PUBLIC, PROTECTED, PRIVATE or NONE, case-insensitive; any other value means PUBLIC."
+          "description": "PUBLIC, PROTECTED, PRIVATE or NONE, case-insensitive; any other value means PUBLIC. NONE refuses other callers and lets every admitted caller run every command."
         },
         "qos-anonymous-allow-commands": { "type": "string", "description": "Comma-separated commands that any caller may run." },
         "qos-check": {

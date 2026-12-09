@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -59,25 +60,22 @@ const (
 	foreignIPNotPermitted = "Foreign Ip Not Permitted, Consider Config It In Whitelist."
 )
 
-// server is a QoS server. Besides commands it can serve extra paths, which the
-// probe server's handlers use when both share the port. An extra path that
-// names a PUBLIC command is answered by the command, outside the permission
-// model, as the probe path was open before.
+// server is a QoS server. When the probe server shares its port, it also
+// serves the probe paths, through the probe server's own handlers and outside
+// the permission model, so they answer exactly as on the probe server.
 type server struct {
 	cfg      *Config
 	policy   *accessPolicy
 	listener net.Listener
 	http     *http.Server
 
-	extraMu sync.RWMutex
-	extra   map[string]http.HandlerFunc
+	probes atomic.Pointer[http.ServeMux]
 }
 
 func newServer(cfg *Config) *server {
 	s := &server{
 		cfg:    cfg,
 		policy: newAccessPolicy(cfg),
-		extra:  make(map[string]http.HandlerFunc),
 	}
 	s.http = &http.Server{
 		Handler:           s,
@@ -115,49 +113,68 @@ func (s *server) port() int {
 	return s.listener.Addr().(*net.TCPAddr).Port
 }
 
-// listensOnAllInterfaces reports whether the server listens where the probe
-// server would, on every interface.
-func (s *server) listensOnAllInterfaces() bool {
-	if s.cfg.Host == "" {
+// listensOnAllInterfaces reports whether host listens where the probe server
+// would, on every interface.
+func listensOnAllInterfaces(host string) bool {
+	if host == "" {
 		return true
 	}
-	ip := net.ParseIP(s.cfg.Host)
+	ip := net.ParseIP(host)
 	return ip != nil && ip.IsUnspecified()
 }
 
-func (s *server) handleExtra(path string, handler http.HandlerFunc) {
-	s.extraMu.Lock()
-	defer s.extraMu.Unlock()
-	s.extra[path] = handler
+// probeConflict returns an error when the probe server is configured on the
+// QoS port while QoS listens on one address only: the probe server could not
+// bind the port next to it.
+func probeConflict(probeCfg *probe.Config, qosPort int, qosHost string) error {
+	if probeCfg == nil || listensOnAllInterfaces(qosHost) {
+		return nil
+	}
+	if port, err := strconv.Atoi(probeCfg.Port); err != nil || port != qosPort {
+		return nil
+	}
+	return fmt.Errorf("metrics.probe.port %s is also the QoS port, and qos-host %s binds the QoS server "+
+		"to one address, so the probe server cannot share the port; leave qos-host empty or use another probe port",
+		probeCfg.Port, qosHost)
 }
 
-func (s *server) extraHandler(path string) (http.HandlerFunc, bool) {
-	s.extraMu.RLock()
-	defer s.extraMu.RUnlock()
-	handler, ok := s.extra[path]
-	return handler, ok
+// serveProbes serves the probe paths in handlers on this server, matched as
+// the probe server matches them.
+func (s *server) serveProbes(handlers map[string]http.HandlerFunc) {
+	mux := http.NewServeMux()
+	for path, handler := range handlers {
+		mux.HandleFunc(path, handler)
+	}
+	s.probes.Store(mux)
+}
+
+// probeHandler returns the probe handler for r, if r is for a probe path.
+func (s *server) probeHandler(r *http.Request) (http.Handler, bool) {
+	mux := s.probes.Load()
+	if mux == nil {
+		return nil, false
+	}
+	handler, pattern := mux.Handler(r)
+	return handler, pattern != ""
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Probe paths answer exactly as on the probe server, open to every caller.
+	if probe, ok := s.probeHandler(r); ok {
+		probe.ServeHTTP(w, r)
+		return
+	}
 	name, arg, isPath := commandPath(r.URL.Path)
 	var cmd Command
 	isCommand := false
 	if isPath {
 		cmd, isCommand = lookupCommand(name)
 	}
-	extra, isExtra := s.extraHandler(r.URL.Path)
-	if isExtra && !isCommand {
-		extra(w, r)
-		return
-	}
-	// A probe path answered by a PUBLIC command stays open, as it was on the
-	// probe server.
-	open := isExtra && cmd.Level == PermissionPublic
 
 	// Dubbo Java answers each request on its own connection.
 	w.Header().Set("Connection", "close")
 	ip := parseRemoteIP(r.RemoteAddr)
-	if !open && !s.policy.admits(ip) {
+	if !s.policy.admits(ip) {
 		logger.Warnf("[QoS] refused a foreign caller %s", r.RemoteAddr)
 		writeText(w, http.StatusForbidden, foreignIPNotPermitted)
 		return
@@ -167,7 +184,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeEmpty(w, http.StatusNotFound)
 		return
 	}
-	if !open && !s.policy.permits(ip, name, cmd.Level) {
+	if !s.policy.permits(ip, name, cmd.Level) {
 		logger.Warnf("[QoS] refused command %q from %s, required level %s", name, r.RemoteAddr, cmd.Level)
 		writeEmpty(w, http.StatusForbidden)
 		return
@@ -187,6 +204,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status = result.Status
 	if status == 0 {
 		status = http.StatusOK
+	}
+	if status < http.StatusOK || status > 999 {
+		logger.Errorf("[QoS] command %q from %s returned invalid status %d", name, r.RemoteAddr, status)
+		writeText(w, http.StatusInternalServerError, fmt.Sprintf("invalid status %d", status))
+		return
 	}
 	writeText(w, status, result.Body)
 }
@@ -359,10 +381,18 @@ var (
 // set tries again while no server runs, and a server call returns the error,
 // as in Java. After a failure with qos-check set, the next call of either kind
 // tries again.
-func Start(app *global.ApplicationConfig, isServer bool) error {
+//
+// A server passes its probe configuration, so a probe server that could not
+// share the QoS port fails the start before the port is bound.
+func Start(app *global.ApplicationConfig, isServer bool, probeCfg *probe.Config) error {
 	cfg := BuildConfig(app)
 	if cfg == nil {
 		return nil
+	}
+	if port, err := strconv.Atoi(cfg.Port); err == nil {
+		if err := probeConflict(probeCfg, port, cfg.Host); err != nil {
+			return err
+		}
 	}
 	startMu.Lock()
 	defer startMu.Unlock()
@@ -391,20 +421,27 @@ func Start(app *global.ApplicationConfig, isServer bool) error {
 		if err := s.stop(ctx); err != nil {
 			logger.Errorf("[QoS] server shutdown failed, err=%v", err)
 		}
+		// Like Dubbo Java, a later start in this process may start it again.
+		startMu.Lock()
+		defer startMu.Unlock()
+		if running == s {
+			running, attempted = nil, false
+		}
 	})
 	return nil
 }
 
 // ShareProbe serves the probe paths on the QoS server when the probe server
 // is configured on the port QoS listens on, and reports whether it did; the
-// probe server must then not bind. Probe paths that name a PUBLIC QoS
-// command, such as the default /live, /ready and /startup, are answered by
-// the command, and stay open to every caller as on the probe server.
+// probe server must then not bind. The probe paths are served by the probe
+// server's handlers, so they answer as before: same paths, methods, status
+// codes and bodies, open to every caller. The QoS commands of the same names
+// stay reachable on paths that are not probe paths.
 //
 // The QoS server takes the probe paths over only when it listens on all
-// interfaces, as the probe server does. Bound to one address, it would hide
-// the probes from the kubelet, and the probe server cannot bind the port
-// either on most systems, so the configuration is rejected with an error.
+// interfaces, as the probe server does. Bound to one address, the probe
+// server could not bind the port next to it, so the configuration is rejected
+// with an error.
 func ShareProbe(cfg *probe.Config) (bool, error) {
 	startMu.Lock()
 	s := running
@@ -415,12 +452,9 @@ func ShareProbe(cfg *probe.Config) (bool, error) {
 	if port, err := strconv.Atoi(cfg.Port); err != nil || port != s.port() {
 		return false, nil
 	}
-	if !s.listensOnAllInterfaces() {
-		return false, fmt.Errorf("metrics.probe.port %s is also the QoS port, but qos-host %s binds the QoS server "+
-			"to one address, which would hide the probes; leave qos-host empty or use another probe port", cfg.Port, s.cfg.Host)
+	if err := probeConflict(cfg, s.port(), s.cfg.Host); err != nil {
+		return false, err
 	}
-	for path, handler := range probe.Handlers(cfg) {
-		s.handleExtra(path, handler)
-	}
+	s.serveProbes(probe.Handlers(cfg))
 	return true, nil
 }
