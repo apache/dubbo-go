@@ -63,7 +63,7 @@ var bigPingText = func() string {
 // newSendTimeoutServer serves handler on procedure over TLS HTTP/2 ("tls"),
 // cleartext HTTP/2 ("h2c") or HTTP/3 ("h3"), and returns a client for the
 // service.
-func newSendTimeoutServer(t *testing.T, transport string, procedure string, handler http.Handler, opts ...triple.ClientOption) *triple.Client {
+func newSendTimeoutServer(t *testing.T, transport, procedure string, handler http.Handler, opts ...triple.ClientOption) *triple.Client {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.Handle(procedure, handler)
@@ -112,64 +112,76 @@ func TestHandlerStreamSendTimeout(t *testing.T) {
 	t.Parallel()
 	for _, transport := range []string{"tls", "h2c", "h3"} {
 		for _, timeout := range []time.Duration{sendTimeoutTestTimeout, 0} {
-			name := transport + "/timeout=" + timeout.String()
-			t.Run(name, func(t *testing.T) {
+			t.Run(transport+"/timeout="+timeout.String(), func(t *testing.T) {
 				t.Parallel()
-				sendErr := make(chan error, 1)
-				handler := triple.NewServerStreamHandler("/connect.ping.v1.PingService/CountUp",
-					func() any { return &pingv1.PingRequest{} },
-					func(ctx context.Context, _ *triple.Request, stream *triple.ServerStream) error {
-						for range 400 {
-							if err := stream.Send(&pingv1.PingResponse{Text: bigPingText}); err != nil {
-								sendErr <- err
-								return err
-							}
-						}
-						sendErr <- nil
-						return nil
-					},
-					triple.WithStreamSendTimeout(timeout),
-					// Compressing every message would slow the handler down
-					// enough on a loaded machine to delay filling the window.
-					triple.WithCompressMinBytes(math.MaxInt32))
-				client := newSendTimeoutServer(t, transport, "/connect.ping.v1.PingService/CountUp", handler)
-
-				ctx := t.Context()
-				stream, err := client.CallServerStream(ctx, triple.NewRequest(&pingv1.PingRequest{}), "CountUp")
-				assert.Nil(t, err)
-
-				if timeout == 0 {
-					select {
-					case err := <-sendErr:
-						t.Fatalf("Send returned %v while the consumer was not reading", err)
-					case <-time.After(5 * sendTimeoutTestTimeout):
-					}
-					return
-				}
-				select {
-				case err := <-sendErr:
-					assert.Equal(t, triple.CodeOf(err), triple.CodeDeadlineExceeded, assert.Sprintf("handler Send error: %v", err))
-				case <-time.After(sendTimeoutTestWait):
-					t.Fatal("the handler's Send did not time out")
-				}
-				received := make(chan bool, 1)
-				go func() {
-					for stream.Receive(&pingv1.PingResponse{}) {
-					}
-					received <- true
-				}()
-				select {
-				case <-received:
-					// The stream was reset, rather than ending with a cut-off
-					// message.
-					assert.NotNil(t, stream.Err())
-					assert.True(t, strings.Contains(stream.Err().Error(), "INTERNAL_ERROR"),
-						assert.Sprintf("consumer error %v does not report a stream reset", stream.Err()))
-				case <-time.After(sendTimeoutTestWait):
-					t.Fatal("the consumer did not see the stream end")
-				}
+				testHandlerStreamSendTimeout(t, transport, timeout)
 			})
 		}
+	}
+}
+
+func testHandlerStreamSendTimeout(t *testing.T, transport string, timeout time.Duration) {
+	sendErr := make(chan error, 1)
+	handler := triple.NewServerStreamHandler("/connect.ping.v1.PingService/CountUp",
+		func() any { return &pingv1.PingRequest{} },
+		func(ctx context.Context, _ *triple.Request, stream *triple.ServerStream) error {
+			err := floodStream(stream)
+			sendErr <- err
+			return err
+		},
+		triple.WithStreamSendTimeout(timeout),
+		// Compressing every message would slow the handler down enough on a
+		// loaded machine to delay filling the window.
+		triple.WithCompressMinBytes(math.MaxInt32))
+	client := newSendTimeoutServer(t, transport, "/connect.ping.v1.PingService/CountUp", handler)
+
+	stream, err := client.CallServerStream(t.Context(), triple.NewRequest(&pingv1.PingRequest{}), "CountUp")
+	assert.Nil(t, err)
+
+	if timeout == 0 {
+		select {
+		case err := <-sendErr:
+			t.Fatalf("Send returned %v while the consumer was not reading", err)
+		case <-time.After(5 * sendTimeoutTestTimeout):
+		}
+		return
+	}
+	select {
+	case err := <-sendErr:
+		assert.Equal(t, triple.CodeOf(err), triple.CodeDeadlineExceeded, assert.Sprintf("handler Send error: %v", err))
+	case <-time.After(sendTimeoutTestWait):
+		t.Fatal("the handler's Send did not time out")
+	}
+	assertStreamReset(t, stream)
+}
+
+// floodStream sends large messages until Send fails or 400 are sent.
+func floodStream(stream *triple.ServerStream) error {
+	for range 400 {
+		if err := stream.Send(&pingv1.PingResponse{Text: bigPingText}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// assertStreamReset drains stream and checks that it ended with a reset,
+// rather than with a cut-off message.
+func assertStreamReset(t *testing.T, stream *triple.ServerStreamForClient) {
+	t.Helper()
+	received := make(chan struct{})
+	go func() {
+		for stream.Receive(&pingv1.PingResponse{}) {
+		}
+		close(received)
+	}()
+	select {
+	case <-received:
+		assert.NotNil(t, stream.Err())
+		assert.True(t, strings.Contains(stream.Err().Error(), "INTERNAL_ERROR"),
+			assert.Sprintf("consumer error %v does not report a stream reset", stream.Err()))
+	case <-time.After(sendTimeoutTestWait):
+		t.Fatal("the consumer did not see the stream end")
 	}
 }
 
