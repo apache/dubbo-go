@@ -21,6 +21,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"strconv"
 	"testing"
 )
@@ -31,6 +33,7 @@ import (
 )
 
 import (
+	"dubbo.apache.org/dubbo-go/v3/client"
 	"dubbo.apache.org/dubbo-go/v3/global"
 )
 
@@ -70,4 +73,35 @@ func TestNewServerSharesProbePortWithQos(t *testing.T) {
 	assert.Equal(t, "true", body, "/live is not a probe path here, so the QoS command answers")
 	code, _ = get("/version")
 	assert.Equal(t, http.StatusOK, code)
+}
+
+// TestNewServerUsesInternalStateWithClientQos covers a QoS server a client
+// started, while the server's own configuration leaves QoS off: /ready still
+// follows the server, which has not served yet. It runs in a child process,
+// since QoS starts once per process.
+func TestNewServerUsesInternalStateWithClientQos(t *testing.T) {
+	if os.Getenv("QOS_TEST_CLIENT_FIRST_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestNewServerUsesInternalStateWithClientQos$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "QOS_TEST_CLIENT_FIRST_CHILD=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "child process:\n%s", out)
+		return
+	}
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := strconv.Itoa(free.Addr().(*net.TCPAddr).Port)
+	require.NoError(t, free.Close())
+
+	enabled := true
+	app := global.DefaultApplicationConfig()
+	app.QosEnable, app.QosPort = &enabled, port
+	_, err = client.NewClient(client.SetClientApplication(app))
+	require.NoError(t, err)
+	_, err = NewServer()
+	require.NoError(t, err)
+
+	resp, err := http.Get("http://127.0.0.1:" + port + "/ready")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "not ready before the server serves")
 }

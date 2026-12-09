@@ -26,9 +26,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 import (
@@ -37,8 +40,8 @@ import (
 )
 
 import (
-	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/global"
+	"dubbo.apache.org/dubbo-go/v3/graceful_shutdown"
 	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 )
 
@@ -560,24 +563,37 @@ func TestStartRejectsProbeConflictBeforeBinding(t *testing.T) {
 	assert.NotNil(t, running)
 }
 
-func TestShutdownAllowsAnotherStart(t *testing.T) {
-	resetStart(t)
-	before := extension.GetAllCustomShutdownCallbacks().Len()
-	require.NoError(t, Start(enabledApp("0"), true, nil))
-	first := running
-	require.NotNil(t, first)
-
-	callbacks := extension.GetAllCustomShutdownCallbacks()
-	i := 0
-	for e := callbacks.Front(); e != nil; e = e.Next() {
-		if i >= before {
-			e.Value.(func())()
-		}
-		i++
+// TestNoStartAfterShutdown runs a real graceful shutdown, which happens once
+// per process, in a child process: the QoS server stops with it, and a later
+// start does not bring it back, since nothing would stop it again.
+func TestNoStartAfterShutdown(t *testing.T) {
+	if os.Getenv("QOS_TEST_SHUTDOWN_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestNoStartAfterShutdown$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "QOS_TEST_SHUTDOWN_CHILD=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "child process:\n%s", out)
+		return
 	}
-	assert.Nil(t, running, "a stopped server is forgotten")
-
+	graceful_shutdown.Init(graceful_shutdown.WithoutInternalSignal(), graceful_shutdown.SetShutdownConfig(&global.ShutdownConfig{
+		ConsumerUpdateWaitTime: "0s",
+		StepTimeout:            "1s",
+	}))
 	require.NoError(t, Start(enabledApp("0"), true, nil))
-	assert.NotNil(t, running)
-	assert.NotSame(t, first, running, "a later start starts a new server")
+	addr := running.listener.Addr().String()
+	code, _ := httpGet(t, "http://"+addr+"/version")
+	require.Equal(t, http.StatusOK, code)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, graceful_shutdown.Shutdown(ctx))
+	_, err := net.DialTimeout("tcp", addr, time.Second)
+	require.Error(t, err, "the QoS server stops with graceful shutdown")
+
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	_, port, _ := net.SplitHostPort(free.Addr().String())
+	require.NoError(t, free.Close())
+	require.NoError(t, Start(enabledApp(port), true, nil))
+	_, err = net.DialTimeout("tcp", "127.0.0.1:"+port, time.Second)
+	assert.Error(t, err, "a start after shutdown binds nothing")
 }

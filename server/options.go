@@ -135,8 +135,10 @@ func initQosAndProbe(srvOpts *ServerOptions) error {
 	}
 	useInternalState := probeCfg == nil || probeCfg.UseInternalState == nil || *probeCfg.UseInternalState
 	// The QoS probe commands report the server's own state, as the probe
-	// server does, unless the probe configuration turns that off.
-	if qos.BuildConfig(srvOpts.Application) != nil && useInternalState {
+	// server does, unless the probe configuration turns that off. That also
+	// holds for a QoS server a client started, while this server's own
+	// configuration leaves QoS off.
+	if useInternalState && (qos.BuildConfig(srvOpts.Application) != nil || qos.Running()) {
 		probe.UseInternalState()
 	}
 	if cfg := probe.BuildProbeConfig(probeCfg); cfg != nil {

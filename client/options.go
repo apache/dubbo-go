@@ -35,6 +35,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/graceful_shutdown"
 	"dubbo.apache.org/dubbo-go/v3/internal"
+	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 	"dubbo.apache.org/dubbo-go/v3/protocol"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/proxy"
@@ -784,7 +785,14 @@ func (cliOpts *ClientOptions) init(opts ...ClientOption) error {
 
 	// init graceful_shutdown
 	graceful_shutdown.Init(graceful_shutdown.SetShutdownConfig(cliOpts.Shutdown))
-	return qos.Start(cliOpts.Application, false, nil)
+	// The probe configuration lets a client that starts QoS first, as
+	// dubbo.Load does, reject a probe port that could not be shared before
+	// it binds the port.
+	var probeCfg *global.ProbeConfig
+	if cliOpts.Metrics != nil {
+		probeCfg = cliOpts.Metrics.Probe
+	}
+	return qos.Start(cliOpts.Application, false, probe.BuildProbeConfig(probeCfg))
 }
 
 type ClientOption func(*ClientOptions)

@@ -46,6 +46,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/global"
+	"dubbo.apache.org/dubbo-go/v3/graceful_shutdown"
 	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 )
 
@@ -386,7 +387,7 @@ var (
 // share the QoS port fails the start before the port is bound.
 func Start(app *global.ApplicationConfig, isServer bool, probeCfg *probe.Config) error {
 	cfg := BuildConfig(app)
-	if cfg == nil {
+	if cfg == nil || graceful_shutdown.IsDone() {
 		return nil
 	}
 	if port, err := strconv.Atoi(cfg.Port); err == nil {
@@ -421,14 +422,18 @@ func Start(app *global.ApplicationConfig, isServer bool, probeCfg *probe.Config)
 		if err := s.stop(ctx); err != nil {
 			logger.Errorf("[QoS] server shutdown failed, err=%v", err)
 		}
-		// Like Dubbo Java, a later start in this process may start it again.
-		startMu.Lock()
-		defer startMu.Unlock()
-		if running == s {
-			running, attempted = nil, false
-		}
+		// The server stays recorded as running: graceful shutdown runs once
+		// per process, so a server started after it would never be stopped.
 	})
 	return nil
+}
+
+// Running reports whether a QoS server was started in this process, by a
+// server or a client.
+func Running() bool {
+	startMu.Lock()
+	defer startMu.Unlock()
+	return running != nil
 }
 
 // ShareProbe serves the probe paths on the QoS server when the probe server
