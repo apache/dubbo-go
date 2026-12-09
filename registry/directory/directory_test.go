@@ -238,7 +238,7 @@ func TestRegistryDirectoryRemovesRPCStatus(t *testing.T) {
 	cacheInvoker := func(rawURL string) invokerStatus {
 		t.Helper()
 		url := mustURL(t, rawURL)
-		dir.cacheInvokersMap.Store(url.GetCacheInvokerMapKey(), protocolbase.NewBaseInvoker(url))
+		dir.storeCachedInvoker(url.GetCacheInvokerMapKey(), protocolbase.NewBaseInvoker(url))
 		t.Cleanup(func() { protocolbase.RemoveURLStatus(url) })
 		protocolbase.BeginCount(url, method)
 		protocolbase.EndCount(url, method, 100, true)
@@ -276,6 +276,54 @@ func TestRegistryDirectoryRemovesRPCStatus(t *testing.T) {
 	for _, status := range remaining {
 		assertStatusCleared(status)
 	}
+}
+
+func TestRegistryDirectoryPreservesSharedRPCStatus(t *testing.T) {
+	first, _ := normalRegistryDir(true)
+	second, _ := normalRegistryDir(true)
+	t.Cleanup(func() {
+		first.Destroy()
+		if !second.IsDestroyed() {
+			second.Destroy()
+		}
+	})
+
+	makeEvent := func(timestamp string) *registry.ServiceEvent {
+		return &registry.ServiceEvent{
+			Action:  remoting.EventTypeAdd,
+			Service: mustURL(t, "dubbo://127.0.0.1:20000/SharedRPCStatusService?timestamp="+timestamp),
+		}
+	}
+	first.Notify(makeEvent("1000"))
+	second.Notify(makeEvent("1000"))
+	require.Len(t, first.snapshotCacheInvokers(), 1)
+	require.Len(t, second.snapshotCacheInvokers(), 1)
+	url := first.snapshotCacheInvokers()[0].GetURL()
+	require.Equal(t, url.Key(), second.snapshotCacheInvokers()[0].GetURL().Key())
+	t.Cleanup(func() { protocolbase.RemoveURLStatus(url) })
+	const method = "test"
+	call := protocolbase.BeginStatusCall(url, method)
+	service := protocolbase.GetURLStatus(url)
+	status := protocolbase.GetMethodStatus(url, method)
+	require.Equal(t, int32(1), status.GetActive())
+
+	second.Destroy()
+	assert.Same(t, service, protocolbase.GetURLStatus(url))
+	assert.Same(t, status, protocolbase.GetMethodStatus(url, method))
+
+	first.NotifyAll([]*registry.ServiceEvent{makeEvent("2000")}, func() {})
+	require.Len(t, first.snapshotCacheInvokers(), 1)
+	replacement := first.snapshotCacheInvokers()[0].GetURL()
+	require.NotEqual(t, url.GetCacheInvokerMapKey(), replacement.GetCacheInvokerMapKey())
+	require.Equal(t, url.Key(), replacement.Key())
+	assert.Same(t, service, protocolbase.GetURLStatus(replacement))
+	assert.Same(t, status, protocolbase.GetMethodStatus(replacement, method))
+	assert.Equal(t, int32(1), protocolbase.GetMethodActive(replacement, method))
+
+	require.True(t, first.RemoveClosingInstance(replacement.GetCacheInvokerMapKey()))
+	call.End(100, true)
+	assert.Equal(t, &protocolbase.RPCStatus{}, protocolbase.GetURLStatus(replacement))
+	assert.Equal(t, &protocolbase.RPCStatus{}, protocolbase.GetMethodStatus(replacement, method))
 }
 
 func Test_List(t *testing.T) {

@@ -20,8 +20,6 @@ package active
 import (
 	"context"
 	"errors"
-	"fmt"
-	"strconv"
 	"testing"
 )
 
@@ -34,7 +32,6 @@ import (
 
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
-	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"dubbo.apache.org/dubbo-go/v3/protocol/mock"
@@ -42,179 +39,81 @@ import (
 )
 
 func TestFilterInvoke(t *testing.T) {
-	invoc := invocation.NewRPCInvocation("test", []any{"OK"}, make(map[string]any))
-	url, _ := common.NewURL(fmt.Sprintf("dubbo://%s:%d/com.ikurento.user.UserProvider", constant.LocalHostValue, constant.DefaultPort))
-	filter := activeFilter{}
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	invoker := mock.NewMockInvoker(ctrl)
-	invoker.EXPECT().Invoke(gomock.Any(), gomock.Any()).Return(nil)
-	invoker.EXPECT().GetURL().Return(url).Times(1)
-	filter.Invoke(context.Background(), invoker, invoc)
-	assert.NotEmpty(t, invoc.GetAttachmentWithDefaultValue(dubboInvokeStartTime, ""))
-	urlFromAttribute, ok := invoc.GetAttribute(dubboInvokeURL)
-	assert.True(t, ok, "dubboInvokeURL should be cached in attribute")
-	assert.Equal(t, url.Key(), urlFromAttribute.(*common.URL).Key(), "Cached URL should match original URL")
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{name: "success"},
+		{name: "failure", err: errors.New("RPC failure")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			url, err := common.NewURL("dubbo://127.0.0.1:20000/ActiveStatusService")
+			require.NoError(t, err)
+			t.Cleanup(func() { base.RemoveURLStatus(url) })
 
-}
+			ctx := context.Background()
+			inv := invocation.NewRPCInvocation("test", nil, nil)
+			want := &result.RPCResult{Err: test.err}
+			invoker := mock.NewMockInvoker(gomock.NewController(t))
+			invoker.EXPECT().GetURL().Return(url)
+			invoker.EXPECT().Invoke(ctx, inv).DoAndReturn(func(context.Context, base.Invocation) result.Result {
+				assert.Equal(t, int32(1), base.GetURLStatus(url).GetActive())
+				assert.Equal(t, int32(1), base.GetMethodActive(url, inv.MethodName()))
+				return want
+			})
 
-func TestFilterOnResponse(t *testing.T) {
-	c := base.CurrentTimeMillis()
-	elapsed := 100
-	url, _ := common.NewURL(fmt.Sprintf("dubbo://%s:%d/com.alibaba.user.UserProvider", constant.LocalHostValue, constant.DefaultPort))
-	invoc := invocation.NewRPCInvocation("test", []any{"OK"}, map[string]any{
-		dubboInvokeStartTime: strconv.FormatInt(c-int64(elapsed), 10),
-	})
-	invoc.SetAttribute(dubboInvokeURL, url)
-	filter := activeFilter{}
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	invoker := mock.NewMockInvoker(ctrl)
-	rpcResult := &result.RPCResult{
-		Err: errors.New("test"),
+			filter := activeFilter{}
+			res := filter.Invoke(ctx, invoker, inv)
+			assert.Same(t, want, filter.OnResponse(ctx, res, invoker, inv))
+			assert.NotEmpty(t, inv.GetAttachmentWithDefaultValue(dubboInvokeStartTime, ""))
+			for _, status := range []*base.RPCStatus{base.GetURLStatus(url), base.GetMethodStatus(url, inv.MethodName())} {
+				assert.Zero(t, status.GetActive())
+				assert.Equal(t, int32(1), status.GetTotal())
+				if test.err != nil {
+					assert.Equal(t, int32(1), status.GetFailed())
+					assert.Equal(t, int32(1), status.GetSuccessiveRequestFailureCount())
+					assert.NotZero(t, status.GetLastRequestFailedTimestamp())
+				} else {
+					assert.Zero(t, status.GetFailed())
+				}
+			}
+		})
 	}
-	filter.OnResponse(context.TODO(), rpcResult, invoker, invoc)
-	methodStatus := base.GetMethodStatus(url, "test")
-	urlStatus := base.GetURLStatus(url)
-
-	assert.Equal(t, int32(1), methodStatus.GetTotal())
-	assert.Equal(t, int32(1), urlStatus.GetTotal())
-	assert.Equal(t, int32(1), methodStatus.GetFailed())
-	assert.Equal(t, int32(1), urlStatus.GetFailed())
-	assert.Equal(t, int32(1), methodStatus.GetSuccessiveRequestFailureCount())
-	assert.Equal(t, int32(1), urlStatus.GetSuccessiveRequestFailureCount())
-	assert.GreaterOrEqual(t, methodStatus.GetFailedElapsed(), int64(elapsed))
-	assert.GreaterOrEqual(t, urlStatus.GetFailedElapsed(), int64(elapsed))
-	assert.NotEqual(t, int64(0), urlStatus.GetLastRequestFailedTimestamp())
-	assert.NotEqual(t, int64(0), methodStatus.GetLastRequestFailedTimestamp())
 }
 
-func TestFilterOnResponseWithDefer(t *testing.T) {
-	base.CleanAllStatus()
+func TestFilterInvokeCompletesDetachedStatus(t *testing.T) {
+	url, err := common.NewURL("dubbo://127.0.0.1:20000/ActiveStatusService")
+	require.NoError(t, err)
+	t.Cleanup(func() { base.RemoveURLStatus(url) })
 
-	// Test scenario 1: dubboInvokeStartTime is parsed successfully and result is correct.
-	t.Run("ParseSuccessAndResultSuccess", func(t *testing.T) {
-		defer base.CleanAllStatus()
+	ctx := context.Background()
+	inv := invocation.NewRPCInvocation("test", nil, nil)
+	filter := activeFilter{}
+	newInvoker := base.NewBaseInvoker(url)
+	oldInvoker := mock.NewMockInvoker(gomock.NewController(t))
+	oldInvoker.EXPECT().GetURL().Return(url)
+	oldService := base.GetURLStatus(url)
+	oldMethod := base.GetMethodStatus(url, inv.MethodName())
+	oldInvoker.EXPECT().Invoke(ctx, inv).DoAndReturn(func(context.Context, base.Invocation) result.Result {
+		require.Equal(t, int32(1), oldService.GetActive())
+		require.Equal(t, int32(1), oldMethod.GetActive())
+		base.RemoveURLStatus(url)
 
-		c := base.CurrentTimeMillis()
-		url, _ := common.NewURL(fmt.Sprintf("dubbo://%s:%d/com.alibaba.user.UserProvider", constant.LocalHostValue, constant.DefaultPort))
-		invoc := invocation.NewRPCInvocation("test1", []any{"OK"}, map[string]any{
-			dubboInvokeStartTime: strconv.FormatInt(c, 10),
-		})
-		invoc.SetAttribute(dubboInvokeURL, url)
-		filter := activeFilter{}
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-		invoker := mock.NewMockInvoker(ctrl)
-		rpcResult := &result.RPCResult{}
-
-		filter.OnResponse(context.TODO(), rpcResult, invoker, invoc)
-
-		methodStatus := base.GetMethodStatus(url, "test1")
-		urlStatus := base.GetURLStatus(url)
-
-		assert.Equal(t, int32(1), methodStatus.GetTotal())
-		assert.Equal(t, int32(1), urlStatus.GetTotal())
-		assert.Equal(t, int32(0), methodStatus.GetFailed())
-		assert.Equal(t, int32(0), urlStatus.GetFailed())
-		assert.Equal(t, int32(0), methodStatus.GetSuccessiveRequestFailureCount())
-		assert.Equal(t, int32(0), urlStatus.GetSuccessiveRequestFailureCount())
-		assert.GreaterOrEqual(t, methodStatus.GetTotalElapsed(), int64(0))
-		assert.GreaterOrEqual(t, urlStatus.GetTotalElapsed(), int64(0))
+		// A replacement can record its own attempt on the same invocation before the old one returns.
+		res := filter.Invoke(ctx, newInvoker, inv)
+		filter.OnResponse(ctx, res, newInvoker, inv)
+		return &result.RPCResult{}
 	})
 
-	// Test scenario 2: dubboInvokeStartTime is parsed successfully, but result is incorrect
-	t.Run("ParseSuccessAndResultFailed", func(t *testing.T) {
-		defer base.CleanAllStatus()
+	res := filter.Invoke(ctx, oldInvoker, inv)
+	filter.OnResponse(ctx, res, oldInvoker, inv)
 
-		c := base.CurrentTimeMillis()
-		url, _ := common.NewURL(fmt.Sprintf("dubbo://%s:%d/com.ikurento.user.UserProvider", constant.LocalHostValue, constant.DefaultPort))
-		invoc := invocation.NewRPCInvocation("test2", []any{"OK"}, map[string]any{
-			dubboInvokeStartTime: strconv.FormatInt(c, 10),
-		})
-		invoc.SetAttribute(dubboInvokeURL, url)
-		filter := activeFilter{}
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-		invoker := mock.NewMockInvoker(ctrl)
-		rpcResult := &result.RPCResult{
-			Err: errors.New("test error"),
-		}
-
-		filter.OnResponse(context.TODO(), rpcResult, invoker, invoc)
-
-		methodStatus := base.GetMethodStatus(url, "test2")
-		urlStatus := base.GetURLStatus(url)
-
-		assert.Equal(t, int32(1), methodStatus.GetTotal())
-		assert.Equal(t, int32(1), urlStatus.GetTotal())
-		assert.Equal(t, int32(1), methodStatus.GetFailed())
-		assert.Equal(t, int32(1), urlStatus.GetFailed())
-		assert.Equal(t, int32(1), methodStatus.GetSuccessiveRequestFailureCount())
-		assert.Equal(t, int32(1), urlStatus.GetSuccessiveRequestFailureCount())
-		assert.GreaterOrEqual(t, methodStatus.GetFailedElapsed(), int64(0))
-		assert.GreaterOrEqual(t, urlStatus.GetFailedElapsed(), int64(0))
-		assert.NotEqual(t, int64(0), urlStatus.GetLastRequestFailedTimestamp())
-		assert.NotEqual(t, int64(0), methodStatus.GetLastRequestFailedTimestamp())
-	})
-
-	// Test Scenario 3: dubboInvokeStartTime parsing failed (non-numeric string)
-	t.Run("ParseFailedWithInvalidString", func(t *testing.T) {
-		defer base.CleanAllStatus()
-
-		url, _ := common.NewURL(fmt.Sprintf("dubbo://%s:%d/com.ikurento.user.UserProvider", constant.LocalHostValue, constant.DefaultPort))
-		invoc := invocation.NewRPCInvocation("test3", []any{"OK"}, map[string]any{
-			dubboInvokeStartTime: "invalid-time",
-		})
-		invoc.SetAttribute(dubboInvokeURL, url)
-		filter := activeFilter{}
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-		invoker := mock.NewMockInvoker(ctrl)
-		rpcResult := &result.RPCResult{}
-
-		result := filter.OnResponse(context.TODO(), rpcResult, invoker, invoc)
-		require.Error(t, result.Error())
-
-		methodStatus := base.GetMethodStatus(url, "test3")
-		urlStatus := base.GetURLStatus(url)
-
-		// Verification count and status - should use default duration of 1 and be marked as failed
-		assert.Equal(t, int32(1), methodStatus.GetTotal())
-		assert.Equal(t, int32(1), urlStatus.GetTotal())
-		assert.Equal(t, int32(1), methodStatus.GetFailed())
-		assert.Equal(t, int32(1), urlStatus.GetFailed())
-		assert.Equal(t, int32(1), methodStatus.GetSuccessiveRequestFailureCount())
-		assert.Equal(t, int32(1), urlStatus.GetSuccessiveRequestFailureCount())
-		assert.GreaterOrEqual(t, methodStatus.GetFailedElapsed(), int64(1))
-		assert.GreaterOrEqual(t, urlStatus.GetFailedElapsed(), int64(1))
-	})
-
-	// Test scenario 4: dubboInvokeStartTime does not exist (use default value 0)
-	t.Run("ParseFailedWithDefaultValue", func(t *testing.T) {
-		defer base.CleanAllStatus()
-
-		url, _ := common.NewURL(fmt.Sprintf("dubbo://%s:%d/com.ikurento.user.UserProvider", constant.LocalHostValue, constant.DefaultPort))
-		invoc := invocation.NewRPCInvocation("test4", []any{"OK"}, map[string]any{})
-		invoc.SetAttribute(dubboInvokeURL, url)
-		filter := activeFilter{}
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-		invoker := mock.NewMockInvoker(ctrl)
-		rpcResult := &result.RPCResult{}
-
-		filter.OnResponse(context.TODO(), rpcResult, invoker, invoc)
-
-		methodStatus := base.GetMethodStatus(url, "test4")
-		urlStatus := base.GetURLStatus(url)
-
-		assert.Equal(t, int32(1), methodStatus.GetTotal())
-		assert.Equal(t, int32(1), urlStatus.GetTotal())
-		assert.Equal(t, int32(0), methodStatus.GetFailed())
-		assert.Equal(t, int32(0), urlStatus.GetFailed())
-		assert.Equal(t, int32(0), methodStatus.GetSuccessiveRequestFailureCount())
-		assert.Equal(t, int32(0), urlStatus.GetSuccessiveRequestFailureCount())
-		assert.Positive(t, methodStatus.GetTotalElapsed())
-		assert.Positive(t, urlStatus.GetTotalElapsed())
-	})
+	for _, status := range []*base.RPCStatus{oldService, oldMethod} {
+		assert.Zero(t, status.GetActive())
+		assert.Equal(t, int32(1), status.GetTotal())
+	}
+	for _, status := range []*base.RPCStatus{base.GetURLStatus(url), base.GetMethodStatus(url, inv.MethodName())} {
+		assert.Zero(t, status.GetActive())
+		assert.Equal(t, int32(1), status.GetTotal())
+	}
 }

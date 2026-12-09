@@ -115,10 +115,9 @@ func TestRemoveURLStatus(t *testing.T) {
 	RemoveURLStatus(url1)
 	assert.NotPanics(t, func() { RemoveURLStatus(nil) })
 
-	_, serviceExists := serviceStatistic.Load(url1.Key())
-	assert.False(t, serviceExists)
-	_, methodsExist := methodStatistics.Load(url1.Key())
-	assert.False(t, methodsExist)
+	assert.Zero(t, GetMethodActive(url1, method))
+	_, exists := rpcStatistics.Load(url1.Key())
+	assert.False(t, exists)
 	assert.Same(t, url2ServiceStatus, GetURLStatus(url2))
 	assert.Same(t, url2MethodStatus, GetMethodStatus(url2, method))
 	assert.Equal(t, int32(1), url2ServiceStatus.GetTotal())

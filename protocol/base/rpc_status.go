@@ -33,12 +33,18 @@ import (
 )
 
 var (
-	methodStatistics    sync.Map     // url -> { methodName : RPCStatus}
-	serviceStatistic    sync.Map     // url -> RPCStatus
+	rpcStatistics       sync.Map // URL key -> *urlStatistics
+	statusOwnersMu      sync.Mutex
+	statusOwners        = make(map[string]int)
 	invokerBlackList    sync.Map     // store unhealthy url blackList
 	blackListCacheDirty atomic.Bool  // store if the cache in chain is not refreshed by blacklist
 	blackListRefreshing atomic.Int32 // store if the refresing method is processing
 )
+
+type urlStatistics struct {
+	service RPCStatus
+	methods sync.Map // method name -> *RPCStatus
+}
 
 // RPCStatus is URL statistics.
 type RPCStatus struct {
@@ -104,43 +110,76 @@ func (rpc *RPCStatus) GetSuccessiveRequestFailureCount() int32 {
 	return rpc.successiveRequestFailureCount.Load()
 }
 
-// GetURLStatus get URL RPC status.
-func GetURLStatus(url *common.URL) *RPCStatus {
-	rpcStatus, found := serviceStatistic.Load(url.Key())
+func getStatistics(key string) *urlStatistics {
+	stats, found := rpcStatistics.Load(key)
 	if !found {
-		rpcStatus, _ = serviceStatistic.LoadOrStore(url.Key(), &RPCStatus{})
+		stats, _ = rpcStatistics.LoadOrStore(key, &urlStatistics{})
+	}
+	return stats.(*urlStatistics)
+}
+
+func (s *urlStatistics) methodStatus(methodName string) *RPCStatus {
+	rpcStatus, found := s.methods.Load(methodName)
+	if !found {
+		rpcStatus, _ = s.methods.LoadOrStore(methodName, &RPCStatus{})
 	}
 	return rpcStatus.(*RPCStatus)
 }
 
-// GetMethodStatus get method RPC status.
+// GetURLStatus gets or creates URL RPC status.
+func GetURLStatus(url *common.URL) *RPCStatus {
+	return &getStatistics(url.Key()).service
+}
+
+// GetMethodStatus gets or creates method RPC status.
 func GetMethodStatus(url *common.URL, methodName string) *RPCStatus {
-	identifier := url.Key()
-	methodMap, found := methodStatistics.Load(identifier)
-	if !found {
-		methodMap, _ = methodStatistics.LoadOrStore(identifier, &sync.Map{})
-	}
+	return getStatistics(url.Key()).methodStatus(methodName)
+}
 
-	methodActive := methodMap.(*sync.Map)
-	rpcStatus, found := methodActive.Load(methodName)
+// GetMethodActive returns the active count without creating a status entry.
+func GetMethodActive(url *common.URL, methodName string) int32 {
+	stats, found := rpcStatistics.Load(url.Key())
 	if !found {
-		rpcStatus, _ = methodActive.LoadOrStore(methodName, &RPCStatus{})
+		return 0
 	}
+	status, found := stats.(*urlStatistics).methods.Load(methodName)
+	if !found {
+		return 0
+	}
+	return status.(*RPCStatus).GetActive()
+}
 
-	status := rpcStatus.(*RPCStatus)
-	return status
+// RPCStatusCall holds the counters used by a single invocation.
+type RPCStatusCall struct {
+	service *RPCStatus
+	method  *RPCStatus
+}
+
+// BeginStatusCall starts an invocation against one generation of URL statistics.
+func BeginStatusCall(url *common.URL, methodName string) RPCStatusCall {
+	stats := getStatistics(url.Key())
+	call := RPCStatusCall{service: &stats.service, method: stats.methodStatus(methodName)}
+	beginCount0(call.service)
+	beginCount0(call.method)
+	return call
+}
+
+// End completes the invocation against the same counters used at start.
+func (call RPCStatusCall) End(elapsed int64, succeeded bool) {
+	endCount0(call.service, elapsed, succeeded)
+	endCount0(call.method, elapsed, succeeded)
 }
 
 // BeginCount gets begin count.
 func BeginCount(url *common.URL, methodName string) {
-	beginCount0(GetURLStatus(url))
-	beginCount0(GetMethodStatus(url, methodName))
+	BeginStatusCall(url, methodName)
 }
 
 // EndCount gets end count.
 func EndCount(url *common.URL, methodName string, elapsed int64, succeeded bool) {
-	endCount0(GetURLStatus(url), elapsed, succeeded)
-	endCount0(GetMethodStatus(url, methodName), elapsed, succeeded)
+	stats := getStatistics(url.Key())
+	endCount0(&stats.service, elapsed, succeeded)
+	endCount0(stats.methodStatus(methodName), elapsed, succeeded)
 }
 
 // private methods
@@ -182,16 +221,7 @@ func CurrentTimeMillis() int64 {
 
 // CleanAllStatus is used to clean all status
 func CleanAllStatus() {
-	delete1 := func(key, _ any) bool {
-		methodStatistics.Delete(key)
-		return true
-	}
-	methodStatistics.Range(delete1)
-	delete2 := func(key, _ any) bool {
-		serviceStatistic.Delete(key)
-		return true
-	}
-	serviceStatistic.Range(delete2)
+	rpcStatistics.Clear()
 	delete3 := func(key, _ any) bool {
 		invokerBlackList.Delete(key)
 		return true
@@ -204,9 +234,26 @@ func RemoveURLStatus(url *common.URL) {
 	if url == nil {
 		return
 	}
+	rpcStatistics.Delete(url.Key())
+}
+
+// RetainURLStatus adds a cache owner for the URL. Call the release function when
+// the invoker leaves the cache.
+func RetainURLStatus(url *common.URL) func() {
 	key := url.Key()
-	methodStatistics.Delete(key)
-	serviceStatistic.Delete(key)
+	statusOwnersMu.Lock()
+	statusOwners[key]++
+	statusOwnersMu.Unlock()
+	return sync.OnceFunc(func() {
+		statusOwnersMu.Lock()
+		defer statusOwnersMu.Unlock()
+		if statusOwners[key] > 1 {
+			statusOwners[key]--
+			return
+		}
+		delete(statusOwners, key)
+		rpcStatistics.Delete(key)
+	})
 }
 
 // GetInvokerHealthyStatus get invoker's conn healthy status

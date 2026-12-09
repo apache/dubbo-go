@@ -85,7 +85,7 @@ func (lb *leastActiveLoadBalance) Select(invokers []base.Invoker, invocation bas
 	for i := range count {
 		invoker := invokers[i]
 		// Active number
-		active := base.GetMethodStatus(invoker.GetURL(), invocation.MethodName()).GetActive()
+		active := base.GetMethodActive(invoker.GetURL(), invocation.MethodName())
 		// current weight (maybe in warmUp)
 		afterWarmup := loadbalance.GetWeightAt(invoker, invocation, now)
 		// save for later use

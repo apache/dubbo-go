@@ -65,7 +65,8 @@ type RegistryDirectory struct {
 	invokersLock                   sync.RWMutex
 	serviceType                    string
 	registry                       registry.Registry
-	cacheInvokersMap               *sync.Map // use sync.map
+	cacheInvokersMap               *sync.Map         // use sync.map
+	statusReleases                 map[string]func() // cache key -> RPC status owner release, guarded by registerLock
 	consumerURL                    *common.URL
 	cacheOriginUrl                 *common.URL
 	cachedProviderEvents           []*registry.ServiceEvent
@@ -168,6 +169,7 @@ func NewRegistryDirectory(url *common.URL, registry registry.Registry) (director
 		Directory:           base.NewDirectory(url),
 		cacheInvokers:       []protocolbase.Invoker{},
 		cacheInvokersMap:    &sync.Map{},
+		statusReleases:      make(map[string]func()),
 		serviceType:         url.SubURL.Service(),
 		registry:            registry,
 		closingTombstones:   &sync.Map{},
@@ -296,10 +298,17 @@ func (dir *RegistryDirectory) refreshInvokers(event *registry.ServiceEvent) {
 	}
 
 	var oldInvoker []protocolbase.Invoker
-	if event != nil {
-		oldInvoker, _ = dir.cacheInvokerByEvent(event)
-	}
-	dir.setNewInvokers()
+	func() {
+		dir.registerLock.Lock()
+		defer dir.registerLock.Unlock()
+		if dir.IsDestroyed() {
+			return
+		}
+		if event != nil {
+			oldInvoker, _ = dir.cacheInvokerByEvent(event)
+		}
+		dir.setNewInvokers()
+	}()
 	for _, v := range oldInvoker {
 		if v != nil {
 			v.Destroy()
@@ -359,6 +368,10 @@ func (dir *RegistryDirectory) refreshAllInvokers(events []*registry.ServiceEvent
 		// this lock is work at batch update of InvokeCache
 		dir.registerLock.Lock()
 		defer dir.registerLock.Unlock()
+		if dir.IsDestroyed() {
+			return
+		}
+		var releases []func()
 		// get need clear invokers from original invoker list
 		dir.cacheInvokersMap.Range(func(k, v any) bool {
 			key, ok := k.(string)
@@ -369,8 +382,12 @@ func (dir *RegistryDirectory) refreshAllInvokers(events []*registry.ServiceEvent
 			}
 			if !dir.eventMatched(key, providerEvents) {
 				// delete unused invoker from cache
-				if invoker := dir.uncacheInvokerWithKey(key); invoker != nil {
+				invoker, release := dir.detachCachedInvoker(key)
+				if invoker != nil {
 					oldInvokers = append(oldInvokers, invoker)
+				}
+				if release != nil {
+					releases = append(releases, release)
 				}
 			}
 			return true
@@ -388,8 +405,12 @@ func (dir *RegistryDirectory) refreshAllInvokers(events []*registry.ServiceEvent
 				oldInvokers = append(oldInvokers, oldInvoker)
 			}
 		}
+		// Keep a statistics key alive if a new cache key takes it over in this batch.
+		for _, release := range releases {
+			release()
+		}
+		dir.setNewInvokers()
 	}()
-	dir.setNewInvokers()
 	// destroy unused invokers
 	for _, invoker := range oldInvokers {
 		go invoker.Destroy()
@@ -485,7 +506,9 @@ func (dir *RegistryDirectory) replaceConfigurators(urls []*common.URL) {
 func (dir *RegistryDirectory) cacheProviderEvents(events []*registry.ServiceEvent) {
 	dir.registerLock.Lock()
 	defer dir.registerLock.Unlock()
-	dir.cachedProviderEvents = cloneServiceEvents(events)
+	if !dir.IsDestroyed() {
+		dir.cachedProviderEvents = cloneServiceEvents(events)
+	}
 }
 
 func (dir *RegistryDirectory) cachedProviderEventsSnapshot() []*registry.ServiceEvent {
@@ -604,18 +627,23 @@ func (dir *RegistryDirectory) uncacheInvoker(event *registry.ServiceEvent) []pro
 }
 
 func (dir *RegistryDirectory) uncacheInvokerWithKey(key string) protocolbase.Invoker {
+	invoker, release := dir.detachCachedInvoker(key)
+	if release != nil {
+		release()
+	}
+	return invoker
+}
+
+func (dir *RegistryDirectory) detachCachedInvoker(key string) (protocolbase.Invoker, func()) {
 	logger.Debugf("[Registry][Directory] service will be deleted in cache invokers, key=%s", key)
 	protocolbase.RemoveUrlKeyUnhealthyStatus(key)
-	if cacheInvoker, ok := dir.cacheInvokersMap.Load(key); ok {
-		dir.cacheInvokersMap.Delete(key)
-		invoker, valid := cachedInvoker(key, cacheInvoker)
-		if !valid {
-			return nil
-		}
-		protocolbase.RemoveURLStatus(invoker.GetURL())
-		return invoker
+	release := dir.statusReleases[key]
+	delete(dir.statusReleases, key)
+	if cacheInvoker, ok := dir.cacheInvokersMap.LoadAndDelete(key); ok {
+		invoker, _ := cachedInvoker(key, cacheInvoker)
+		return invoker, release
 	}
-	return nil
+	return nil, release
 }
 
 // RemoveClosingInstance removes a single service instance from the directory by instanceKey.
@@ -629,6 +657,9 @@ func (dir *RegistryDirectory) RemoveClosingInstance(instanceKey string) bool {
 	func() {
 		dir.registerLock.Lock()
 		defer dir.registerLock.Unlock()
+		if dir.IsDestroyed() {
+			return
+		}
 
 		if cacheInvoker, ok := dir.cacheInvokersMap.Load(instanceKey); ok {
 			removed, _ = cachedInvoker(instanceKey, cacheInvoker)
@@ -753,8 +784,8 @@ func (dir *RegistryDirectory) doCacheInvoker(newUrl *common.URL, event *registry
 	if !ok {
 		logger.Debugf("[Registry][Directory] service will be added in cache invokers, url=%s", newUrl)
 		newInvoker := extension.GetProtocol(protocolwrapper.FILTER).Refer(newUrl)
-		if newInvoker != nil {
-			dir.cacheInvokersMap.Store(key, newInvoker)
+		if !isNilInvoker(newInvoker) {
+			dir.storeCachedInvoker(key, newInvoker)
 		} else {
 			logger.Warnf("[Registry][Directory] service will be added in cache invokers fail, result is null, url=%s", newUrl.String())
 		}
@@ -768,14 +799,28 @@ func (dir *RegistryDirectory) doCacheInvoker(newUrl *common.URL, event *registry
 
 		logger.Debugf("[Registry][Directory] service will be updated in cache invokers, newUrl=%s oldUrl=%s", newUrl, existingInvoker.GetURL())
 		newInvoker := extension.GetProtocol(protocolwrapper.FILTER).Refer(newUrl)
-		if newInvoker != nil {
-			dir.cacheInvokersMap.Store(key, newInvoker)
+		if !isNilInvoker(newInvoker) {
+			dir.storeCachedInvoker(key, newInvoker)
 			return existingInvoker, true
 		} else {
 			logger.Warnf("[Registry][Directory] service will be updated in cache invokers fail, result is null, url=%s", newUrl.String())
 		}
 	}
 	return nil, false
+}
+
+// storeCachedInvoker acquires the new owner before releasing any old owner.
+func (dir *RegistryDirectory) storeCachedInvoker(key string, invoker protocolbase.Invoker) {
+	release := dir.statusReleases[key]
+	if url := invoker.GetURL(); url != nil {
+		dir.statusReleases[key] = protocolbase.RetainURLStatus(url)
+	} else {
+		delete(dir.statusReleases, key)
+	}
+	dir.cacheInvokersMap.Store(key, invoker)
+	if release != nil {
+		release()
+	}
 }
 
 func cachedInvoker(key, value any) (protocolbase.Invoker, bool) {
@@ -846,21 +891,19 @@ func (dir *RegistryDirectory) Destroy() {
 			}
 		}
 
+		dir.registerLock.Lock()
 		invokers := dir.swapCacheInvokers()
-		// The invoker list may contain group wrappers. Clear each cached provider's status before destruction.
-		dir.cacheInvokersMap.Range(func(key, value any) bool {
-			dir.cacheInvokersMap.Delete(key)
-			if ivk, valid := cachedInvoker(key, value); valid {
-				protocolbase.RemoveURLStatus(ivk.GetURL())
-			}
-			return true
-		})
+		dir.RouterChain().SetInvokers(nil)
+		dir.cacheInvokersMap.Clear()
+		for _, release := range dir.statusReleases {
+			release()
+		}
+		clear(dir.statusReleases)
+		dir.cachedProviderEvents = nil
+		dir.registerLock.Unlock()
 		for _, ivk := range invokers {
 			ivk.Destroy()
 		}
-		dir.registerLock.Lock()
-		dir.cachedProviderEvents = nil
-		dir.registerLock.Unlock()
 	})
 	metrics.Publish(metricsRegistry.NewDirectoryEvent(metricsRegistry.NumAllDec))
 }
