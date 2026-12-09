@@ -25,13 +25,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"errors"
 	"fmt"
 	"math/big"
 	"net"
-	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -101,16 +98,6 @@ func runServer(srv *Server, protocol string, tlsConf *tls.Config) chan error {
 		errCh <- srv.run(protocol, tlsConf, epoch)
 	}()
 	return errCh
-}
-
-// isAddrInUse reports whether the error is a port conflict. On Unix the error
-// chain unwraps to syscall.EADDRINUSE; Windows reports WSAEADDRINUSE with a
-// localized message instead.
-func isAddrInUse(err error) bool {
-	if errors.Is(err, syscall.EADDRINUSE) {
-		return true
-	}
-	return strings.Contains(err.Error(), "Only one usage of each socket address")
 }
 
 // startTestServer creates a server on a free port and starts it in a
