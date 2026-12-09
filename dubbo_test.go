@@ -37,6 +37,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/metadata"
 	"dubbo.apache.org/dubbo-go/v3/metrics"
+	"dubbo.apache.org/dubbo-go/v3/qos"
 	"dubbo.apache.org/dubbo-go/v3/registry"
 	"dubbo.apache.org/dubbo-go/v3/server"
 )
@@ -544,6 +545,20 @@ func TestInstanceInitUsesGlobalMetricsDefaults(t *testing.T) {
 	assert.False(t, *rc.Metrics.EnableRegistry)
 	assert.False(t, *rc.Metrics.EnableConfigCenter)
 	assert.True(t, *rc.Metrics.Prometheus.Exporter.Enabled)
+}
+
+// TestWithQosSetsApplicationConfig verifies that the QoS options land on the
+// application config that servers and clients receive.
+func TestWithQosSetsApplicationConfig(t *testing.T) {
+	rc := defaultInstanceOptions()
+	WithQos(qos.WithEnabled(), qos.WithPort(33333), qos.WithAnonymousAllowCommands("metrics"))(rc)
+
+	app := rc.CloneApplication()
+	cfg := qos.BuildConfig(app)
+	require.NotNil(t, cfg)
+	assert.Equal(t, "33333", cfg.Port)
+	assert.Equal(t, "metrics", cfg.AnonymousAllowCommands)
+	assert.Nil(t, qos.BuildConfig(defaultInstanceOptions().CloneApplication()), "QoS is off by default")
 }
 
 func TestHistogramConfigDefaultsAndURL(t *testing.T) {

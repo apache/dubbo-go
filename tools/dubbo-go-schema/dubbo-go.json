@@ -101,6 +101,29 @@
         "metadata-service-protocol": {
           "type": "string",
           "default": "dubbo"
+        },
+        "qos-enable": { "type": "boolean", "default": false },
+        "qos-host": { "type": "string", "description": "Address the QoS server binds to; empty means all interfaces." },
+        "qos-port": { "$ref": "#/definitions/stringOrInteger", "default": "22222" },
+        "qos-accept-foreign-ip": {
+          "type": "boolean",
+          "default": false,
+          "description": "Admits callers from any address when the anonymous level is NONE. Under NONE there is no per-command check, so this lets every caller run every command, PRIVATE ones included."
+        },
+        "qos-accept-foreign-ip-whitelist": {
+          "type": "string",
+          "description": "Comma-separated IPs, CIDRs, or IPv4 patterns such as 192.168.1.* or 192.168.1.1-100."
+        },
+        "qos-anonymous-access-permission-level": {
+          "type": "string",
+          "default": "PUBLIC",
+          "description": "PUBLIC, PROTECTED, PRIVATE or NONE, case-insensitive; any other value means PUBLIC. NONE refuses other callers and lets every admitted caller run every command."
+        },
+        "qos-anonymous-allow-commands": { "type": "string", "description": "Comma-separated commands that any caller may run." },
+        "qos-check": {
+          "type": "boolean",
+          "default": false,
+          "description": "Fails server startup when the QoS port cannot be bound."
         }
       }
     },
