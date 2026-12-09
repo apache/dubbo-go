@@ -194,31 +194,26 @@ func parseIPMatcher(pattern string) ipMatcher {
 	if ip := net.ParseIP(pattern); ip != nil {
 		return ip.Equal
 	}
+	return parseIPv4Pattern(pattern)
+}
+
+// segmentBounds is the inclusive range one IPv4 segment pattern matches.
+type segmentBounds struct{ min, max int }
+
+// parseIPv4Pattern parses an IPv4 pattern whose segments are a number, "*" or
+// a range such as "1-100", and returns nil for anything else.
+func parseIPv4Pattern(pattern string) ipMatcher {
 	segments := strings.Split(pattern, ".")
 	if len(segments) != 4 {
 		return nil
 	}
-	type bounds struct{ min, max int }
-	ranges := make([]bounds, 4)
+	ranges := make([]segmentBounds, 4)
 	for i, seg := range segments {
-		switch {
-		case seg == "*":
-			ranges[i] = bounds{0, 255}
-		case strings.Contains(seg, "-"):
-			lo, hi, ok := strings.Cut(seg, "-")
-			minV, err1 := strconv.Atoi(lo)
-			maxV, err2 := strconv.Atoi(hi)
-			if !ok || err1 != nil || err2 != nil {
-				return nil
-			}
-			ranges[i] = bounds{minV, maxV}
-		default:
-			v, err := strconv.Atoi(seg)
-			if err != nil {
-				return nil
-			}
-			ranges[i] = bounds{v, v}
+		r, ok := parseSegment(seg)
+		if !ok {
+			return nil
 		}
+		ranges[i] = r
 	}
 	return func(ip net.IP) bool {
 		v4 := ip.To4()
@@ -232,6 +227,20 @@ func parseIPMatcher(pattern string) ipMatcher {
 		}
 		return true
 	}
+}
+
+// parseSegment parses one IPv4 segment pattern: a number, "*" or a range.
+func parseSegment(seg string) (segmentBounds, bool) {
+	if seg == "*" {
+		return segmentBounds{0, 255}, true
+	}
+	if lo, hi, ok := strings.Cut(seg, "-"); ok {
+		minV, err1 := strconv.Atoi(lo)
+		maxV, err2 := strconv.Atoi(hi)
+		return segmentBounds{minV, maxV}, err1 == nil && err2 == nil
+	}
+	v, err := strconv.Atoi(seg)
+	return segmentBounds{v, v}, err == nil
 }
 
 func splitList(s string) []string {

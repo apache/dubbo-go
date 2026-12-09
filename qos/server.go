@@ -73,6 +73,8 @@ type server struct {
 	probes atomic.Pointer[http.ServeMux]
 }
 
+const contentTypeHeader = "Content-Type"
+
 func newServer(cfg *Config) *server {
 	s := &server{
 		cfg:    cfg,
@@ -237,13 +239,13 @@ func (errorLogWriter) Write(p []byte) (int, error) {
 }
 
 func writeText(w http.ResponseWriter, status int, body string) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set(contentTypeHeader, "text/plain; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = io.WriteString(w, body)
 }
 
 func writeEmpty(w http.ResponseWriter, status int) {
-	w.Header().Set("Content-Type", "text/plain")
+	w.Header().Set(contentTypeHeader, "text/plain")
 	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(status)
 }
@@ -320,7 +322,7 @@ func queryValues(rawQuery string) []string {
 
 func formValues(r *http.Request) ([]string, error) {
 	body := http.MaxBytesReader(nil, r.Body, maxFormBytes)
-	mediaType, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	mediaType, params, _ := mime.ParseMediaType(r.Header.Get(contentTypeHeader))
 	if strings.HasPrefix(mediaType, "multipart/") {
 		reader := multipart.NewReader(body, params["boundary"])
 		var values []string
