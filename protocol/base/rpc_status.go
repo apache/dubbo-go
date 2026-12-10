@@ -229,17 +229,12 @@ func CleanAllStatus() {
 	invokerBlackList.Range(delete3)
 }
 
-// RemoveURLStatus removes the service and method statistics for the URL.
-func RemoveURLStatus(url *common.URL) {
-	if url == nil {
-		return
-	}
-	rpcStatistics.Delete(url.Key())
-}
-
 // RetainURLStatus adds a cache owner for the URL. Call the release function when
 // the invoker leaves the cache.
 func RetainURLStatus(url *common.URL) func() {
+	if url == nil {
+		return func() {}
+	}
 	key := url.Key()
 	statusOwnersMu.Lock()
 	statusOwners[key]++

@@ -37,6 +37,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/cluster/cluster"
 	_ "dubbo.apache.org/dubbo-go/v3/cluster/cluster/failover"
+	dirbase "dubbo.apache.org/dubbo-go/v3/cluster/directory/base"
 	_ "dubbo.apache.org/dubbo-go/v3/cluster/router/tag"
 	"dubbo.apache.org/dubbo-go/v3/common"
 	common_cfg "dubbo.apache.org/dubbo-go/v3/common/config"
@@ -227,6 +228,7 @@ func TestRegistryDirectoryRemovesRPCStatus(t *testing.T) {
 		if !dir.IsDestroyed() {
 			dir.Destroy()
 		}
+		protocolbase.CleanAllStatus()
 	})
 
 	const method = "test"
@@ -239,7 +241,6 @@ func TestRegistryDirectoryRemovesRPCStatus(t *testing.T) {
 		t.Helper()
 		url := mustURL(t, rawURL)
 		dir.storeCachedInvoker(url.GetCacheInvokerMapKey(), protocolbase.NewBaseInvoker(url))
-		t.Cleanup(func() { protocolbase.RemoveURLStatus(url) })
 		protocolbase.BeginCount(url, method)
 		protocolbase.EndCount(url, method, 100, true)
 		serviceStatus := protocolbase.GetURLStatus(url)
@@ -286,6 +287,7 @@ func TestRegistryDirectoryPreservesSharedRPCStatus(t *testing.T) {
 		if !second.IsDestroyed() {
 			second.Destroy()
 		}
+		protocolbase.CleanAllStatus()
 	})
 
 	makeEvent := func(timestamp string) *registry.ServiceEvent {
@@ -300,7 +302,6 @@ func TestRegistryDirectoryPreservesSharedRPCStatus(t *testing.T) {
 	require.Len(t, second.snapshotCacheInvokers(), 1)
 	url := first.snapshotCacheInvokers()[0].GetURL()
 	require.Equal(t, url.Key(), second.snapshotCacheInvokers()[0].GetURL().Key())
-	t.Cleanup(func() { protocolbase.RemoveURLStatus(url) })
 	const method = "test"
 	call := protocolbase.BeginStatusCall(url, method)
 	service := protocolbase.GetURLStatus(url)
@@ -324,6 +325,30 @@ func TestRegistryDirectoryPreservesSharedRPCStatus(t *testing.T) {
 	call.End(100, true)
 	assert.Equal(t, &protocolbase.RPCStatus{}, protocolbase.GetURLStatus(replacement))
 	assert.Equal(t, &protocolbase.RPCStatus{}, protocolbase.GetMethodStatus(replacement, method))
+}
+
+func BenchmarkStoreCachedInvoker(b *testing.B) {
+	dirURL, err := common.NewURL("registry://127.0.0.1:2181/com.ikurento.user.UserProvider")
+	if err != nil {
+		b.Fatal(err)
+	}
+	subURL, err := common.NewURL("dubbo://127.0.0.1:20000/BenchRPCStatusService")
+	if err != nil {
+		b.Fatal(err)
+	}
+	dirURL.SubURL = subURL
+	dir := &RegistryDirectory{
+		Directory:        dirbase.NewDirectory(dirURL),
+		cacheInvokersMap: &sync.Map{},
+		statusReleases:   make(map[string]func()),
+	}
+	ivk := protocolbase.NewBaseInvoker(subURL)
+	key := subURL.GetCacheInvokerMapKey()
+	defer protocolbase.CleanAllStatus()
+
+	for b.Loop() {
+		dir.storeCachedInvoker(key, ivk)
+	}
 }
 
 func Test_List(t *testing.T) {

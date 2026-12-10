@@ -49,7 +49,7 @@ func TestFilterInvoke(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			url, err := common.NewURL("dubbo://127.0.0.1:20000/ActiveStatusService")
 			require.NoError(t, err)
-			t.Cleanup(func() { base.RemoveURLStatus(url) })
+			t.Cleanup(base.CleanAllStatus)
 
 			ctx := context.Background()
 			inv := invocation.NewRPCInvocation("test", nil, nil)
@@ -83,7 +83,8 @@ func TestFilterInvoke(t *testing.T) {
 func TestFilterInvokeCompletesDetachedStatus(t *testing.T) {
 	url, err := common.NewURL("dubbo://127.0.0.1:20000/ActiveStatusService")
 	require.NoError(t, err)
-	t.Cleanup(func() { base.RemoveURLStatus(url) })
+	t.Cleanup(base.CleanAllStatus)
+	releaseOld := base.RetainURLStatus(url)
 
 	ctx := context.Background()
 	inv := invocation.NewRPCInvocation("test", nil, nil)
@@ -96,7 +97,7 @@ func TestFilterInvokeCompletesDetachedStatus(t *testing.T) {
 	oldInvoker.EXPECT().Invoke(ctx, inv).DoAndReturn(func(context.Context, base.Invocation) result.Result {
 		require.Equal(t, int32(1), oldService.GetActive())
 		require.Equal(t, int32(1), oldMethod.GetActive())
-		base.RemoveURLStatus(url)
+		releaseOld()
 
 		// A replacement can record its own attempt on the same invocation before the old one returns.
 		res := filter.Invoke(ctx, newInvoker, inv)

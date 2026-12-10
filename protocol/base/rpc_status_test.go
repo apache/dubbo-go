@@ -97,7 +97,7 @@ func TestEndCountMaxElapsedConcurrent(t *testing.T) {
 	}
 }
 
-func TestRemoveURLStatus(t *testing.T) {
+func TestRetainURLStatus(t *testing.T) {
 	defer CleanAllStatus()
 
 	url1, err := common.NewURL(mockCommonDubboUrl)
@@ -105,16 +105,28 @@ func TestRemoveURLStatus(t *testing.T) {
 	url2, err := common.NewURL("dubbo://localhost:20001/com.ikurento.user.UserProvider")
 	require.NoError(t, err)
 	const method = "test"
+
+	release1a := RetainURLStatus(url1)
+	release1b := RetainURLStatus(url1)
+	release2 := RetainURLStatus(url2)
+	defer release2()
+	assert.NotPanics(t, func() { RetainURLStatus(nil)() })
+
 	for _, url := range []*common.URL{url1, url2} {
 		BeginCount(url, method)
 		EndCount(url, method, 100, true)
 	}
+	url1ServiceStatus := GetURLStatus(url1)
 	url2ServiceStatus := GetURLStatus(url2)
 	url2MethodStatus := GetMethodStatus(url2, method)
 
-	RemoveURLStatus(url1)
-	assert.NotPanics(t, func() { RemoveURLStatus(nil) })
+	// Releasing one owner (even twice) keeps shared statistics alive.
+	release1a()
+	release1a()
+	assert.Same(t, url1ServiceStatus, GetURLStatus(url1))
 
+	// Releasing the final owner removes url1 without affecting url2.
+	release1b()
 	assert.Zero(t, GetMethodActive(url1, method))
 	_, exists := rpcStatistics.Load(url1.Key())
 	assert.False(t, exists)
