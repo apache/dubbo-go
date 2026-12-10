@@ -65,7 +65,6 @@ func TestFilterInvoke(t *testing.T) {
 			filter := activeFilter{}
 			res := filter.Invoke(ctx, invoker, inv)
 			assert.Same(t, want, filter.OnResponse(ctx, res, invoker, inv))
-			assert.NotEmpty(t, inv.GetAttachmentWithDefaultValue(dubboInvokeStartTime, ""))
 			for _, status := range []*base.RPCStatus{base.GetURLStatus(url), base.GetMethodStatus(url, inv.MethodName())} {
 				assert.Zero(t, status.GetActive())
 				assert.Equal(t, int32(1), status.GetTotal())

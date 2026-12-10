@@ -19,7 +19,6 @@ package active
 
 import (
 	"context"
-	"strconv"
 	"sync"
 )
 
@@ -28,11 +27,8 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/filter"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
-	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
 )
-
-const dubboInvokeStartTime = "dubboInvokeStartTime"
 
 var (
 	once   sync.Once
@@ -57,10 +53,7 @@ func newActiveFilter() filter.Filter {
 
 // Invoke starts to record the requests status
 func (f *activeFilter) Invoke(ctx context.Context, invoker base.Invoker, inv base.Invocation) result.Result {
-	rpcInv := inv.(*invocation.RPCInvocation)
-
 	startTime := base.CurrentTimeMillis()
-	rpcInv.SetAttachment(dubboInvokeStartTime, strconv.FormatInt(startTime, 10))
 	// Keep the counters local because cluster attempts can share an invocation.
 	call := base.BeginStatusCall(invoker.GetURL(), inv.MethodName())
 	res := invoker.Invoke(ctx, inv)
