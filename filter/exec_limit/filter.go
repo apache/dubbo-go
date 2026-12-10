@@ -23,15 +23,15 @@
    protocol : "dubbo"
    interface : "com.ikurento.user.UserProvider"
    ... # other configuration
-   execute.limit: 200 # the name of MethodServiceTpsLimiterImpl. if the value < 0, invocation will be ignored.
-   execute.limit.rejected.handle: "default" # the name of rejected handler
+   execute.limit: 200 # the max number of concurrent invocations. if the value < 0, invocation will be ignored.
+   execute.limit.rejected.handler: "default" # the name of rejected handler
    methods:
     - name: "GetUser"
       execute.limit: 20, # in this case, this configuration in service-level will be ignored.
     - name: "UpdateUser"
       execute.limit: -1, # If the rate<0, the method will be ignored
     - name: "DeleteUser"
-      execute.limit.rejected.handle: "customHandler" # Using the custom handler to do something when the request was rejected.
+      execute.limit.rejected.handler: "customHandler" # Using the custom handler to do something when the request was rejected.
     - name: "AddUser"
  From the example, the configuration in service-level is 200, and the configuration of method GetUser is 20.
  it means that, the GetUser will be counted separately.

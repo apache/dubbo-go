@@ -118,7 +118,8 @@ func TestCheckInvalidTpsLimitRate(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// Test check with negative TpsLimitRate
+// TestCheckNegativeTpsLimitRate verifies that a negative rate passes the check:
+// as in Dubbo Java, a rate of 0 or below leaves the service unlimited.
 func TestCheckNegativeTpsLimitRate(t *testing.T) {
 	svcOpts := &ServiceOptions{
 		Service: &global.ServiceConfig{
@@ -128,7 +129,7 @@ func TestCheckNegativeTpsLimitRate(t *testing.T) {
 	}
 
 	err := svcOpts.check()
-	assert.Error(t, err)
+	assert.NoError(t, err)
 }
 
 // Test check with valid TpsLimitInterval
@@ -459,6 +460,39 @@ func TestGetUrlMapWithMethods(t *testing.T) {
 	assert.Equal(t, "random", urlMap.Get("methods.testMethod."+constant.LoadbalanceKey))
 	assert.Equal(t, "5", urlMap.Get("methods.testMethod."+constant.RetriesKey))
 	assert.Equal(t, "200", urlMap.Get("methods.testMethod."+constant.WeightKey))
+}
+
+// TestGetUrlMapMethodLimits verifies that a method's execute limit and its
+// rejected handler go to that method's keys, where the execute filter reads
+// them, and that method entries leave the service-level limit in place.
+func TestGetUrlMapMethodLimits(t *testing.T) {
+	svcOpts := &ServiceOptions{
+		Service: &global.ServiceConfig{
+			Interface:                   "com.example.Service",
+			Params:                      map[string]string{},
+			ExecuteLimit:                "200",
+			ExecuteLimitRejectedHandler: "service-handler",
+			Methods: []*global.MethodConfig{
+				{Name: "limited", ExecuteLimit: "20", ExecuteLimitRejectedHandler: "method-handler"},
+				{Name: "retried", Retries: "2"},
+			},
+		},
+		Provider:    &global.ProviderConfig{},
+		Application: &global.ApplicationConfig{Name: "test-app"},
+		srvOpts: &ServerOptions{
+			Metrics: &global.MetricsConfig{},
+			Otel: &global.OtelConfig{
+				TracingConfig: &global.OtelTraceConfig{},
+			},
+		},
+	}
+
+	urlMap := svcOpts.getUrlMap()
+	assert.Equal(t, "200", urlMap.Get(constant.ExecuteLimitKey))
+	assert.Equal(t, "service-handler", urlMap.Get(constant.ExecuteRejectedExecutionHandlerKey))
+	assert.Equal(t, "20", urlMap.Get("methods.limited."+constant.ExecuteLimitKey))
+	assert.Equal(t, "method-handler", urlMap.Get("methods.limited."+constant.ExecuteRejectedExecutionHandlerKey))
+	assert.Empty(t, urlMap.Get("methods.retried."+constant.ExecuteLimitKey))
 }
 
 // Test loadProtocol with matching IDs

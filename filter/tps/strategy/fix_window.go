@@ -18,6 +18,7 @@
 package strategy
 
 import (
+	"math"
 	"sync/atomic"
 	"time"
 )
@@ -55,7 +56,7 @@ func init() {
  *   tps.limit.strategy: "default" or "fixedWindow" # service-level
  *   methods:
  *    - name: "GetUser"
- *      tps.interval: 3000
+ *      tps.limit.interval: 3000
  *      tps.limit.strategy: "default" or "fixedWindow" # method-level
  */
 type FixedWindowTpsLimitStrategy struct {
@@ -84,8 +85,13 @@ type fixedWindowStrategyCreator struct{}
 
 // Create returns a FixedWindowTpsLimitStrategy instance with pre-configured limit rate and interval
 func (creator *fixedWindowStrategyCreator) Create(rate int, interval int) filter.TpsLimitStrategy {
+	// A rate beyond int32 cannot be counted anyway, so it allows every call.
+	rate32 := int32(math.MaxInt32)
+	if rate < math.MaxInt32 {
+		rate32 = int32(rate)
+	}
 	return &FixedWindowTpsLimitStrategy{
-		rate:      int32(rate),
+		rate:      rate32,
 		interval:  int64(interval) * int64(time.Millisecond), // convert to ns
 		count:     0,
 		timestamp: time.Now().UnixNano(),

@@ -74,20 +74,17 @@ func (svcOpts *ServiceOptions) check() error {
 	if srv.TpsLimitInterval != "" {
 		tpsLimitInterval, err := strconv.ParseInt(srv.TpsLimitInterval, 0, 0)
 		if err != nil {
-			return fmt.Errorf("[ServiceConfig] Cannot parse the configuration tps.limit.interval for service %svcOpts, please check your configuration", srv.Interface)
+			return fmt.Errorf("[ServiceConfig] Cannot parse the configuration tps.limit.interval for service %s, please check your configuration", srv.Interface)
 		}
 		if tpsLimitInterval < 0 {
-			return fmt.Errorf("[ServiceConfig] The configuration tps.limit.interval for service %svcOpts must be positive, please check your configuration", srv.Interface)
+			return fmt.Errorf("[ServiceConfig] The configuration tps.limit.interval for service %s must be positive, please check your configuration", srv.Interface)
 		}
 	}
 
 	if srv.TpsLimitRate != "" {
-		tpsLimitRate, err := strconv.ParseInt(srv.TpsLimitRate, 0, 0)
-		if err != nil {
-			return fmt.Errorf("[ServiceConfig] Cannot parse the configuration tps.limit.rate for service %svcOpts, please check your configuration", srv.Interface)
-		}
-		if tpsLimitRate < 0 {
-			return fmt.Errorf("[ServiceConfig] The configuration tps.limit.rate for service %svcOpts must be positive, please check your configuration", srv.Interface)
+		// A rate of 0 or below leaves the service unlimited, as in Dubbo Java.
+		if _, err := strconv.ParseInt(srv.TpsLimitRate, 0, 0); err != nil {
+			return fmt.Errorf("[ServiceConfig] Cannot parse the configuration tps.limit.rate for service %s, please check your configuration", srv.Interface)
 		}
 	}
 	return nil
@@ -426,7 +423,7 @@ func (svcOpts *ServiceOptions) getUrlMap() url.Values {
 	// the consumer-side MergeValue path that removes them.
 	filters = commonCfg.MergeValue(filters, "", "")
 	if svcOpts.internal {
-		filters = withoutProviderObservabilityFilters(filters)
+		filters = withoutApplicationOnlyFilters(filters)
 	}
 	urlMap.Set(constant.ServiceFilterKey, filters)
 
@@ -462,24 +459,26 @@ func (svcOpts *ServiceOptions) getUrlMap() url.Values {
 		urlMap.Set(prefix+constant.TPSLimitIntervalKey, v.TpsLimitInterval)
 		urlMap.Set(prefix+constant.TPSLimitRateKey, v.TpsLimitRate)
 
-		urlMap.Set(constant.ExecuteLimitKey, v.ExecuteLimit)
-		urlMap.Set(constant.ExecuteRejectedExecutionHandlerKey, v.ExecuteLimitRejectedHandler)
+		urlMap.Set(prefix+constant.ExecuteLimitKey, v.ExecuteLimit)
+		urlMap.Set(prefix+constant.ExecuteRejectedExecutionHandlerKey, v.ExecuteLimitRejectedHandler)
 	}
 
 	return urlMap
 }
 
-// withoutProviderObservabilityFilters removes the provider metrics and OTel
-// server trace filters, however they were configured. Framework services such
-// as the health check are not application RPCs: as in Dubbo Java, whose Triple
-// builtin services bypass the provider filter chain, the provider neither
-// counts nor traces them.
-func withoutProviderObservabilityFilters(filters string) string {
+// withoutApplicationOnlyFilters removes the provider metrics, OTel server
+// trace, TPS limit and execute limit filters, however they were configured.
+// Framework services such as the health check are not application RPCs: as in
+// Dubbo Java, whose Triple builtin services bypass the provider filter chain,
+// the provider neither counts, traces nor limits them. Limits sized for the
+// application's calls would otherwise reject health probes.
+func withoutApplicationOnlyFilters(filters string) string {
 	names := strings.Split(filters, ",")
 	kept := names[:0]
 	for _, name := range names {
 		switch strings.TrimSpace(name) {
-		case constant.MetricsFilterKey, constant.OTELServerTraceKey:
+		case constant.MetricsFilterKey, constant.OTELServerTraceKey,
+			constant.TpsLimitFilterKey, constant.ExecuteLimitFilterKey:
 		default:
 			kept = append(kept, name)
 		}

@@ -1526,7 +1526,7 @@ func TestReferenceOptionsInitFailsOnInvalidMethodConfig(t *testing.T) {
 	refOpts := defaultReferenceOptions()
 	err := refOpts.init(WithMethod(&global.MethodConfig{
 		Name:         "testMethod",
-		TpsLimitRate: "-1",
+		TpsLimitRate: "bad",
 	}))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tps.limit.rate")
