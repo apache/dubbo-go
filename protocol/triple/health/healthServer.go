@@ -72,6 +72,7 @@ func (srv *HealthTripleServer) Check(ctx context.Context, req *triple_health.Hea
 }
 
 func (srv *HealthTripleServer) Watch(ctx context.Context, request *triple_health.HealthCheckRequest, server triple_health.Health_WatchServer) error {
+	tri.UntrackStream(ctx)
 	service := request.Service
 	// update channel is used for getting service status updates.
 	update := make(chan triple_health.HealthCheckResponse_ServingStatus, 1)

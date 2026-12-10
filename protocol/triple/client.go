@@ -307,11 +307,18 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		return nil, fmt.Errorf("unsupported http protocol: %s", callProtocol)
 	}
 
+	healthTransport := transport
+	if dt, ok := transport.(*dualTransport); ok {
+		healthTransport = dt.rawHTTP2Transport
+	}
 	if callProtocol == constant.CallHTTP || callProtocol == constant.CallHTTP2 {
 		transport = transportstat.RoundTripper(transport, &transportstat.ConsumerStreams)
 	}
 	httpClient := &http.Client{
 		Transport: transport,
+	}
+	healthHTTPClient := &http.Client{
+		Transport: healthTransport,
 	}
 
 	var baseTriURL string
@@ -333,7 +340,7 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("JoinPath failed for base %s, health interface %s", baseTriURL, constant.HealthCheckServiceInterface)
 	}
-	healthClient := tri.NewClient(httpClient, healthURL, tri.WithTimeout(timeout))
+	healthClient := tri.NewClient(healthHTTPClient, healthURL, tri.WithTimeout(timeout))
 
 	initialized = true
 	return &clientManager{

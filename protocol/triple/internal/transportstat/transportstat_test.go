@@ -90,31 +90,34 @@ func TestHandlerCountsServingRequests(t *testing.T) {
 	assert.EqualValues(t, 0, g.Value())
 }
 
-func TestHandlerSkipsHealthWatchStreams(t *testing.T) {
-	tests := []struct {
-		name string
-		path string
-		want int64
-	}{
-		{name: "health watch", path: "/grpc.health.v1.Health/Watch", want: 0},
-		{name: "health watch lowercase", path: "/grpc.health.v1.Health/watch", want: 0},
-		{name: "health check", path: "/grpc.health.v1.Health/Check", want: 1},
-		{name: "business watch", path: "/example.Service/Watch", want: 1},
-	}
+func TestHandlerUntrackRequestReleasesOnce(t *testing.T) {
+	// Outside Handler, UntrackRequest is a no-op.
+	UntrackRequest(context.Background())
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var g Gauge
-			var during int64
-			h := Handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-				during = g.Value()
-			}), &g)
+	var g Gauge
+	var before, afterUntrack, afterSecondUntrack int64
+	h := Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		before = g.Value()
+		UntrackRequest(r.Context())
+		afterUntrack = g.Value()
+		UntrackRequest(r.Context())
+		afterSecondUntrack = g.Value()
+	}), &g)
 
-			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, tt.path, nil))
-			assert.Equal(t, tt.want, during)
-			assert.EqualValues(t, 0, g.Value())
-		})
-	}
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil))
+	assert.Equal(t, int64(1), before)
+	assert.Equal(t, int64(0), afterUntrack)
+	assert.Equal(t, int64(0), afterSecondUntrack)
+	assert.Equal(t, int64(0), g.Value())
+
+	// A nil request still increments and decrements safely.
+	var nilReqDuring int64
+	hNil := Handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		nilReqDuring = g.Value()
+	}), &g)
+	hNil.ServeHTTP(nil, nil)
+	assert.Equal(t, int64(1), nilReqDuring)
+	assert.Equal(t, int64(0), g.Value())
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -192,32 +195,4 @@ func TestRoundTripperWithDoneRequestContext(t *testing.T) {
 	assert.Eventually(t, func() bool { return g.Value() == 0 }, time.Second, 5*time.Millisecond)
 	require.NoError(t, resp.Body.Close())
 	assert.EqualValues(t, 0, g.Value())
-}
-
-func TestRoundTripperSkipsHealthWatchStreams(t *testing.T) {
-	tests := []struct {
-		name string
-		path string
-		want int64
-	}{
-		{name: "health watch", path: "/grpc.health.v1.Health/Watch", want: 0},
-		{name: "health watch lowercase", path: "/grpc.health.v1.Health/watch", want: 0},
-		{name: "health check", path: "/grpc.health.v1.Health/Check", want: 1},
-		{name: "business watch", path: "/example.Service/Watch", want: 1},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var g Gauge
-			rt := RoundTripper(roundTripFunc(func(*http.Request) (*http.Response, error) {
-				return &http.Response{Body: io.NopCloser(strings.NewReader("ok"))}, nil
-			}), &g)
-
-			resp, err := rt.RoundTrip(httptest.NewRequest(http.MethodPost, tt.path, nil).WithContext(context.Background()))
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, g.Value())
-			require.NoError(t, resp.Body.Close())
-			assert.EqualValues(t, 0, g.Value())
-		})
-	}
 }

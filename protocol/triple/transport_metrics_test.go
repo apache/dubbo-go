@@ -87,6 +87,7 @@ func checkTransportCounts(t *testing.T) {
 		"/grpc.health.v1.Health/Watch",
 		func() any { return new(grpc_health_v1.HealthCheckRequest) },
 		func(ctx context.Context, _ *tri.Request, stream *tri.ServerStream) error {
+			tri.UntrackStream(ctx)
 			if sendErr := stream.Send(&grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVING}); sendErr != nil {
 				return sendErr
 			}

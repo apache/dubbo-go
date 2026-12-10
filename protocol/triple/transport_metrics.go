@@ -24,9 +24,7 @@ import (
 )
 
 // Triple TCP transport gauges: HTTP/2 connections and streams, and HTTP/1.1
-// connections and requests served on the same port. Active stream gauges
-// exclude background grpc.health.v1.Health/Watch streams kept open by
-// consumers for graceful shutdown.
+// connections and requests served on the same port.
 var (
 	consumerConnections = metrics.NewMetricKey("dubbo_consumer_triple_connections_active", "Open Triple Consumer Connections")
 	consumerStreams     = metrics.NewMetricKey("dubbo_consumer_triple_streams_active", "Active Triple Consumer Streams")

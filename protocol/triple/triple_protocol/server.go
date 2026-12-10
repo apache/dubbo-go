@@ -92,6 +92,13 @@ func ServerStopping(ctx context.Context) <-chan struct{} {
 	return ch
 }
 
+// UntrackStream releases the active-stream transport count for the request
+// carrying ctx before the handler returns. Long-lived handlers, such as health
+// watches, call it so they do not appear as in-flight streams.
+func UntrackStream(ctx context.Context) {
+	transportstat.UntrackRequest(ctx)
+}
+
 // newStopSignal starts a run: requests served from now on observe its stop.
 func (s *Server) newStopSignal() *stopSignal {
 	sig := &stopSignal{ch: make(chan struct{})}
