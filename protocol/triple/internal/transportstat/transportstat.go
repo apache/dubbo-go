@@ -30,6 +30,31 @@ import (
 	"sync/atomic"
 )
 
+import (
+	"dubbo.apache.org/dubbo-go/v3/common/constant"
+)
+
+const (
+	healthWatchProcedure      = "/" + constant.HealthCheckServiceInterface + "/Watch"
+	healthWatchLowerProcedure = "/" + constant.HealthCheckServiceInterface + "/watch"
+)
+
+// isHealthWatchRequest reports whether r is a gRPC/Triple health watch stream.
+// Every dubbo-go Triple consumer keeps one open per invoker for graceful
+// shutdown, so counting it would tie the active-stream gauges to the number of
+// connected invokers even while no business RPC is in flight.
+func isHealthWatchRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	switch r.URL.Path {
+	case healthWatchProcedure, healthWatchLowerProcedure:
+		return true
+	default:
+		return false
+	}
+}
+
 // Gauge is a live count read by the metrics collector.
 type Gauge struct {
 	n atomic.Int64
@@ -93,9 +118,14 @@ func Listener(ln net.Listener, gauge *Gauge) net.Listener {
 	return &listener{Listener: ln, gauge: gauge}
 }
 
-// Handler counts the requests h is serving on gauge.
+// Handler counts the requests h is serving on gauge, excluding background
+// health watch streams.
 func Handler(h http.Handler, gauge *Gauge) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isHealthWatchRequest(r) {
+			h.ServeHTTP(w, r)
+			return
+		}
 		gauge.n.Add(1)
 		defer gauge.n.Add(-1)
 		h.ServeHTTP(w, r)
@@ -109,12 +139,16 @@ type roundTripper struct {
 
 // RoundTripper counts the requests sent through next on gauge, from the start
 // of the round trip until the response body is closed or fully read, or the
-// request context ends, which also ends the HTTP/2 stream.
+// request context ends, which also ends the HTTP/2 stream. Background health
+// watch streams are excluded.
 func RoundTripper(next http.RoundTripper, gauge *Gauge) http.RoundTripper {
 	return &roundTripper{next: next, gauge: gauge}
 }
 
 func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if isHealthWatchRequest(req) {
+		return rt.next.RoundTrip(req)
+	}
 	rt.gauge.n.Add(1)
 	resp, err := rt.next.RoundTrip(req)
 	if err != nil {

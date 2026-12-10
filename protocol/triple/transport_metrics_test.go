@@ -80,7 +80,8 @@ func checkTransportCounts(t *testing.T) {
 	addr := listener.Addr().String()
 	_ = listener.Close()
 
-	release := make(chan struct{})
+	healthRelease := make(chan struct{})
+	bizRelease := make(chan struct{})
 	server := tri.NewServer(addr, nil)
 	require.NoError(t, server.RegisterServerStreamHandler(
 		"/grpc.health.v1.Health/Watch",
@@ -90,7 +91,22 @@ func checkTransportCounts(t *testing.T) {
 				return sendErr
 			}
 			select {
-			case <-release:
+			case <-healthRelease:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	))
+	require.NoError(t, server.RegisterServerStreamHandler(
+		"/test.TransportMetrics/Watch",
+		func() any { return new(grpc_health_v1.HealthCheckRequest) },
+		func(ctx context.Context, _ *tri.Request, stream *tri.ServerStream) error {
+			if sendErr := stream.Send(&grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVING}); sendErr != nil {
+				return sendErr
+			}
+			select {
+			case <-bizRelease:
 				return nil
 			case <-ctx.Done():
 				return ctx.Err()
@@ -113,8 +129,7 @@ func checkTransportCounts(t *testing.T) {
 	var base transportCounts
 	require.Eventually(t, func() bool { return readTransportCounts() == base }, 3*time.Second, 20*time.Millisecond)
 
-	url, err := common.NewURL(fmt.Sprintf("tri://%s/%s?interface=%s&timeout=3s",
-		addr, constant.HealthCheckServiceInterface, constant.HealthCheckServiceInterface))
+	url, err := common.NewURL(fmt.Sprintf("tri://%s/test.TransportMetrics?interface=test.TransportMetrics&timeout=3s", addr))
 	require.NoError(t, err)
 	cm, err := newClientManager(url)
 	require.NoError(t, err)
@@ -122,27 +137,45 @@ func checkTransportCounts(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := cm.callHealthWatch(ctx, "")
+
+	// Background health watch opens the shared HTTP/2 connection without
+	// counting as an active stream on either side.
+	healthStream, err := cm.callHealthWatch(ctx, "")
 	require.NoError(t, err)
-	require.True(t, stream.Receive(&grpc_health_v1.HealthCheckResponse{}))
+	require.True(t, healthStream.Receive(&grpc_health_v1.HealthCheckResponse{}))
 
-	open := transportCounts{
+	healthOpen := transportCounts{
 		consumerConns:   base.consumerConns + 1,
-		consumerStreams: base.consumerStreams + 1,
+		consumerStreams: base.consumerStreams,
 		providerConns:   base.providerConns + 1,
-		providerStreams: base.providerStreams + 1,
+		providerStreams: base.providerStreams,
 	}
-	require.Eventually(t, func() bool { return readTransportCounts() == open }, 3*time.Second, 20*time.Millisecond, "want %+v now %+v", open, readTransportCounts())
+	require.Eventually(t, func() bool { return readTransportCounts() == healthOpen }, 3*time.Second, 20*time.Millisecond, "want %+v now %+v", healthOpen, readTransportCounts())
 
-	close(release)
-	for stream.Receive(&grpc_health_v1.HealthCheckResponse{}) {
+	// A business stream on the same connection is counted while open and
+	// drops back to zero once it finishes, even while health watch stays open.
+	bizStream, err := cm.triClient.CallServerStream(ctx, tri.NewRequest(&grpc_health_v1.HealthCheckRequest{}), "Watch")
+	require.NoError(t, err)
+	require.True(t, bizStream.Receive(&grpc_health_v1.HealthCheckResponse{}))
+
+	bizOpen := healthOpen
+	bizOpen.consumerStreams++
+	bizOpen.providerStreams++
+	require.Eventually(t, func() bool { return readTransportCounts() == bizOpen }, 3*time.Second, 20*time.Millisecond, "want %+v now %+v", bizOpen, readTransportCounts())
+
+	close(bizRelease)
+	for bizStream.Receive(&grpc_health_v1.HealthCheckResponse{}) {
 	}
-	require.NoError(t, stream.Close())
-	// The connection stays open for the next call; the streams end.
-	streamsDone := open
-	streamsDone.consumerStreams--
-	streamsDone.providerStreams--
-	require.Eventually(t, func() bool { return readTransportCounts() == streamsDone }, 3*time.Second, 20*time.Millisecond, "want %+v now %+v", streamsDone, readTransportCounts())
+	require.NoError(t, bizStream.Close())
+	require.Eventually(t, func() bool { return readTransportCounts() == healthOpen }, 3*time.Second, 20*time.Millisecond, "want %+v now %+v", healthOpen, readTransportCounts())
+
+	close(healthRelease)
+	for healthStream.Receive(&grpc_health_v1.HealthCheckResponse{}) {
+	}
+	require.NoError(t, healthStream.Close())
+	// Ending the health watch stream keeps the connection open and must not
+	// underflow the active stream gauges.
+	require.Eventually(t, func() bool { return readTransportCounts() == healthOpen }, 3*time.Second, 20*time.Millisecond, "want %+v now %+v", healthOpen, readTransportCounts())
 
 }
 
