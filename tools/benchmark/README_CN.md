@@ -255,8 +255,9 @@ Dubbo-Java 服务端始终回显。
 | `--mode` | unary / streaming |
 
 只要客户端声明接受 gzip（dubbo-go 客户端始终声明），Triple 就会对 512 B 及以上的响应做 gzip 压缩。
-因此 Dubbo-Go 服务端在 `--compression none` 时关闭响应压缩；`default` 和 `fastest` 保持 Triple 默认行为。
-请求始终不压缩。
+gRPC 和 Dubbo Java 服务端默认原样返回响应，业务显式开启后才压缩。
+为了同口径对比，Dubbo-Go 服务端在 `--compression none` 时关闭响应压缩；`default` 和 `fastest` 保持 Triple 默认行为。
+请求始终原样发送。
 
 ## 单独启动服务端
 
