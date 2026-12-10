@@ -34,12 +34,15 @@ import (
 type GrpcClient struct {
 	conn     *grpc.ClientConn
 	client   benchmark.BenchmarkServiceClient
-	payload  []byte
 	callMode string
 }
 
-func NewGrpcClient(addr string, callMode string, payload []byte) (*GrpcClient, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+func NewGrpcClient(addr string, callMode string) (*GrpcClient, error) {
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// Match the 16 MB message limit of the benchmark servers.
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16<<20), grpc.MaxCallSendMsgSize(16<<20)),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gRPC client: %v", err)
 	}
@@ -49,36 +52,34 @@ func NewGrpcClient(addr string, callMode string, payload []byte) (*GrpcClient, e
 	return &GrpcClient{
 		conn:     conn,
 		client:   client,
-		payload:  payload,
 		callMode: callMode,
 	}, nil
 }
 
-func (c *GrpcClient) Call(ctx context.Context) error {
+// Call sends payload and asks for respSize response bytes; zero asks the
+// server to echo the payload.
+func (c *GrpcClient) Call(ctx context.Context, payload []byte, respSize int32) error {
+	req := &benchmark.BenchmarkRequest{Payload: payload, ResponseSize: respSize}
 	switch c.callMode {
-	case "unary":
-		return c.unaryCall(ctx)
 	case "streaming":
-		return c.streamCall(ctx)
+		return c.streamCall(ctx, req)
 	default:
-		return c.unaryCall(ctx)
+		return c.unaryCall(ctx, req)
 	}
 }
 
-func (c *GrpcClient) unaryCall(ctx context.Context) error {
-	req := &benchmark.BenchmarkRequest{Payload: c.payload}
+func (c *GrpcClient) unaryCall(ctx context.Context, req *benchmark.BenchmarkRequest) error {
 	_, err := c.client.UnaryCall(ctx, req)
 	return err
 }
 
-func (c *GrpcClient) streamCall(ctx context.Context) error {
+func (c *GrpcClient) streamCall(ctx context.Context, req *benchmark.BenchmarkRequest) error {
 	stream, err := c.client.StreamCall(ctx)
 	if err != nil {
 		return err
 	}
 	defer stream.CloseSend()
 
-	req := &benchmark.BenchmarkRequest{Payload: c.payload}
 	if sendErr := stream.Send(req); sendErr != nil {
 		return sendErr
 	}
@@ -92,5 +93,5 @@ func (c *GrpcClient) Close() error {
 }
 
 func (c *GrpcClient) String() string {
-	return fmt.Sprintf("gRPC Client: callMode=%s, payloadSize=%d", c.callMode, len(c.payload))
+	return fmt.Sprintf("gRPC Client: callMode=%s", c.callMode)
 }

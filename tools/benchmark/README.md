@@ -6,7 +6,7 @@ Performance benchmark suite for comparing **Dubbo-Go / Dubbo-Java / gRPC** frame
 
 ## Environment Requirements
 
-- **Go**: 1.23+
+- **Go**: 1.25+
 - **Java**: 8+
 - **Maven**: 3.6+
 - **protoc**: 3.0+
@@ -28,14 +28,22 @@ tools/benchmark
 │   ├── clients/             # Client implementations
 │   │   ├── dubbo_client.go  # Dubbo-Go client
 │   │   └── grpc_client.go   # gRPC client
+│   ├── observe.go           # Per-window CPU readings and bottleneck verdict
+│   ├── profile.go           # CPU profile capture
+│   ├── result.go            # Result JSON
 │   ├── engine/              # Benchmark engine
-│   │   ├── engine.go        # Engine logic
-│   │   ├── statistics.go    # Statistics calculation
-│   │   └── metrics.go       # Metrics collection
+│   │   ├── engine.go        # Closed-loop engine
+│   │   ├── openloop.go      # Open-loop (fixed rate) engine
+│   │   ├── ramp.go          # Ramp rates and knee criteria
+│   │   └── statistics.go    # Statistics calculation
 │   ├── monitor/             # System monitor
 │   │   └── system_monitor.go # CPU/Memory monitor
 │   └── payload/             # Payload generator
+│       ├── dist.go          # Payload size distributions
 │       └── payload.go       # Random payload generator
+├── internal/
+│   ├── response/            # Response payloads of the servers
+│   └── rtstats/             # pprof and runtime stats endpoint
 ├── server/                  # Server demos
 │   ├── dubbo-go/            # Dubbo-Go server
 │   │   └── main.go
@@ -51,6 +59,7 @@ tools/benchmark
 ├── scripts/                 # Automation scripts
 │   ├── gen_code.sh          # Protobuf code generation
 │   ├── run_all.sh           # Run all benchmarks
+│   ├── run_ramp.sh          # Open-loop ramp with knee detection and profiles
 │   └── run_single.sh        # Run single benchmark
 ├── config.yaml              # Benchmark configuration
 ├── README.md                # English documentation
@@ -67,6 +76,10 @@ Test configuration is in `config.yaml`, including:
 - `call_modes`: Call modes
 - `concurrency_levels`: Concurrency levels
 - `benchmark`: Benchmark parameters (warmup time, test duration, timeout)
+
+The client reads the `benchmark` section when started with `--config config.yaml`;
+its values apply to `--warmup`, `--duration` and `--timeout` when those flags are
+not given. The matrix lists document the scenarios `run_all.sh` covers.
 
 ## Code Generation
 
@@ -90,7 +103,7 @@ This script generates:
 ./scripts/run_single.sh dubbo-go 1024 protobuf none 100 unary
 
 # Or run directly
-go run client/main.go \
+go run ./client \
   --framework dubbo-go \
   --payload 1024 \
   --serialization protobuf \
@@ -105,20 +118,149 @@ go run client/main.go \
 ./scripts/run_all.sh
 ```
 
+## Load Models
+
+`--load` selects how the client offers load:
+
+| Load | Behavior | Use it for |
+|------|----------|------------|
+| `closed` (default) | `--concurrency` workers each send the next call when the previous one returns | Comparing frameworks under identical conditions |
+| `open` | Calls arrive at `--rate` per second (`--arrival poisson` or `constant`), whatever the service's speed | Latency at a known traffic level |
+| `ramp` | Runs `open` at each rate of `--ramp` (`a,b,c` or `start:stop:step`) and finds the knee | Capacity and bottleneck analysis |
+
+In a closed loop a slower service also slows the load down, so queueing stays
+hidden. The open-loop engine keeps sending on schedule: `--max-inflight` workers
+take calls from a queue of the same size, and a call that finds the queue full is
+counted as dropped. Latency starts when a call is queued, so waiting for a busy
+worker counts. `dispatch_lag` reports how late the scheduler queued calls; its
+median grows when the client cannot keep up with the target rate, while a long
+tail alone is timer wake-up jitter (Go's Linux netpoller sleeps in whole
+milliseconds) or a client stall such as a GC pause. `qps` counts the successes
+completed inside the window, `offered_qps` the calls scheduled in it; with
+Poisson arrivals the latter differs from `target_qps` by sampling noise.
+Failed calls are left out of the latency percentiles and reported as
+`failure_latency_ms`. A step cut short by a signal is marked `interrupted` and
+left out of the knee search.
+
+Each window reads both processes: CPU cores used (from the OS, between the start
+and the end of the window), GOMAXPROCS, goroutines and the Go scheduler latency
+P99 (how long runnable goroutines waited for a CPU, at the bucket resolution of
+`runtime/metrics`; reported, not used by the verdict). Start the server with
+`--pprof 127.0.0.1:6060` and pass `--pid` and `--server-pprof` to the client to
+get the server side.
+
+## Finding the Bottleneck
+
+```bash
+# Server and client pinned to separate halves of the physical cores (Linux,
+# taskset); SMT siblings stay on the same side
+./scripts/run_ramp.sh dubbo-go 2000:40000:2000
+
+# Without taskset (macOS), cap the cores Go uses instead
+SERVER_PROCS=2 CLIENT_PROCS=2 ./scripts/run_ramp.sh dubbo-go 2000:40000:2000
+```
+
+A ramp step is saturated, meaning it no longer delivers its target rate, when
+any of these holds:
+
+| Criterion | Threshold |
+|-----------|-----------|
+| Achieved QPS | below 95% of the offered rate |
+| Error rate (failures + drops) | above 1% |
+| Dispatch lag P50 | above 1ms (the client cannot keep the schedule) |
+
+The capacity knee is the first saturated step that the next `--stop-after-knee`
+steps (default 1) confirm; a healthy step after it resets the search. The ramp
+stops once the knee is confirmed. With `--profile-dir`, the client then reruns
+the knee and the step before it and writes CPU profiles of both processes
+(`--profile-seconds` long).
+
+P99 grows with utilization long before throughput saturates, so latency is
+tracked separately: a step whose P99 exceeds 2x the first step's P99, and by at
+least 1ms, is marked `latency_degraded`, and the first such step is reported as
+`latency_knee`. It does not stop the ramp.
+
+Each step names its bottleneck:
+
+| Verdict | Condition |
+|---------|-----------|
+| `client` | Dispatch lag P50 above 1ms, or client CPU at 90% of its GOMAXPROCS |
+| `server` | Server CPU at 90% of its GOMAXPROCS |
+| `both` | Both of the above |
+| `host` | The two share the machine's CPUs (not pinned) and together use 90% of them |
+| `client` / `server` (reason starts with "probably") | No side at 90%, the busier one at 75% or more |
+| `neither` | Neither side is CPU bound: look for contention or blocking |
+
+For contention, start the server with `--mutex-profile-fraction 100
+--block-profile-rate 10000`; the profile reruns then also save its mutex and
+block profiles. Both cost CPU on every contended lock, so leave them off for
+capacity numbers.
+
+Compare the two profiles of the knee with `go tool pprof -top` or
+`go tool pprof -http=: <file>`; the step before the knee shows what grows.
+
+## Payload Distributions
+
+`--payload-dist` and `--response-dist` replace the fixed `--payload` with sizes
+drawn per call. Each takes a preset or `quantile:size` anchors, interpolated on a
+log scale:
+
+```bash
+--payload-dist google-rpc-2023 --response-dist google-rpc-2023
+--payload-dist 0:64,0.5:1024,0.99:65536,1:1048576
+```
+
+The servers return `response_size` bytes when a request sets it and echo the
+payload otherwise; the Dubbo-Java server always echoes.
+
+`google-rpc-2023` follows section 2.5 of "A Cloud-Scale Characterization of
+Remote Procedure Calls" (Seemakhupt et al., SOSP 2023), which measured RPCs in
+Google's fleet:
+
+| Quantile | Request | Response |
+|----------|---------|----------|
+| 0 | 64 B | 64 B |
+| 0.5 | 1530 B | 315 B |
+| 0.9 | 11.8 KB | 10 KB |
+| 0.99 | 196 KB | 563 KB |
+| 1 | 1 MiB (truncated) | 1 MiB (truncated) |
+
+The paper gives the medians per method and the tails over all RPCs; the preset
+uses them as one distribution, and draws request and response sizes
+independently.
+
 ## Command Line Parameters
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `--framework` | Test framework | dubbo-go |
 | `--payload` | Payload size (bytes) | 1024 |
+| `--payload-dist` | Request size distribution (preset or anchors) | - |
+| `--response-dist` | Response size distribution (preset or anchors) | echo |
 | `--serialization` | Serialization protocol | protobuf |
 | `--compression` | Compression strategy | none |
-| `--concurrency` | Concurrency level | 100 |
 | `--mode` | Call mode | unary |
-| `--duration` | Test duration | 60s |
-| `--warmup` | Warmup duration | 10s |
+| `--load` | Load model: closed / open / ramp | closed |
+| `--concurrency` | Concurrency level (closed) | 100 |
+| `--rate` | Target QPS (open) | 1000 |
+| `--ramp` | Ramp rates (ramp) | 1000:10000:1000 |
+| `--arrival` | Arrival process: poisson / constant | poisson |
+| `--max-inflight` | Open-loop workers | 1000 |
+| `--stop-after-knee` | Saturated steps that confirm the knee | 1 |
+| `--duration` | Test duration (per step for ramp) | 60s |
+| `--warmup` | Warmup duration (per step for ramp) | 10s |
+| `--timeout` | Timeout of one call | 30s |
 | `--addr` | Server address | Auto select |
 | `--pid` | Server PID (for system monitoring) | 0 |
+| `--server-pprof` | Server pprof address, for runtime stats and profiles | - |
+| `--server-cpus` | Server CPUs when `--server-pprof` is unavailable | 0 |
+| `--pprof` | Expose the client's pprof on this address | - |
+| `--profile-dir` | Write CPU profiles here | - |
+| `--profile-seconds` | Length of each CPU profile | 10s |
+| `--output` | Result directory | ./data |
+| `--name` | Result file base name | derived |
+| `--git-sha` | Commit being measured | $GITHUB_SHA |
+| `--config` | config.yaml for default durations | - |
 
 ### Parameter Values
 
@@ -129,16 +271,23 @@ go run client/main.go \
 | `--compression` | none / default / fastest |
 | `--mode` | unary / streaming |
 
+Triple gzips responses of 512 B or more whenever the client accepts gzip, which
+dubbo-go clients always do. The Dubbo-Go server therefore turns response
+compression off for `--compression none`; `default` and `fastest` keep the
+Triple default. Requests are sent uncompressed.
+
 ## Start Server Separately
 
 ```bash
-# Dubbo-Go Server
+# Dubbo-Go Server (--pprof exposes pprof and runtime stats)
 cd server/dubbo-go
-go run main.go --serialization protobuf --compression none --port 20000
+go run main.go --serialization protobuf --compression none --port 20000 --pprof 127.0.0.1:6060
 
 # gRPC Server
 cd server/grpc
-go run main.go --port 50051
+go run main.go --port 50051 --pprof 127.0.0.1:6061
+
+# Both servers take --mutex-profile-fraction and --block-profile-rate
 
 # Dubbo-Java Server
 cd server/dubbo-java
@@ -147,6 +296,9 @@ java -jar target/benchmark-dubbo-java.jar
 ```
 
 ## Benchmark Report
+
+These numbers predate the change that makes the Dubbo-Go server honor
+`--compression none`: Dubbo-Go responses of 512 B or more were gzipped in them.
 
 ### Test Environment
 
@@ -245,25 +397,35 @@ java -jar target/benchmark-dubbo-java.jar
 
 Test results are saved in `data/` directory with the naming format:
 ```
-{framework}_{payload}_{serialization}_{compression}_{concurrency}_{mode}.json
+{framework}_{payload}_{serialization}_{compression}_{concurrency | rate<N> | ramp}_{mode}.json
 ```
+`{payload}` is the size, the preset name, or `dist` for custom anchors.
 
-JSON structure:
+JSON structure (`schema_version` 1; a closed or open run fills `result`, a ramp
+fills `steps` and `knee`; `latency_ms` is null for a step without successes):
 ```json
 {
-  "framework": "dubbo-go",
-  "payload_size": 1024,
-  "serialization": "protobuf",
-  "compression": "none",
-  "concurrency": 100,
-  "call_mode": "unary",
-  "timestamp": "2026-07-23 15:00:00",
-  "qps": 21450.0,
-  "success_rate": 99.99,
-  "latency_p50_ms": 4.65,
-  "latency_p99_ms": 5.53,
-  "cpu_avg_percent": 45.2,
-  "memory_peak_mb": 128.5
+  "schema_version": 1,
+  "name": "dubbo-go_1024_protobuf_none_ramp_unary",
+  "timestamp": "2026-12-10T08:00:00Z",
+  "params": {"framework": "dubbo-go", "call_mode": "unary", "load": "ramp", "payload_size": 1024,
+             "ramp": [2000, 4000, 6000], "arrival": "poisson", "max_inflight": 1000,
+             "warmup": "3s", "duration": "15s", "timeout": "30s"},
+  "env": {"go_version": "go1.25.0", "goos": "linux", "goarch": "amd64", "cpu_model": "AMD EPYC 7763 64-Core Processor",
+          "host_cpus": 4, "num_cpu": 2, "gomaxprocs": 2, "git_sha": "...", "runner": "..."},
+  "steps": [{
+    "target_qps": 2000, "offered_qps": 1998.6, "qps": 1998.3, "window_seconds": 15,
+    "success": 29979, "failure": 0, "dropped": 0, "total": 29979, "success_rate": 100,
+    "latency_ms": {"min": 0.11, "avg": 0.3, "p50": 0.25, "p90": 0.4, "p95": 0.5, "p99": 0.9, "p999": 2.1, "max": 4.2},
+    "dispatch_lag_ms": {"p50": 0.02, "p99": 0.3, "max": 1.1},
+    "client": {"cpu_cores": 0.4, "cpu_util": 0.2, "gomaxprocs": 2, "sched_latency_p99_ms": 0.05, "goroutines": 1012, "rss_mb": 50},
+    "server": {"cpu_cores": 0.6, "cpu_util": 0.3, "gomaxprocs": 2, "sched_latency_p99_ms": 0.04, "goroutines": 30, "rss_mb": 60},
+    "bottleneck": {"bottleneck": "neither", "reason": "..."}
+  }],
+  "knee": {"found": true, "confirmed": true, "step": 5, "rate": 12000, "last_healthy_rate": 10000,
+           "last_healthy_qps": 9990, "reason": "...", "bottleneck": {"bottleneck": "server", "reason": "..."}},
+  "latency_knee": {"step": 2, "rate": 6000, "reason": "..."},
+  "profiles": [{"kind": "server-cpu", "rate": 12000, "path": "..._rate12000_server.cpu.pprof"}]
 }
 ```
 

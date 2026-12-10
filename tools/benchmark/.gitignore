@@ -1,0 +1,6 @@
+data/
+profiles/
+report/
+client/benchmark-client
+server/dubbo-go/benchmark-dubbo-go
+server/grpc/benchmark-grpc

@@ -25,6 +25,8 @@ option java_outer_classname = "BenchmarkProto";
 
 message BenchmarkRequest {
   bytes payload = 1;
+  // Size of the response payload in bytes. Zero echoes the request payload.
+  int32 response_size = 2;
 }
 
 message BenchmarkResponse {

@@ -6,7 +6,7 @@
 
 ## 环境依赖
 
-- **Go**: 1.23+
+- **Go**: 1.25+
 - **Java**: 8+
 - **Maven**: 3.6+
 - **protoc**: 3.0+
@@ -28,14 +28,22 @@ tools/benchmark
 │   ├── clients/             # 客户端实现
 │   │   ├── dubbo_client.go  # Dubbo-Go客户端
 │   │   └── grpc_client.go   # gRPC客户端
+│   ├── observe.go           # 窗口内 CPU 读数和瓶颈判定
+│   ├── profile.go           # CPU profile 采集
+│   ├── result.go            # 结果 JSON
 │   ├── engine/              # 压测引擎
-│   │   ├── engine.go        # 引擎主逻辑
-│   │   ├── statistics.go    # 统计计算
-│   │   └── metrics.go       # 指标收集
+│   │   ├── engine.go        # 闭环引擎
+│   │   ├── openloop.go      # 开环（固定速率）引擎
+│   │   ├── ramp.go          # 阶梯速率和拐点判定
+│   │   └── statistics.go    # 统计计算
 │   ├── monitor/             # 系统监控
 │   │   └── system_monitor.go # CPU/内存监控
 │   └── payload/             # 报文生成
+│       ├── dist.go          # 报文大小分布
 │       └── payload.go       # 随机报文生成器
+├── internal/
+│   ├── response/            # 服务端响应报文
+│   └── rtstats/             # pprof 和运行时指标接口
 ├── server/                  # 服务端Demo
 │   ├── dubbo-go/            # Dubbo-Go服务端
 │   │   └── main.go
@@ -51,6 +59,7 @@ tools/benchmark
 ├── scripts/                 # 自动化脚本
 │   ├── gen_code.sh          # Protobuf代码生成
 │   ├── run_all.sh           # 一键全量压测
+│   ├── run_ramp.sh          # 开环阶梯加压，定位拐点并采集 profile
 │   └── run_single.sh        # 单场景压测
 ├── config.yaml              # 压测配置
 ├── README.md                # 英文文档
@@ -67,6 +76,9 @@ tools/benchmark
 - `call_modes`: 调用模式
 - `concurrency_levels`: 并发数
 - `benchmark`: 压测参数（预热时间、测试时长、超时时间）
+
+客户端通过 `--config config.yaml` 读取 `benchmark` 段，作为 `--warmup`、`--duration`、
+`--timeout` 的默认值，命令行显式传入的参数优先。矩阵列表记录 `run_all.sh` 覆盖的场景。
 
 ## 代码生成
 
@@ -90,7 +102,7 @@ tools/benchmark
 ./scripts/run_single.sh dubbo-go 1024 protobuf none 100 unary
 
 # 或者直接运行客户端
-go run client/main.go \
+go run ./client \
   --framework dubbo-go \
   --payload 1024 \
   --serialization protobuf \
@@ -105,20 +117,133 @@ go run client/main.go \
 ./scripts/run_all.sh
 ```
 
+## 负载模型
+
+`--load` 选择客户端的发压方式：
+
+| 模型 | 行为 | 适用场景 |
+|------|------|----------|
+| `closed`（默认） | `--concurrency` 个 worker，每个在上一次调用返回后发下一次 | 相同条件下横向对比框架 |
+| `open` | 按 `--rate` 每秒到达（`--arrival poisson` 或 `constant`），与服务快慢解耦 | 已知流量下的延迟 |
+| `ramp` | 依次以 `--ramp` 中的每个速率（`a,b,c` 或 `start:stop:step`）运行 `open`，定位拐点 | 容量和瓶颈分析 |
+
+闭环模式下服务变慢，发压也随之变慢，排队被掩盖。开环引擎按计划持续发送：
+`--max-inflight` 个 worker 从同样大小的队列取调用，队列满时该调用记为 dropped。
+延迟从调用入队时刻开始计算，等待空闲 worker 的时间计入延迟。`dispatch_lag`（派发延迟）
+记录调度器相对计划时间的迟到程度：中位数上升说明客户端跟不上目标速率，
+仅尾部偏高则来自定时器唤醒抖动（Linux 上 Go 的 netpoller 以整毫秒休眠）或 GC 停顿等客户端停顿。
+`qps` 统计窗口内完成的成功调用，`offered_qps` 统计窗口内实际调度的调用，泊松到达时它与
+`target_qps` 之间相差抽样噪声。失败调用单独统计为 `failure_latency_ms`，分位延迟只覆盖成功调用。
+被信号打断的阶梯标记为 `interrupted`，拐点查找会跳过它。
+
+每个测量窗口读取两侧进程：CPU 核数（来自操作系统，窗口起止之间的差值）、
+GOMAXPROCS、goroutine 数和 Go 调度器延迟 P99（可运行 goroutine 等待 CPU 的时间，精度为
+`runtime/metrics` 的桶边界，仅作参考，瓶颈判定使用 CPU 和派发延迟）。
+服务端以 `--pprof 127.0.0.1:6060` 启动，客户端传入 `--pid` 和 `--server-pprof`
+即可得到服务端数据。
+
+## 瓶颈定位
+
+```bash
+# Linux 上用 taskset 按物理核把服务端和客户端分到两半，同一物理核的超线程留在同一侧
+./scripts/run_ramp.sh dubbo-go 2000:40000:2000
+
+# macOS 等缺少 taskset 的环境，改为限制 Go 使用的核数
+SERVER_PROCS=2 CLIENT_PROCS=2 ./scripts/run_ramp.sh dubbo-go 2000:40000:2000
+```
+
+满足任一条件，该阶梯视为饱和，即达不到目标速率：
+
+| 条件 | 阈值 |
+|------|------|
+| 实际 QPS | 低于实际调度速率的 95% |
+| 错误率（失败 + dropped） | 高于 1% |
+| 派发延迟 P50 | 高于 1ms（客户端跟不上计划） |
+
+容量拐点是第一个饱和且被随后 `--stop-after-knee` 档（默认 1）确认的阶梯；中间出现健康阶梯时重新寻找。
+拐点确认后阶梯结束。指定 `--profile-dir` 时，客户端随后以拐点和前一档的速率各重跑一次，
+写出两侧进程的 CPU profile（时长 `--profile-seconds`）。
+
+P99 随利用率上升，远早于吞吐饱和，因此延迟单独判定：P99 超过第一档 P99 的 2 倍且至少高出 1ms
+的阶梯标记为 `latency_degraded`，第一个这样的阶梯记为 `latency_knee`，阶梯继续运行。
+
+每一档给出瓶颈判定：
+
+| 判定 | 条件 |
+|------|------|
+| `client` | 派发延迟 P50 高于 1ms，或客户端 CPU 达到其 GOMAXPROCS 的 90% |
+| `server` | 服务端 CPU 达到其 GOMAXPROCS 的 90% |
+| `both` | 两者同时成立 |
+| `host` | 两侧共享整机 CPU（未绑核），合计用满 90% |
+| `client` / `server`（原因以 "probably" 开头） | 两侧都未到 90%，较忙的一侧达到 75% 以上 |
+| `neither` | 两侧 CPU 都有余量：查找锁竞争或阻塞 |
+
+排查锁竞争时，服务端以 `--mutex-profile-fraction 100 --block-profile-rate 10000` 启动，
+profile 重跑会同时保存服务端的 mutex 和 block profile。这两项在每次锁竞争时都有开销，
+测容量时保持关闭。
+
+用 `go tool pprof -top` 或 `go tool pprof -http=: <file>` 对比拐点的两份 profile，
+前一档的 profile 用来观察哪部分开销在增长。
+
+## 报文大小分布
+
+`--payload-dist` 和 `--response-dist` 以逐次抽样的大小代替固定的 `--payload`，
+取值为预设名或 `quantile:size` 锚点，锚点之间按对数插值：
+
+```bash
+--payload-dist google-rpc-2023 --response-dist google-rpc-2023
+--payload-dist 0:64,0.5:1024,0.99:65536,1:1048576
+```
+
+请求设置 `response_size` 时，服务端返回对应字节数，其余情况回显请求报文；
+Dubbo-Java 服务端始终回显。
+
+`google-rpc-2023` 取自《A Cloud-Scale Characterization of Remote Procedure Calls》
+（Seemakhupt 等，SOSP 2023）第 2.5 节对 Google 线上 RPC 的统计：
+
+| 分位 | 请求 | 响应 |
+|------|------|------|
+| 0 | 64 B | 64 B |
+| 0.5 | 1530 B | 315 B |
+| 0.9 | 11.8 KB | 10 KB |
+| 0.99 | 196 KB | 563 KB |
+| 1 | 1 MiB（截断） | 1 MiB（截断） |
+
+论文的中位数按方法统计，尾部分位按全部 RPC 统计，预设把它们合并为一个分布，
+请求和响应大小独立抽样。
+
 ## 命令行参数
 
 | 参数 | 说明 | 默认值 |
 |------|------|--------|
 | `--framework` | 测试框架 | dubbo-go |
 | `--payload` | 报文大小(字节) | 1024 |
+| `--payload-dist` | 请求大小分布（预设或锚点） | - |
+| `--response-dist` | 响应大小分布（预设或锚点） | 回显 |
 | `--serialization` | 序列化协议 | protobuf |
 | `--compression` | 压缩策略 | none |
-| `--concurrency` | 并发数 | 100 |
 | `--mode` | 调用模式 | unary |
-| `--duration` | 测试时长 | 60s |
-| `--warmup` | 预热时长 | 10s |
+| `--load` | 负载模型：closed / open / ramp | closed |
+| `--concurrency` | 并发数（closed） | 100 |
+| `--rate` | 目标 QPS（open） | 1000 |
+| `--ramp` | 阶梯速率（ramp） | 1000:10000:1000 |
+| `--arrival` | 到达过程：poisson / constant | poisson |
+| `--max-inflight` | 开环 worker 数 | 1000 |
+| `--stop-after-knee` | 确认拐点所需的后续饱和档数 | 1 |
+| `--duration` | 测试时长（ramp 为每档） | 60s |
+| `--warmup` | 预热时长（ramp 为每档） | 10s |
+| `--timeout` | 单次调用超时 | 30s |
 | `--addr` | 服务端地址 | 自动选择 |
 | `--pid` | 服务端PID(用于系统监控) | 0 |
+| `--server-pprof` | 服务端 pprof 地址，用于运行时指标和 profile | - |
+| `--server-cpus` | 缺少 `--server-pprof` 时服务端可用的 CPU 数 | 0 |
+| `--pprof` | 在该地址暴露客户端 pprof | - |
+| `--profile-dir` | CPU profile 输出目录 | - |
+| `--profile-seconds` | 每份 CPU profile 的时长 | 10s |
+| `--output` | 结果目录 | ./data |
+| `--name` | 结果文件名 | 按参数生成 |
+| `--git-sha` | 被测提交 | $GITHUB_SHA |
+| `--config` | 提供默认时长的 config.yaml | - |
 
 ### 参数取值范围
 
@@ -129,16 +254,22 @@ go run client/main.go \
 | `--compression` | none / default / fastest |
 | `--mode` | unary / streaming |
 
+只要客户端声明接受 gzip（dubbo-go 客户端始终声明），Triple 就会对 512 B 及以上的响应做 gzip 压缩。
+因此 Dubbo-Go 服务端在 `--compression none` 时关闭响应压缩；`default` 和 `fastest` 保持 Triple 默认行为。
+请求始终不压缩。
+
 ## 单独启动服务端
 
 ```bash
-# Dubbo-Go 服务端
+# Dubbo-Go 服务端（--pprof 暴露 pprof 和运行时指标）
 cd server/dubbo-go
-go run main.go --serialization protobuf --compression none --port 20000
+go run main.go --serialization protobuf --compression none --port 20000 --pprof 127.0.0.1:6060
 
 # gRPC 服务端
 cd server/grpc
-go run main.go --port 50051
+go run main.go --port 50051 --pprof 127.0.0.1:6061
+
+# 两个服务端都支持 --mutex-profile-fraction 和 --block-profile-rate
 
 # Dubbo-Java 服务端
 cd server/dubbo-java
@@ -147,6 +278,8 @@ java -jar target/benchmark-dubbo-java.jar
 ```
 
 ## 基准测试报告
+
+以下数据测于 Dubbo-Go 服务端支持 `--compression none` 之前，当时 Dubbo-Go 对 512 B 及以上的响应做了 gzip 压缩。
 
 ### 测试环境
 
@@ -245,25 +378,35 @@ java -jar target/benchmark-dubbo-java.jar
 
 测试结果保存在 `data/` 目录下，命名格式为：
 ```
-{framework}_{payload}_{serialization}_{compression}_{concurrency}_{mode}.json
+{framework}_{payload}_{serialization}_{compression}_{concurrency | rate<N> | ramp}_{mode}.json
 ```
+`{payload}` 为报文大小、预设名，或自定义锚点时的 `dist`。
 
-JSON 结构：
+JSON 结构（`schema_version` 1；closed 和 open 填写 `result`，ramp 填写 `steps` 和 `knee`；
+没有成功调用的阶梯 `latency_ms` 为 null）：
 ```json
 {
-  "framework": "dubbo-go",
-  "payload_size": 1024,
-  "serialization": "protobuf",
-  "compression": "none",
-  "concurrency": 100,
-  "call_mode": "unary",
-  "timestamp": "2026-07-23 15:00:00",
-  "qps": 21450.0,
-  "success_rate": 99.99,
-  "latency_p50_ms": 4.65,
-  "latency_p99_ms": 5.53,
-  "cpu_avg_percent": 45.2,
-  "memory_peak_mb": 128.5
+  "schema_version": 1,
+  "name": "dubbo-go_1024_protobuf_none_ramp_unary",
+  "timestamp": "2026-12-10T08:00:00Z",
+  "params": {"framework": "dubbo-go", "call_mode": "unary", "load": "ramp", "payload_size": 1024,
+             "ramp": [2000, 4000, 6000], "arrival": "poisson", "max_inflight": 1000,
+             "warmup": "3s", "duration": "15s", "timeout": "30s"},
+  "env": {"go_version": "go1.25.0", "goos": "linux", "goarch": "amd64", "cpu_model": "AMD EPYC 7763 64-Core Processor",
+          "host_cpus": 4, "num_cpu": 2, "gomaxprocs": 2, "git_sha": "...", "runner": "..."},
+  "steps": [{
+    "target_qps": 2000, "offered_qps": 1998.6, "qps": 1998.3, "window_seconds": 15,
+    "success": 29979, "failure": 0, "dropped": 0, "total": 29979, "success_rate": 100,
+    "latency_ms": {"min": 0.11, "avg": 0.3, "p50": 0.25, "p90": 0.4, "p95": 0.5, "p99": 0.9, "p999": 2.1, "max": 4.2},
+    "dispatch_lag_ms": {"p50": 0.02, "p99": 0.3, "max": 1.1},
+    "client": {"cpu_cores": 0.4, "cpu_util": 0.2, "gomaxprocs": 2, "sched_latency_p99_ms": 0.05, "goroutines": 1012, "rss_mb": 50},
+    "server": {"cpu_cores": 0.6, "cpu_util": 0.3, "gomaxprocs": 2, "sched_latency_p99_ms": 0.04, "goroutines": 30, "rss_mb": 60},
+    "bottleneck": {"bottleneck": "neither", "reason": "..."}
+  }],
+  "knee": {"found": true, "confirmed": true, "step": 5, "rate": 12000, "last_healthy_rate": 10000,
+           "last_healthy_qps": 9990, "reason": "...", "bottleneck": {"bottleneck": "server", "reason": "..."}},
+  "latency_knee": {"step": 2, "rate": 6000, "reason": "..."},
+  "profiles": [{"kind": "server-cpu", "rate": 12000, "path": "..._rate12000_server.cpu.pprof"}]
 }
 ```
 

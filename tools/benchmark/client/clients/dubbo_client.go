@@ -32,12 +32,11 @@ import (
 
 type DubboGoClient struct {
 	client      benchmark.TripleBenchmarkService
-	payload     []byte
 	callMode    string
 	compression string
 }
 
-func NewDubboGoClient(addr string, serialization, compression, callMode string, payload []byte) (*DubboGoClient, error) {
+func NewDubboGoClient(addr string, serialization, compression, callMode string) (*DubboGoClient, error) {
 	cli, err := client.NewClient(
 		client.WithClientNoCheck(),
 		client.WithClientSerialization(serialization),
@@ -61,37 +60,35 @@ func NewDubboGoClient(addr string, serialization, compression, callMode string, 
 
 	return &DubboGoClient{
 		client:      service,
-		payload:     payload,
 		callMode:    callMode,
 		compression: compression,
 	}, nil
 }
 
-func (c *DubboGoClient) Call(ctx context.Context) error {
+// Call sends payload and asks for respSize response bytes; zero asks the
+// server to echo the payload.
+func (c *DubboGoClient) Call(ctx context.Context, payload []byte, respSize int32) error {
+	req := &benchmark.BenchmarkRequest{Payload: payload, ResponseSize: respSize}
 	switch c.callMode {
-	case "unary":
-		return c.unaryCall(ctx)
 	case "streaming":
-		return c.streamCall(ctx)
+		return c.streamCall(ctx, req)
 	default:
-		return c.unaryCall(ctx)
+		return c.unaryCall(ctx, req)
 	}
 }
 
-func (c *DubboGoClient) unaryCall(ctx context.Context) error {
-	req := &benchmark.BenchmarkRequest{Payload: c.payload}
+func (c *DubboGoClient) unaryCall(ctx context.Context, req *benchmark.BenchmarkRequest) error {
 	_, err := c.client.UnaryCall(ctx, req)
 	return err
 }
 
-func (c *DubboGoClient) streamCall(ctx context.Context) error {
+func (c *DubboGoClient) streamCall(ctx context.Context, req *benchmark.BenchmarkRequest) error {
 	stream, err := c.client.StreamCall(ctx)
 	if err != nil {
 		return err
 	}
 	defer stream.Close()
 
-	req := &benchmark.BenchmarkRequest{Payload: c.payload}
 	if err := stream.Send(req); err != nil {
 		return err
 	}
@@ -108,5 +105,5 @@ func (c *DubboGoClient) Close() error {
 }
 
 func (c *DubboGoClient) String() string {
-	return fmt.Sprintf("Dubbo-Go Client: callMode=%s, compression=%s, payloadSize=%d", c.callMode, c.compression, len(c.payload))
+	return fmt.Sprintf("Dubbo-Go Client: callMode=%s, compression=%s", c.callMode, c.compression)
 }
