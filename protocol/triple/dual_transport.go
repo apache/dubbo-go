@@ -77,8 +77,9 @@ type originState struct {
 
 // dualTransport keeps HTTP/2 as the stable path and only uses HTTP/3 after discovery and probe.
 type dualTransport struct {
-	http2Transport http.RoundTripper
-	http3Transport http.RoundTripper
+	rawHTTP2Transport http.RoundTripper
+	http2Transport    http.RoundTripper
+	http3Transport    http.RoundTripper
 	// Cache for alternative services to avoid repeated lookups
 	altSvcCache *tri.AltSvcCache
 
@@ -121,12 +122,13 @@ func newDualTransport(
 	}
 
 	return &dualTransport{
-		http2Transport: transportstat.RoundTripper(http2Transport, &transportstat.ConsumerStreams),
-		http3Transport: http3Transport,
-		altSvcCache:    tri.NewAltSvcCache(),
-		probeTimeout:   defaultH3ProbeTimeout,
-		baseCooldown:   defaultH3BaseCooldown,
-		maxCooldown:    defaultH3MaxCooldown,
+		rawHTTP2Transport: http2Transport,
+		http2Transport:    transportstat.RoundTripper(http2Transport, &transportstat.ConsumerStreams),
+		http3Transport:    http3Transport,
+		altSvcCache:       tri.NewAltSvcCache(),
+		probeTimeout:      defaultH3ProbeTimeout,
+		baseCooldown:      defaultH3BaseCooldown,
+		maxCooldown:       defaultH3MaxCooldown,
 	}, nil
 }
 

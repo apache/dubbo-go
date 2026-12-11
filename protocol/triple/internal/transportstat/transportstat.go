@@ -30,6 +30,34 @@ import (
 	"sync/atomic"
 )
 
+type gaugeKey struct{}
+
+// WithGauge binds gauge to ctx so long-lived handlers served under a counted
+// transport can temporarily exclude themselves via PauseRequest without adding
+// per-request overhead to Handler. Bind it once in http.Server.BaseContext.
+func WithGauge(ctx context.Context, gauge *Gauge) context.Context {
+	if ctx == nil || gauge == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, gaugeKey{}, gauge)
+}
+
+// PauseRequest subtracts 1 from the gauge bound to ctx via WithGauge and
+// returns a restore function that adds 1 back once. Outside a bound server
+// request it returns a no-op so uncounted transports never underflow.
+func PauseRequest(ctx context.Context) func() {
+	if ctx == nil {
+		return func() {}
+	}
+	gauge, ok := ctx.Value(gaugeKey{}).(*Gauge)
+	if !ok || gauge == nil {
+		return func() {}
+	}
+	gauge.n.Add(-1)
+	var once sync.Once
+	return func() { once.Do(func() { gauge.n.Add(1) }) }
+}
+
 // Gauge is a live count read by the metrics collector.
 type Gauge struct {
 	n atomic.Int64

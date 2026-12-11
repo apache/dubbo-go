@@ -90,6 +90,34 @@ func TestHandlerCountsServingRequests(t *testing.T) {
 	assert.EqualValues(t, 0, g.Value())
 }
 
+func TestPauseRequestRestoresOnce(t *testing.T) {
+	// Outside a bound context, PauseRequest is a no-op and never underflows.
+	var g Gauge
+	restoreNoop := PauseRequest(context.Background())
+	assert.Equal(t, int64(0), g.Value())
+	restoreNoop()
+	assert.Equal(t, int64(0), g.Value())
+
+	var before, paused, restored, restoredAgain int64
+	h := Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		before = g.Value()
+		restore := PauseRequest(r.Context())
+		paused = g.Value()
+		restore()
+		restored = g.Value()
+		restore()
+		restoredAgain = g.Value()
+	}), &g)
+
+	req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(WithGauge(context.Background(), &g))
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	assert.Equal(t, int64(1), before)
+	assert.Equal(t, int64(0), paused)
+	assert.Equal(t, int64(1), restored)
+	assert.Equal(t, int64(1), restoredAgain)
+	assert.Equal(t, int64(0), g.Value())
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
