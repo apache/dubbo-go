@@ -15,108 +15,391 @@
  * limitations under the License.
  */
 
-// Package etcdv3 contains tests for etcdv3 registry components.
 package etcdv3
 
-/*
 import (
-	"reflect"
-	"sync"
+	"net"
+	"path"
 	"testing"
+	"time"
 )
 
 import (
-	"github.com/agiledragon/gomonkey"
-
-	gxetcd "github.com/dubbogo/gost/database/kv/etcd/v3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 import (
+	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/registry"
 	"dubbo.apache.org/dubbo-go/v3/remoting"
 	"dubbo.apache.org/dubbo-go/v3/remoting/etcdv3"
 )
 
-type fields struct {
-	BaseRegistry   registry.BaseRegistry
-	cltLock        sync.Mutex
-	client         *gxetcd.Client
-	listenerLock   sync.RWMutex
-	listener       *etcdv3.EventListener
-	dataListener   *dataListener
-	configListener *configurationListener
-}
-type args struct {
-	root      string
-	node      string
-	eventType remoting.Event
+func newTestEtcdV3Registry(t *testing.T) *etcdV3Registry {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:2379", 200*time.Millisecond)
+	if err != nil {
+		t.Skipf("etcd server is not available on 127.0.0.1:2379: %v", err)
+	}
+	_ = conn.Close()
+
+	url, _ := common.NewURL("dubbo://127.0.0.1:2379")
+	reg, err := newETCDV3Registry(url)
+	require.NoError(t, err)
+	r := reg.(*etcdV3Registry)
+	t.Cleanup(func() { r.Destroy() })
+	return r
 }
 
-func newEtcdV3Registry(f fields) *etcdV3Registry {
+func newInMemoryEtcdV3Registry() *etcdV3Registry {
 	return &etcdV3Registry{
-		client:         f.client,
-		listener:       f.listener,
-		dataListener:   f.dataListener,
-		configListener: f.configListener,
+		listener:     etcdv3.NewEventListener(nil),
+		dataListener: NewRegistryDataListener(),
 	}
 }
 
-func Test_etcdV3Registry_DoRegister(t *testing.T) {
-	var client *gxetcd.Client
-	patches := gomonkey.NewPatches()
-	patches = patches.ApplyMethod(reflect.TypeOf(client), "RegisterTemp", func(_ *gxetcd.Client, k, v string) error {
-		return nil
-	})
-	defer patches.Reset()
+// ---------- DoRegister tests ----------
 
-	tests := []struct {
-		name    string
-		fields  fields
-		args    args
-		wantErr bool
-	}{
-		{
-			name: "test",
-			fields: fields{
-				client: client,
-			},
-			args: args{
-				root: "/dubbo",
-				node: "/go",
-			},
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := newEtcdV3Registry(tt.fields)
-			if err := r.DoRegister(tt.args.root, tt.args.node); (err != nil) != tt.wantErr {
-				t.Errorf("DoRegister() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
+func TestDoRegister(t *testing.T) {
+	r := newTestEtcdV3Registry(t)
+
+	root := "/dubbo/com.example.Service/providers"
+	node := "dubbo%3A%2F%2F127.0.0.1%3A20000%2Fcom.example.Service%3Finterface%3Dcom.example.Service"
+	key := path.Join(root, node)
+	defer r.client.Delete(key)
+
+	err := r.DoRegister(root, node)
+	require.NoError(t, err)
+
+	// Verify the key was created in etcd with a lease
+	val, err := r.client.Get(key)
+	require.NoError(t, err)
+	assert.Empty(t, val)
+}
+
+// ---------- DoUnregister tests ----------
+
+func TestDoUnregister(t *testing.T) {
+	r := newTestEtcdV3Registry(t)
+
+	root := "/dubbo/com.example.Service/providers"
+	node := "test-node"
+	key := path.Join(root, node)
+
+	// Pre-create the key via the etcd client
+	err := r.client.Put(key, "")
+	require.NoError(t, err)
+
+	// Verify it exists first
+	_, err = r.client.Get(key)
+	require.NoError(t, err)
+
+	err = r.DoUnregister(root, node)
+	require.NoError(t, err)
+
+	// Verify the key was deleted from etcd (Get now returns error)
+	_, err = r.client.Get(key)
+	require.Error(t, err)
+}
+
+func TestDoUnregisterNilClient(t *testing.T) {
+	r := &etcdV3Registry{}
+	err := r.DoUnregister("/dubbo/com.example.Service/providers", "test-node")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "etcd client is not valid")
+}
+
+// ---------- DoSubscribe tests ----------
+
+func TestDoSubscribe(t *testing.T) {
+	r := newTestEtcdV3Registry(t)
+
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+
+	// Put a provider key before subscribing so ListenServiceEvent's initial
+	// GetChildren finds it and fires a DataChange event.
+	providerKey := "/dubbo/com.example.Service/providers/dubbo%3A%2F%2F127.0.0.1%3A20000%2Fcom.example.Service%3Finterface%3Dcom.example.Service"
+	err := r.client.Put(providerKey, "")
+	require.NoError(t, err)
+	defer r.client.Delete(providerKey)
+
+	listener, err := r.DoSubscribe(conf)
+	require.NoError(t, err)
+	require.NotNil(t, listener)
+
+	// The GetChildren call inside ListenServiceEvent should fire DataChange
+	// for the existing provider key, which propagates to listener.Next().
+	done := make(chan struct{})
+	var se *registry.ServiceEvent
+	go func() {
+		se, err = listener.Next()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		require.NoError(t, err)
+		assert.NotNil(t, se)
+		assert.Equal(t, remoting.EventTypeAdd, se.Action)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for subscribe event")
 	}
 }
 
-func Test_etcdV3Registry_DoUnregister(t *testing.T) {
-	tests := []struct {
-		name    string
-		fields  fields
-		args    args
-		wantErr bool
-	}{
-		{
-			name:    "test",
-			wantErr: true,
-		},
+func TestDoSubscribeReusesExistingListener(t *testing.T) {
+	r := newTestEtcdV3Registry(t)
+
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+
+	providerKey := "/dubbo/com.example.Service/providers/dubbo%3A%2F%2F127.0.0.1%3A20000%2Fcom.example.Service%3Finterface%3Dcom.example.Service"
+	err := r.client.Put(providerKey, "")
+	require.NoError(t, err)
+	defer r.client.Delete(providerKey)
+
+	listener1, err := r.DoSubscribe(conf)
+	require.NoError(t, err)
+
+	// Consume the initial GetChildren event
+	done := make(chan struct{})
+	go func() {
+		listener1.Next()
+		close(done)
+	}()
+	<-done
+
+	// Second subscribe should return the same listener
+	listener2, err := r.DoSubscribe(conf)
+	require.NoError(t, err)
+	assert.Equal(t, listener1, listener2)
+}
+
+func TestDoSubscribeExistingListenerClosed(t *testing.T) {
+	r := newInMemoryEtcdV3Registry()
+
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	cl := NewConfigurationListener(r, conf)
+	cl.Close()
+	r.dataListener.SubscribeURL(conf, cl)
+
+	_, err := r.DoSubscribe(conf)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "configListener already been closed")
+	r.WaitGroup().Wait()
+}
+
+func TestDoSubscribeErrorDoesNotLeakWaitGroup(t *testing.T) {
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+
+	// Case 1: listener and client are nil
+	r1 := &etcdV3Registry{dataListener: NewRegistryDataListener()}
+	_, err := r1.DoSubscribe(conf)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "etcd client broken")
+	r1.WaitGroup().Wait()
+
+	// Case 2: dataListener is already closed
+	r2 := &etcdV3Registry{dataListener: NewRegistryDataListener()}
+	r2.dataListener.Close()
+	_, err = r2.DoSubscribe(conf)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "dataListener already been closed")
+	r2.WaitGroup().Wait()
+}
+
+// ---------- DoUnsubscribe tests ----------
+
+func TestDoUnsubscribe(t *testing.T) {
+	r := newTestEtcdV3Registry(t)
+
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+
+	providerKey := "/dubbo/com.example.Service/providers/dubbo%3A%2F%2F127.0.0.1%3A20000%2Fcom.example.Service%3Finterface%3Dcom.example.Service"
+	err := r.client.Put(providerKey, "")
+	require.NoError(t, err)
+	defer r.client.Delete(providerKey)
+
+	_, err = r.DoSubscribe(conf)
+	require.NoError(t, err)
+
+	cl, err := r.DoUnsubscribe(conf)
+	require.NoError(t, err)
+	assert.NotNil(t, cl)
+	assert.True(t, cl.(*configurationListener).isClosed.Load())
+
+	// Verify removed from dataListener
+	assert.NotContains(t, r.dataListener.subscribed, conf.ServiceKey())
+}
+
+func TestDoUnsubscribeAndResubscribe(t *testing.T) {
+	r := newTestEtcdV3Registry(t)
+
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.ResubService?interface=com.example.ResubService")
+	providerKey := "/dubbo/com.example.ResubService/providers/dubbo%3A%2F%2F127.0.0.1%3A20000%2Fcom.example.ResubService%3Finterface%3Dcom.example.ResubService"
+	err := r.client.Put(providerKey, "")
+	require.NoError(t, err)
+	defer r.client.Delete(providerKey)
+
+	// First subscribe
+	l1, err := r.DoSubscribe(conf)
+	require.NoError(t, err)
+	done1 := make(chan struct{})
+	var se1 *registry.ServiceEvent
+	var err1 error
+	go func() {
+		se1, err1 = l1.Next()
+		close(done1)
+	}()
+	select {
+	case <-done1:
+		require.NoError(t, err1)
+		require.NotNil(t, se1)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for initial subscribe event")
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := newEtcdV3Registry(tt.fields)
-			if err := r.DoUnregister(tt.args.root, tt.args.node); (err != nil) != tt.wantErr {
-				t.Errorf("DoUnregister() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
+
+	// Unsubscribe
+	_, err = r.DoUnsubscribe(conf)
+	require.NoError(t, err)
+
+	// Re-subscribe should trigger GetChildren again and receive the existing provider
+	l2, err := r.DoSubscribe(conf)
+	require.NoError(t, err)
+	assert.NotEqual(t, l1, l2)
+
+	done2 := make(chan struct{})
+	var se2 *registry.ServiceEvent
+	var err2 error
+	go func() {
+		se2, err2 = l2.Next()
+		close(done2)
+	}()
+	select {
+	case <-done2:
+		require.NoError(t, err2)
+		assert.NotNil(t, se2)
+		assert.Equal(t, remoting.EventTypeAdd, se2.Action)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for re-subscribe event")
 	}
 }
 
-*/
+func TestDoUnsubscribeNilEventListener(t *testing.T) {
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	r := &etcdV3Registry{dataListener: NewRegistryDataListener()}
+	cl := NewConfigurationListener(r, conf)
+	r.dataListener.SubscribeURL(conf, cl)
+
+	_, err := r.DoUnsubscribe(conf)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "etcd event listener is null")
+	// Should not have closed or removed the subscribed listener when failing pre-check
+	assert.False(t, cl.isClosed.Load())
+	assert.Contains(t, r.dataListener.subscribed, conf.ServiceKey())
+
+	cl.Close()
+	r.WaitGroup().Wait()
+}
+
+func TestDoUnsubscribeNotSubscribed(t *testing.T) {
+	r := newInMemoryEtcdV3Registry()
+
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+
+	listener, err := r.DoUnsubscribe(conf)
+	require.NoError(t, err)
+	assert.Nil(t, listener)
+}
+
+func TestDoUnsubscribeAlreadyClosed(t *testing.T) {
+	r := newInMemoryEtcdV3Registry()
+
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	cl := NewConfigurationListener(r, conf)
+	r.dataListener.SubscribeURL(conf, cl)
+	cl.Close()
+
+	// Unsubscribe should error because the existing listener is already closed
+	_, err := r.DoUnsubscribe(conf)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "configListener for service com.example.Service has already been closed")
+	r.WaitGroup().Wait()
+}
+
+// ---------- InitListeners tests ----------
+
+func TestInitListeners(t *testing.T) {
+	r := &etcdV3Registry{}
+	r.InitListeners()
+
+	assert.NotNil(t, r.listener)
+	assert.NotNil(t, r.dataListener)
+	assert.NotNil(t, r.dataListener.subscribed)
+}
+
+func TestInitListenersRecoversSubscriptions(t *testing.T) {
+	r := newTestEtcdV3Registry(t)
+
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.RecoverService?interface=com.example.RecoverService")
+	providerKey := "/dubbo/com.example.RecoverService/providers/dubbo%3A%2F%2F127.0.0.1%3A20000%2Fcom.example.RecoverService%3Finterface%3Dcom.example.RecoverService"
+	err := r.client.Put(providerKey, "")
+	require.NoError(t, err)
+	defer r.client.Delete(providerKey)
+
+	oldListener, err := r.DoSubscribe(conf)
+	require.NoError(t, err)
+	oldCL := oldListener.(*configurationListener)
+
+	// Simulate reconnect callback calling InitListeners
+	r.InitListeners()
+
+	// Old listener must be closed
+	assert.True(t, oldCL.isClosed.Load())
+
+	// Subscription must be recovered on the new dataListener
+	newListener, err := r.DoSubscribe(conf)
+	require.NoError(t, err)
+	assert.NotEqual(t, oldListener, newListener)
+
+	done := make(chan struct{})
+	var se *registry.ServiceEvent
+	var nextErr error
+	go func() {
+		se, nextErr = newListener.Next()
+		close(done)
+	}()
+	select {
+	case <-done:
+		require.NoError(t, nextErr)
+		assert.NotNil(t, se)
+		assert.Equal(t, remoting.EventTypeAdd, se.Action)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for recovered subscription event")
+	}
+}
+
+// ---------- CloseListener tests ----------
+
+func TestCloseListener(t *testing.T) {
+	r := newInMemoryEtcdV3Registry()
+
+	url, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	cl := NewConfigurationListener(r, url)
+	r.dataListener.SubscribeURL(url, cl)
+
+	r.CloseListener()
+	assert.True(t, cl.isClosed.Load())
+	r.WaitGroup().Wait()
+}
+
+func TestCloseListenerNil(t *testing.T) {
+	r := &etcdV3Registry{}
+	// dataListener is nil, should not panic
+	r.CloseListener()
+}
+
+// ---------- Registry interface conformance ----------
+
+func TestRegistryInterface(t *testing.T) {
+	var _ registry.Registry = (*etcdV3Registry)(nil)
+}

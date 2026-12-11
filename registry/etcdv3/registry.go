@@ -39,7 +39,8 @@ import (
 )
 
 const (
-	Name = "etcdv3"
+	Name                 = "etcdv3"
+	providerPathTemplate = "/dubbo/%s/" + constant.DefaultCategory
 )
 
 func init() {
@@ -48,12 +49,11 @@ func init() {
 
 type etcdV3Registry struct {
 	registry.BaseRegistry
-	cltLock        sync.Mutex
-	client         *gxetcd.Client
-	listenerLock   sync.RWMutex
-	listener       *etcdv3.EventListener
-	dataListener   *dataListener
-	configListener *configurationListener
+	cltLock      sync.Mutex
+	client       *gxetcd.Client
+	listenerLock sync.RWMutex
+	listener     *etcdv3.EventListener
+	dataListener *dataListener
 }
 
 // Client gets the etcdv3 client
@@ -95,11 +95,59 @@ func newETCDV3Registry(url *common.URL) (registry.Registry, error) {
 	return r, nil
 }
 
-// InitListeners init listeners of etcd registry center
+// InitListeners init listeners of etcd registry center and recover active subscriptions on reconnect
 func (r *etcdV3Registry) InitListeners() {
-	r.listener = etcdv3.NewEventListener(r.client)
-	r.configListener = NewConfigurationListener(r)
-	r.dataListener = NewRegistryDataListener(r.configListener)
+	r.cltLock.Lock()
+	client := r.client
+	r.cltLock.Unlock()
+
+	newEventListener := etcdv3.NewEventListener(client)
+	newDataListener := NewRegistryDataListener()
+
+	r.listenerLock.Lock()
+	oldEventListener := r.listener
+	oldDataListener := r.dataListener
+	r.listener = newEventListener
+	r.dataListener = newDataListener
+	r.listenerLock.Unlock()
+
+	if oldDataListener == nil {
+		return
+	}
+
+	recovered := closeOldDataListener(oldDataListener)
+	if len(recovered) == 0 {
+		return
+	}
+
+	newDataListener.mutex.Lock()
+	defer newDataListener.mutex.Unlock()
+	for _, subURL := range recovered {
+		servicePath := fmt.Sprintf(providerPathTemplate, subURL.Service())
+		if oldEventListener != nil {
+			oldEventListener.StopListenServiceEvent(servicePath)
+		}
+		newDataListener.SubscribeURL(subURL, NewConfigurationListener(r, subURL))
+		go newEventListener.ListenServiceEvent(servicePath, newDataListener)
+	}
+}
+
+func closeOldDataListener(oldDataListener *dataListener) []*common.URL {
+	oldDataListener.mutex.Lock()
+	defer oldDataListener.mutex.Unlock()
+	oldDataListener.closed = true
+	recovered := make([]*common.URL, 0, len(oldDataListener.subscribed))
+	for _, oldListener := range oldDataListener.subscribed {
+		cl, ok := oldListener.(*configurationListener)
+		if !ok {
+			continue
+		}
+		cl.Close()
+		if cl.subscribeURL != nil {
+			recovered = append(recovered, cl.subscribeURL)
+		}
+	}
+	return recovered
 }
 
 // DoRegister actually do the register job in the registry center of etcd
@@ -108,9 +156,14 @@ func (r *etcdV3Registry) DoRegister(root string, node string) error {
 	return r.client.RegisterTemp(path.Join(root, node), "")
 }
 
-// DoUnregister is not supported in etcdV3Registry.
+// DoUnregister actually unregister the node from the registry center of etcd.
 func (r *etcdV3Registry) DoUnregister(root string, node string) error {
-	return errors.New("DoUnregister is not support in etcdV3Registry")
+	r.cltLock.Lock()
+	defer r.cltLock.Unlock()
+	if r.client == nil || !r.client.Valid() {
+		return errors.New("etcd client is not valid")
+	}
+	return r.client.Delete(path.Join(root, node))
 }
 
 // CloseAndNilClient closes listeners and clear client
@@ -121,8 +174,11 @@ func (r *etcdV3Registry) CloseAndNilClient() {
 
 // CloseListener closes listeners
 func (r *etcdV3Registry) CloseListener() {
-	if r.configListener != nil {
-		r.configListener.Close()
+	r.listenerLock.RLock()
+	dataListener := r.dataListener
+	r.listenerLock.RUnlock()
+	if dataListener != nil {
+		dataListener.Close()
 	}
 }
 
@@ -140,11 +196,41 @@ func (r *etcdV3Registry) CreatePath(k string) error {
 }
 
 // DoSubscribe actually subscribe the provider URL
-func (r *etcdV3Registry) DoSubscribe(svc *common.URL) (registry.Listener, error) {
+func (r *etcdV3Registry) DoSubscribe(conf *common.URL) (registry.Listener, error) {
+	return r.getListener(conf)
+}
+
+func (r *etcdV3Registry) DoUnsubscribe(conf *common.URL) (registry.Listener, error) {
+	return r.getCloseListener(conf)
+}
+
+func (r *etcdV3Registry) getListener(conf *common.URL) (*configurationListener, error) {
 	r.listenerLock.RLock()
-	configListener := r.configListener
+	dataListener := r.dataListener
+	eventListener := r.listener
 	r.listenerLock.RUnlock()
-	if r.listener == nil {
+
+	if dataListener == nil {
+		return nil, errors.New("etcd data listener is null")
+	}
+
+	dataListener.mutex.Lock()
+	defer dataListener.mutex.Unlock()
+
+	if dataListener.closed {
+		return nil, errors.New("dataListener already been closed")
+	}
+
+	if existing := dataListener.subscribed[conf.ServiceKey()]; existing != nil {
+		if etcdListener, ok := existing.(*configurationListener); ok && etcdListener != nil {
+			if etcdListener.isClosed.Load() {
+				return nil, errors.New("configListener already been closed")
+			}
+			return etcdListener, nil
+		}
+	}
+
+	if eventListener == nil {
 		r.cltLock.Lock()
 		client := r.client
 		r.cltLock.Unlock()
@@ -152,19 +238,62 @@ func (r *etcdV3Registry) DoSubscribe(svc *common.URL) (registry.Listener, error)
 			return nil, errors.New("etcd client broken")
 		}
 		r.listenerLock.Lock()
-		r.listener = etcdv3.NewEventListener(r.client) // new client & listener
+		if r.listener == nil {
+			r.listener = etcdv3.NewEventListener(client)
+		}
+		eventListener = r.listener
 		r.listenerLock.Unlock()
 	}
 
-	// register the svc to dataListener
-	r.dataListener.AddInterestedURL(svc)
-	go r.listener.ListenServiceEvent(fmt.Sprintf("/dubbo/%s/"+constant.DefaultCategory, svc.Service()), r.dataListener)
+	etcdListener := NewConfigurationListener(r, conf)
+	dataListener.SubscribeURL(conf, etcdListener)
+	go eventListener.ListenServiceEvent(
+		fmt.Sprintf(providerPathTemplate, conf.Service()),
+		dataListener,
+	)
 
-	return configListener, nil
+	return etcdListener, nil
 }
 
-func (r *etcdV3Registry) DoUnsubscribe(conf *common.URL) (registry.Listener, error) {
-	return nil, errors.New("DoUnsubscribe is not support in etcdV3Registry")
+func (r *etcdV3Registry) getCloseListener(conf *common.URL) (*configurationListener, error) {
+	r.listenerLock.RLock()
+	dataListener := r.dataListener
+	eventListener := r.listener
+	r.listenerLock.RUnlock()
+
+	if eventListener == nil {
+		return nil, errors.New("etcd event listener is null, can not close")
+	}
+	if dataListener == nil {
+		return nil, errors.New("etcd data listener is null, can not close")
+	}
+
+	var etcdListener *configurationListener
+	dataListener.mutex.Lock()
+	configListener := dataListener.subscribed[conf.ServiceKey()]
+	if configListener != nil {
+		etcdListener, _ = configListener.(*configurationListener)
+		if etcdListener != nil && etcdListener.isClosed.Load() {
+			dataListener.mutex.Unlock()
+			return nil, fmt.Errorf("configListener for service %s has already been closed", conf.ServiceKey())
+		}
+	}
+
+	if configListener = dataListener.UnSubscribeURL(conf); configListener != nil {
+		if v, ok := configListener.(*configurationListener); ok && v != nil {
+			etcdListener = v
+		}
+	}
+	shouldStopWatch := !dataListener.hasService(conf.Service())
+	dataListener.mutex.Unlock()
+
+	if shouldStopWatch {
+		eventListener.StopListenServiceEvent(
+			fmt.Sprintf(providerPathTemplate, conf.Service()),
+		)
+	}
+
+	return etcdListener, nil
 }
 
 // LoadSubscribeInstances load subscribe instance
