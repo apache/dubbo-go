@@ -18,6 +18,7 @@
 package rpc
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -46,11 +47,49 @@ func buildLabels(url *common.URL, invocation base.Invocation) map[string]string 
 		constant.TagHostname:           common.GetLocalHostName(),
 		constant.TagIp:                 common.GetLocalIp(),
 		constant.TagInterface:          url.Service(),
-		constant.TagMethod:             invocation.MethodName(),
+		constant.TagMethod:             methodLabel(url, invocation),
 		constant.TagGroup:              url.Group(),
 		constant.TagVersion:            url.GetParam(constant.VersionKey, ""),
 		constant.TagProtocol:           metricProtocol(url),
 	}
+}
+
+// unknownMethodLabel is the method label of a provider call whose method the
+// service does not export. The method name in a Dubbo request is not bounded by
+// code, so it must not become a label value: every distinct name would create
+// new series for the life of the process (issue #3947).
+const unknownMethodLabel = "unknown"
+
+// methodLabel returns the method label of invocation. On the consumer, the
+// method name comes from the application's own code, so it is used as is. On
+// the provider, a non-generic method name comes from the request, so it is
+// kept only when the service exports it and replaced with a fixed value
+// otherwise. A generic call is labeled $invoke until the invoked method's
+// export check in #3937 lands; that value is also fixed.
+func methodLabel(url *common.URL, invocation base.Invocation) string {
+	method := invocation.MethodName()
+	if isConsumer(url) || invocation.IsGenericInvocation() {
+		return method
+	}
+	providerURL := url
+	if (url.Protocol == constant.RegistryProtocol || url.Protocol == constant.ServiceRegistryProtocol) && url.SubURL != nil {
+		providerURL = url.SubURL
+	}
+	if !isProvider(providerURL) {
+		// Neither side: the caller is not a framework-managed RPC invocation
+		// (the RPC recorder ignores it), so keep the legacy label.
+		return method
+	}
+	if len(providerURL.Methods) == 0 {
+		// The framework's server export always publishes its method list, so
+		// this is a custom invoker. Keep its label instead of collapsing every
+		// method to one value.
+		return method
+	}
+	if slices.Contains(providerURL.Methods, method) {
+		return method
+	}
+	return unknownMethodLabel
 }
 
 // metricProtocol returns the RPC protocol (e.g. "dubbo", "tri") of url. A
