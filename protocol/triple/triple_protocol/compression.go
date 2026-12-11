@@ -81,7 +81,13 @@ func newCompressionPool(
 			New: func() any { return newDecompressor() },
 		},
 		compressors: sync.Pool{
-			New: func() any { return newCompressor() },
+			New: func() any {
+				compressor := newCompressor()
+				if compressor == nil {
+					return nil
+				}
+				return &pooledCompressor{compressor: compressor}
+			},
 		},
 	}
 }
@@ -115,15 +121,15 @@ func (c *compressionPool) Decompress(dst *bytes.Buffer, src *bytes.Buffer, readM
 }
 
 func (c *compressionPool) Compress(dst *bytes.Buffer, src *bytes.Buffer) *Error {
-	compressor, err := c.getCompressor(dst)
+	pooled, err := c.getCompressor(dst)
 	if err != nil {
 		return errorf(CodeUnknown, "get compressor: %w", rpcerror.Mark(err, rpcerror.Codec))
 	}
-	if _, err := io.Copy(compressor, src); err != nil {
-		_ = c.putCompressor(compressor)
+	if _, err := io.Copy(pooled.compressor, src); err != nil {
+		_ = c.putCompressor(pooled)
 		return errorf(CodeInternal, "compress: %w", rpcerror.Mark(err, rpcerror.Codec))
 	}
-	if err := c.putCompressor(compressor); err != nil {
+	if err := c.putCompressor(pooled); err != nil {
 		return errorf(CodeInternal, "recycle compressor: %w", rpcerror.Mark(err, rpcerror.Codec))
 	}
 	return nil
@@ -152,22 +158,53 @@ func (c *compressionPool) putDecompressor(decompressor Decompressor) error {
 	return nil
 }
 
-func (c *compressionPool) getCompressor(writer io.Writer) (Compressor, error) {
-	compressor, ok := c.compressors.Get().(Compressor)
+func (c *compressionPool) getCompressor(writer io.Writer) (*pooledCompressor, error) {
+	pooled, ok := c.compressors.Get().(*pooledCompressor)
 	if !ok {
-		return nil, errors.New("expected Compressor, got incorrect type from pool")
+		return nil, errors.New("expected *pooledCompressor, got incorrect type from pool")
 	}
-	compressor.Reset(writer)
-	return compressor, nil
+	pooled.writer.dst = writer
+	pooled.compressor.Reset(&pooled.writer)
+	return pooled, nil
 }
 
-func (c *compressionPool) putCompressor(compressor Compressor) error {
-	if err := compressor.Close(); err != nil {
-		return err
+func (c *compressionPool) putCompressor(pooled *pooledCompressor) error {
+	if err := pooled.compressor.Close(); err != nil {
+		return err // don't recycle compressors that failed to close
 	}
-	compressor.Reset(io.Discard) // don't keep references
-	c.compressors.Put(compressor)
+	// The compressor keeps writing to the pool's own writer, which no longer
+	// references the caller's buffer. Its internal state is not reset here:
+	// that happens when the compressor is taken out of the pool again, so an
+	// implementation that frees temporary working memory in Reset holds that
+	// memory while it is pooled.
+	pooled.writer.dst = nil
+	c.compressors.Put(pooled)
 	return nil
+}
+
+// pooledCompressor pairs a Compressor with a writer owned by the pool, so that
+// a compressor waiting in the pool never references a caller's buffer.
+type pooledCompressor struct {
+	compressor Compressor
+	writer     poolWriter
+}
+
+// poolWriter is the sink a pooled Compressor is always reset with. It lets the
+// pool reset each compressor exactly once per message: getCompressor points it
+// at the destination before the single Reset, and putCompressor clears it after
+// Close. The extra Reset that putCompressor used to do is pure overhead, and it
+// is expensive for compressors that rebuild their state on Reset: compress/flate
+// zeroes its hash tables (640 KiB) on every Reset of the levels that use them.
+type poolWriter struct {
+	dst io.Writer
+}
+
+func (w *poolWriter) Write(data []byte) (int, error) {
+	if w.dst == nil {
+		// The compressor is in the pool and must not write anywhere.
+		return io.Discard.Write(data)
+	}
+	return w.dst.Write(data)
 }
 
 // readOnlyCompressionPools is a read-only interface to a map of named
