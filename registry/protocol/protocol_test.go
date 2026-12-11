@@ -732,6 +732,8 @@ func newRegistryProtocolWithSubscribedExporter(
 	exporter := newExporterChangeableWrapper(originInvoker, base.NewBaseExporter("recording-key", base.NewBaseInvoker(providerURL), &sync.Map{}))
 	exporter.SetRegisterUrl(getUrlToRegistry(providerURL, registryURL))
 	exporter.SetSubscribeUrl(overrideURL)
+	// Export records the registry it registered to; do the same here.
+	exporter.recordRegistration(registryURL, recordingRegistry, exporter.registerUrl, true)
 
 	return regProtocol, recordingRegistry, originInvoker, exporter, listener
 }

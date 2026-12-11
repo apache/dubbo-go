@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"sort"
 	"strconv"
@@ -83,10 +84,16 @@ type serviceDiscoveryRegistry struct {
 	definitionPublishPending []*common.URL
 	definitionPublishMu      sync.Mutex
 	renewAppMetadataTimer    *time.Timer
-	// serviceLifecycleMu serializes service registration and unregistration
-	// lifecycles (RegisterService and unregisterService) to ensure atomic
-	// transitions and prevent metadata and backend instance desynchronization.
+	// serviceLifecycleMu serializes the changes of the exported services and
+	// of the registered instances (RegisterService, UnRegisterService,
+	// Register, UnRegister, and the unpublish step of the stale revision GC),
+	// so the metadata and the backend instances move together.
 	serviceLifecycleMu sync.Mutex
+	// instanceRequested is set once RegisterService has published this
+	// application and cleared by UnRegisterService. While it is set, Register
+	// and UnRegister of one service keep the registered instances in step with
+	// the exported services. Guarded by serviceLifecycleMu.
+	instanceRequested bool
 	// destroyed is set by Destroy. SubscribeURL re-checks it under lock right
 	// before installing a listener, so a subscribe whose initial GetInstances /
 	// metadata phase outlives Destroy is discarded instead of being installed
@@ -137,7 +144,7 @@ func (s *serviceDiscoveryRegistry) startMetadataTimers() {
 		return
 	}
 	metaInfo := metadata.GetMetadataInfo(s.url.GetParam(constant.RegistryIdKey, ""))
-	if metaInfo == nil || !isPublishableRevision(metaInfo.Revision) {
+	if metaInfo == nil || !isPublishableRevision(metaInfo.GetRevision()) {
 		return
 	}
 	s.startRenewAppMetadataTimer()
@@ -153,6 +160,16 @@ func (s *serviceDiscoveryRegistry) RegisterService() error {
 	s.serviceLifecycleMu.Lock()
 	defer s.serviceLifecycleMu.Unlock()
 
+	if err := s.registerServiceLocked(); err != nil {
+		return err
+	}
+	s.instanceRequested = true
+	return nil
+}
+
+// registerServiceLocked registers one instance per exported URL. The caller
+// must hold serviceLifecycleMu.
+func (s *serviceDiscoveryRegistry) registerServiceLocked() error {
 	registryId := s.url.GetParam(constant.RegistryIdKey, constant.DefaultKey)
 	metaInfo := metadata.GetMetadataInfo(registryId)
 	if metaInfo == nil {
@@ -167,21 +184,22 @@ func (s *serviceDiscoveryRegistry) RegisterService() error {
 	instanceURLs := make(map[registry.ServiceInstance]*common.URL)
 	for _, url := range urls {
 		instance := createInstance(metaInfo, url, registryId)
-		metaInfo.Revision = instance.GetMetadata()[constant.ExportedServicesRevisionPropertyName]
+		metaInfo.SetRevision(instance.GetMetadata()[constant.ExportedServicesRevisionPropertyName])
 		instances = append(instances, instance)
 		instanceURLs[instance] = url
 	}
 
 	if metadata.GetMetadataType() == constant.RemoteMetadataStorageType {
+		snapshot := metaInfo.Snapshot()
 		if s.metadataReport == nil {
 			return fmt.Errorf("metadata_report failed: operation=publish app=%s revision=%s registry_id=%s storage_type=%s: no metadata report instance found",
-				metaInfo.App, metaInfo.Revision, registryId, constant.RemoteMetadataStorageType)
+				snapshot.App, snapshot.Revision, registryId, constant.RemoteMetadataStorageType)
 		}
-		if err := s.metadataReport.PublishAppMetadata(metaInfo.App, metaInfo.Revision, metaInfo); err != nil {
+		if err := s.metadataReport.PublishAppMetadata(snapshot.App, snapshot.Revision, &snapshot); err != nil {
 			return err
 		}
 		logger.Infof("[Metadata][Publish] published app metadata, app=%s revision=%s urls=%d",
-			metaInfo.App, metaInfo.Revision, len(urls))
+			snapshot.App, snapshot.Revision, len(urls))
 	}
 
 	for _, instance := range instances {
@@ -250,22 +268,31 @@ func createInstance(meta *info.MetadataInfo, url *common.URL, registryId string)
 	return instance
 }
 
+// UnRegisterService unregisters the whole instance of this application, as
+// graceful shutdown and startup rollback need. When instances were registered,
+// the metadata keeps only the services of the instances that failed to
+// unregister, which is none on success.
 func (s *serviceDiscoveryRegistry) UnRegisterService() error {
-	return s.unregisterService(nil)
-}
-
-func (s *serviceDiscoveryRegistry) unregisterService(targetURL *common.URL) error {
 	s.serviceLifecycleMu.Lock()
 	defer s.serviceLifecycleMu.Unlock()
 
-	s.lock.Lock()
-	origin := append([]registry.ServiceInstance(nil), s.instances...)
-	s.lock.Unlock()
+	s.instanceRequested = false
+	origin, keep, errs := s.unregisterInstancesLocked()
+	if err := s.syncExportedMetadataAfterUnregister(origin, keep); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
 
-	var errs []error
-	var keep []registry.ServiceInstance
+// unregisterInstancesLocked unregisters every tracked instance and keeps
+// tracking the ones that failed, so a later call can retry them. The caller
+// must hold serviceLifecycleMu.
+func (s *serviceDiscoveryRegistry) unregisterInstancesLocked() (origin, keep []registry.ServiceInstance, errs []error) {
+	s.lock.RLock()
+	origin = append([]registry.ServiceInstance(nil), s.instances...)
+	s.lock.RUnlock()
+
 	keepInstanceURLs := make(map[registry.ServiceInstance]*common.URL)
-
 	for _, v := range origin {
 		if err := s.serviceDiscovery.Unregister(v); err != nil {
 			// fail to unregister
@@ -283,18 +310,211 @@ func (s *serviceDiscoveryRegistry) unregisterService(targetURL *common.URL) erro
 	s.instances = keep
 	s.instanceURLs = keepInstanceURLs
 	s.lock.Unlock()
-
-	if err := s.syncExportedMetadataAfterUnregister(targetURL, origin, keep); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return origin, keep, errs
 }
 
+// UnRegister removes one service from this application. While other services
+// remain, the instances are updated with the new revision; removing the last
+// service unregisters the instances.
 func (s *serviceDiscoveryRegistry) UnRegister(url *common.URL) error {
 	if !shouldRegister(url) {
 		return nil
 	}
-	return s.unregisterService(url)
+	s.serviceLifecycleMu.Lock()
+	defer s.serviceLifecycleMu.Unlock()
+
+	registryID, exist := s.url.GetNonDefaultParam(constant.RegistryIdKey)
+	if !exist {
+		// Without a registry id no metadata is kept per service, so the only
+		// thing left to remove is the instance itself.
+		logger.Warnf("[Registry][ServiceDiscovery] registry %s has no registry id, unregistering %s removes the whole instance",
+			s.url.Location, url.ServiceKey())
+		_, _, errs := s.unregisterInstancesLocked()
+		return errors.Join(errs...)
+	}
+	metaInfo := metadata.GetMetadataInfo(registryID)
+	if metaInfo == nil {
+		return nil
+	}
+	metaInfo.RemoveServiceAndResetRevision(url)
+	return s.syncInstancesLocked(registryID, metaInfo)
+}
+
+// syncInstancesLocked brings the registered instances in line with the
+// exported services after one service was added or removed. The caller must
+// hold serviceLifecycleMu.
+//
+// Each registered instance stands for one exported address. While services
+// remain, the revision is recomputed and, once this application has been
+// published, an address that exports nothing any more loses its instance, the
+// metadata is published when stored remotely, the instances whose address
+// still exports a service are updated, and a newly exported address gets an
+// instance. Nothing is published or updated when neither the revision nor the
+// addresses changed. When no service remains, every instance is unregistered
+// and the revision becomes "0".
+func (s *serviceDiscoveryRegistry) syncInstancesLocked(registryID string, metaInfo *info.MetadataInfo) error {
+	urls := metaInfo.GetExportedServiceURLs()
+	if len(urls) == 0 {
+		metaInfo.SetRevision("0")
+		if s.isDestroyed() {
+			return nil
+		}
+		// Instances never outlive the last service, published or not: this
+		// also retries instances an earlier unregister failed to remove.
+		_, _, errs := s.unregisterInstancesLocked()
+		return errors.Join(errs...)
+	}
+	sort.Slice(urls, func(i, j int) bool { return urls[i].String() < urls[j].String() })
+
+	revision := createInstance(metaInfo, urls[0], registryID).GetMetadata()[constant.ExportedServicesRevisionPropertyName]
+	metaInfo.SetRevision(revision)
+	if !s.instanceRequested || s.isDestroyed() {
+		return nil
+	}
+
+	// The first exported URL of each address stands for that address.
+	byAddress := make(map[string]*common.URL, len(urls))
+	for _, u := range urls {
+		if _, ok := byAddress[u.Address()]; !ok {
+			byAddress[u.Address()] = u
+		}
+	}
+
+	s.lock.RLock()
+	tracked := append([]registry.ServiceInstance(nil), s.instances...)
+	sources := make(map[registry.ServiceInstance]*common.URL, len(tracked))
+	for _, instance := range tracked {
+		sources[instance] = s.instanceURLs[instance]
+	}
+	s.lock.RUnlock()
+
+	var keep, stale []registry.ServiceInstance
+	nextURLs := make(map[registry.ServiceInstance]*common.URL, len(tracked))
+	covered := make(map[string]bool, len(byAddress))
+	unchanged := true
+	for _, instance := range tracked {
+		source := sources[instance]
+		if source != nil {
+			u, ok := byAddress[source.Address()]
+			if !ok {
+				stale = append(stale, instance)
+				continue
+			}
+			nextURLs[instance] = u
+			covered[source.Address()] = true
+		}
+		keep = append(keep, instance)
+		unchanged = unchanged && instance.GetMetadata()[constant.ExportedServicesRevisionPropertyName] == revision
+	}
+	var added []registry.ServiceInstance
+	for _, u := range urls {
+		if byAddress[u.Address()] != u || covered[u.Address()] {
+			continue
+		}
+		instance := createInstance(metaInfo, u, registryID)
+		added = append(added, instance)
+		nextURLs[instance] = u
+		covered[u.Address()] = true
+	}
+	if unchanged && len(stale) == 0 && len(added) == 0 {
+		return nil
+	}
+
+	var errs []error
+	next := make([]registry.ServiceInstance, 0, len(keep)+len(added)+len(stale))
+	// Stale instances go first: on registries whose update re-registers the
+	// remaining instances, a later unregister must not take them down again.
+	for _, instance := range stale {
+		if err := s.serviceDiscovery.Unregister(instance); err != nil {
+			// Keep it tracked so that unregistering the application retries it.
+			errs = append(errs, err)
+			next = append(next, instance)
+			nextURLs[instance] = sources[instance]
+		}
+	}
+
+	if len(keep)+len(added) > 0 && metadata.GetMetadataType() == constant.RemoteMetadataStorageType {
+		if s.metadataReport == nil {
+			errs = append(errs, fmt.Errorf("metadata_report failed: operation=publish app=%s revision=%s registry_id=%s storage_type=%s: no metadata report instance found",
+				metaInfo.App, revision, registryID, constant.RemoteMetadataStorageType))
+			s.storeInstances(append(next, keep...), nextURLs, false)
+			return errors.Join(errs...)
+		}
+		snapshot := metaInfo.Snapshot()
+		if err := s.metadataReport.PublishAppMetadata(snapshot.App, revision, &snapshot); err != nil {
+			errs = append(errs, err)
+			s.storeInstances(append(next, keep...), nextURLs, false)
+			return errors.Join(errs...)
+		}
+	}
+
+	for _, instance := range keep {
+		// Update a copy and keep the registered instance as it was when the
+		// registry refuses the change.
+		updated := withRevision(instance, metaInfo, revision)
+		if err := s.serviceDiscovery.Update(updated); err != nil {
+			errs = append(errs, fmt.Errorf("update service failed: %w", err))
+			next = append(next, instance)
+			continue
+		}
+		if updated != instance {
+			nextURLs[updated] = nextURLs[instance]
+			delete(nextURLs, instance)
+		}
+		next = append(next, updated)
+	}
+	for _, instance := range added {
+		start := time.Now()
+		err := s.serviceDiscovery.Register(instance)
+		metrics.Publish(metricsRegistry.NewRegisterEvent(err == nil, start))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("register service failed: %w", err))
+			delete(nextURLs, instance)
+			continue
+		}
+		next = append(next, instance)
+	}
+
+	s.storeInstances(next, nextURLs, len(added) > 0)
+	return errors.Join(errs...)
+}
+
+// storeInstances replaces the tracked instances, keeping only the source URLs
+// of tracked instances, and starts the metadata timers when an instance was
+// added and they are not running yet.
+func (s *serviceDiscoveryRegistry) storeInstances(instances []registry.ServiceInstance, sources map[registry.ServiceInstance]*common.URL, added bool) {
+	instanceURLs := make(map[registry.ServiceInstance]*common.URL, len(instances))
+	for _, instance := range instances {
+		if source, ok := sources[instance]; ok {
+			instanceURLs[instance] = source
+		}
+	}
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.instances = instances
+	s.instanceURLs = instanceURLs
+	if added && s.renewAppMetadataTimer == nil {
+		s.startMetadataTimers()
+	}
+}
+
+// withRevision returns a copy of the instance that points to the given
+// metadata and revision, so the registered instance is left as it was until
+// the registry accepts the copy. Implementations other than
+// DefaultServiceInstance are changed in place.
+func withRevision(instance registry.ServiceInstance, metaInfo *info.MetadataInfo, revision string) registry.ServiceInstance {
+	defaultInstance, ok := instance.(*registry.DefaultServiceInstance)
+	if !ok {
+		instance.SetServiceMetadata(metaInfo)
+		instance.GetMetadata()[constant.ExportedServicesRevisionPropertyName] = revision
+		return instance
+	}
+	updated := *defaultInstance
+	updated.Metadata = make(map[string]string, len(defaultInstance.Metadata)+1)
+	maps.Copy(updated.Metadata, defaultInstance.Metadata)
+	updated.Metadata[constant.ExportedServicesRevisionPropertyName] = revision
+	updated.ServiceMetadata = metaInfo
+	return &updated
 }
 
 func (s *serviceDiscoveryRegistry) UnSubscribe(url *common.URL, listener registry.NotifyListener) error {
@@ -326,7 +546,7 @@ func (s *serviceDiscoveryRegistry) UnSubscribe(url *common.URL, listener registr
 	return nil
 }
 
-func (s *serviceDiscoveryRegistry) syncExportedMetadataAfterUnregister(targetURL *common.URL, origin []registry.ServiceInstance, keep []registry.ServiceInstance) error {
+func (s *serviceDiscoveryRegistry) syncExportedMetadataAfterUnregister(origin []registry.ServiceInstance, keep []registry.ServiceInstance) error {
 	registryId, exist := s.url.GetNonDefaultParam(constant.RegistryIdKey)
 	if !exist {
 		return nil
@@ -338,18 +558,19 @@ func (s *serviceDiscoveryRegistry) syncExportedMetadataAfterUnregister(targetURL
 
 	keepURLs := s.getInstanceURLs(keep)
 	if len(origin) > 0 {
+		// Clear the revision first so no reader gets the new services under
+		// the old revision.
+		metadataInfo.SetRevision("")
 		metadataInfo.ReplaceExportedServices(keepURLs)
-	} else if targetURL != nil {
-		metadata.RemoveService(registryId, targetURL)
 	}
 	remainingURLs := metadataInfo.GetExportedServiceURLs()
 	if len(remainingURLs) == 0 {
-		metadataInfo.Revision = "0"
+		metadataInfo.SetRevision("0")
 		return nil
 	}
 	instance := createInstance(metadataInfo, remainingURLs[0], registryId)
 	revision := instance.GetMetadata()[constant.ExportedServicesRevisionPropertyName]
-	metadataInfo.Revision = revision
+	metadataInfo.SetRevision(revision)
 	if len(keepURLs) == 0 {
 		return nil
 	}
@@ -358,18 +579,42 @@ func (s *serviceDiscoveryRegistry) syncExportedMetadataAfterUnregister(targetURL
 			return fmt.Errorf("metadata_report failed: operation=publish app=%s revision=%s registry_id=%s storage_type=%s: no metadata report instance found",
 				metadataInfo.App, revision, registryId, constant.RemoteMetadataStorageType)
 		}
-		if err := s.metadataReport.PublishAppMetadata(metadataInfo.App, revision, metadataInfo); err != nil {
+		snapshot := metadataInfo.Snapshot()
+		if err := s.metadataReport.PublishAppMetadata(snapshot.App, revision, &snapshot); err != nil {
 			return err
 		}
 	}
+	var errs []error
+	updated := make(map[registry.ServiceInstance]registry.ServiceInstance, len(keep))
 	for _, keepInstance := range keep {
-		keepInstance.SetServiceMetadata(metadataInfo)
-		keepInstance.GetMetadata()[constant.ExportedServicesRevisionPropertyName] = revision
-		if err := s.serviceDiscovery.Update(keepInstance); err != nil {
-			return fmt.Errorf("update service failed: %w", err)
+		// Update a copy and track it only once the registry accepted it.
+		instance := withRevision(keepInstance, metadataInfo, revision)
+		if err := s.serviceDiscovery.Update(instance); err != nil {
+			errs = append(errs, fmt.Errorf("update service failed: %w", err))
+			continue
+		}
+		updated[keepInstance] = instance
+	}
+	s.replaceTrackedInstances(updated)
+	return errors.Join(errs...)
+}
+
+// replaceTrackedInstances swaps tracked instances for their updated copies,
+// keeping their source URLs.
+func (s *serviceDiscoveryRegistry) replaceTrackedInstances(updated map[registry.ServiceInstance]registry.ServiceInstance) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	for i, instance := range s.instances {
+		next, ok := updated[instance]
+		if !ok || next == instance {
+			continue
+		}
+		s.instances[i] = next
+		if source, ok := s.instanceURLs[instance]; ok {
+			s.instanceURLs[next] = source
+			delete(s.instanceURLs, instance)
 		}
 	}
-	return nil
 }
 
 func (s *serviceDiscoveryRegistry) getInstanceURLs(instances []registry.ServiceInstance) []*common.URL {
@@ -722,7 +967,7 @@ func (s *serviceDiscoveryRegistry) startRenewAppMetadataTimer() {
 func (s *serviceDiscoveryRegistry) doRenewAppMetadata() {
 	registryID := s.url.GetParam(constant.RegistryIdKey, "")
 	metaInfo := metadata.GetMetadataInfo(registryID)
-	if metaInfo == nil || !isPublishableRevision(metaInfo.Revision) {
+	if metaInfo == nil || !isPublishableRevision(metaInfo.GetRevision()) {
 		return
 	}
 
@@ -807,7 +1052,7 @@ func (s *serviceDiscoveryRegistry) doGarbageCollect() {
 	candidates := make(map[string]bool)
 	for _, rev := range revisions {
 		// Skip special revisions
-		if rev.Revision == "0" || rev.Revision == "N/A" || rev.Revision == "" || rev.Revision == metaInfo.Revision {
+		if rev.Revision == "0" || rev.Revision == "N/A" || rev.Revision == "" || rev.Revision == metaInfo.GetRevision() {
 			continue
 		}
 		// ModifyTime == 0 means metadata produced by versions that did not set lastUpdatedTime.
@@ -839,10 +1084,22 @@ func (s *serviceDiscoveryRegistry) doGarbageCollect() {
 		if aliveRevisions[rev] {
 			continue // still referenced, skip
 		}
-		logger.Infof("[Metadata][GC] cleaning up stale revision: app=%s revision=%s", app, rev)
-		if err := s.metadataReport.UnPublishAppMetadata(app, rev); err != nil {
-			logger.Warnf("[Metadata][GC] failed to unpublish revision %s: %v", rev, err)
-		}
+		s.unpublishStaleRevision(app, rev, metaInfo)
+	}
+}
+
+// unpublishStaleRevision removes a stale revision unless it became current
+// meanwhile: registering or unregistering one service may publish a revision
+// again and move the instances to it, and does so under serviceLifecycleMu.
+func (s *serviceDiscoveryRegistry) unpublishStaleRevision(app, rev string, metaInfo *info.MetadataInfo) {
+	s.serviceLifecycleMu.Lock()
+	defer s.serviceLifecycleMu.Unlock()
+	if rev == metaInfo.GetRevision() {
+		return
+	}
+	logger.Infof("[Metadata][GC] cleaning up stale revision: app=%s revision=%s", app, rev)
+	if err := s.metadataReport.UnPublishAppMetadata(app, rev); err != nil {
+		logger.Warnf("[Metadata][GC] failed to unpublish revision %s: %v", rev, err)
 	}
 }
 
@@ -854,13 +1111,27 @@ func (s *serviceDiscoveryRegistry) Register(url *common.URL) error {
 		return nil
 	}
 	common.HandleRegisterIPAndPort(url)
-	if id, exist := s.url.GetNonDefaultParam(constant.RegistryIdKey); exist {
-		metadata.AddService(id, url)
+	id, exist := s.url.GetNonDefaultParam(constant.RegistryIdKey)
+	if exist {
+		// Before the application is published the revision is computed by
+		// RegisterService; afterwards syncInstancesLocked sets it again.
+		metadata.AddServiceAndResetRevision(id, url)
 	}
 	start := time.Now()
 	err := s.serviceNameMapping.Map(url)
 	metrics.Publish(metricsRegistry.NewServerRegisterEvent(err == nil, start))
-	return err
+	if !exist || !s.instanceRequested {
+		return err
+	}
+
+	// The application is already published: a service registered again, or
+	// exported late, must reach the registered instances too.
+	metaInfo := metadata.GetMetadataInfo(id)
+	syncErr := s.syncInstancesLocked(id, metaInfo)
+	// A pending publish is replaced, not extended, so hand over every
+	// exported URL rather than only this one.
+	s.scheduleServiceDefinitionPublish(metaInfo.GetExportedServiceURLs())
+	return errors.Join(err, syncErr)
 }
 
 func shouldRegister(url *common.URL) bool {
