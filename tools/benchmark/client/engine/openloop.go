@@ -130,6 +130,7 @@ func RunOpenLoop(ctx context.Context, cfg OpenLoopConfig, fn BenchmarkFunc) (*St
 	window := max(end.Sub(measureStart), 0)
 	stats := computeStatistics(shards, dropped, lags, window, cfg.Rate)
 	stats.Interrupted = ctx.Err() != nil
+	stats.MeasureStart = measureStart
 	return stats, nil
 }
 

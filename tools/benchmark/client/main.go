@@ -39,6 +39,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/client/clients"
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/client/engine"
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/client/monitor"
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/generate"
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/response"
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/rtstats"
 )
@@ -53,6 +54,11 @@ const (
 	MinConcurrency     = 1
 	MaxConcurrency     = 10000
 
+	ModeGenerate = "generate"
+	// MaxChunkSize is the payload limit, which leaves room under the message
+	// limit for the other fields of a chunk.
+	MaxChunkSize = response.MaxSize
+
 	LoadClosed = "closed"
 	LoadOpen   = "open"
 	LoadRamp   = "ramp"
@@ -65,7 +71,12 @@ var (
 	responseDist   = flag.String("response-dist", "", "Response size distribution: a preset (google-rpc-2023) or quantile:size anchors; unset echoes the request")
 	serialization  = flag.String("serialization", "protobuf", "Serialization protocol: hessian2 / protobuf / msgpack")
 	compression    = flag.String("compression", "none", "Compression strategy: none / default / fastest")
-	callMode       = flag.String("mode", "unary", "Call mode: unary / streaming")
+	callMode       = flag.String("mode", "unary", "Call mode: unary / streaming / generate (an LLM-like server stream; --payload sizes the prompt)")
+	chunks         = flag.Int("chunks", 100, "Chunks per Generate stream")
+	chunkSize      = flag.Int("chunk-size", 64, "Bytes per Generate chunk")
+	chunkInterval  = flag.Duration("chunk-interval", 20*time.Millisecond, "Time between Generate chunks (the decode step)")
+	firstChunk     = flag.Duration("first-chunk-delay", 100*time.Millisecond, "Time before the first Generate chunk (the prefill)")
+	timeline       = flag.Duration("timeline", 0, "Sample the server's goroutines and RSS at this interval for the whole run (0: off); needs --server-pprof or --pid")
 	load           = flag.String("load", LoadClosed, "Load model: closed (fixed concurrency) / open (fixed rate) / ramp (increasing rates)")
 	concurrency    = flag.Int("concurrency", 100, "Concurrency level (closed load)")
 	rate           = flag.Float64("rate", 1000, "Target calls per second (open load)")
@@ -107,7 +118,7 @@ var (
 	validFrameworks     = map[string]bool{FrameworkDubboGo: true, FrameworkDubboJava: true, FrameworkGRPC: true}
 	validSerializations = map[string]bool{"hessian2": true, "protobuf": true, "msgpack": true}
 	validCompressions   = map[string]bool{"none": true, "default": true, "fastest": true}
-	validCallModes      = map[string]bool{"unary": true, "streaming": true}
+	validCallModes      = map[string]bool{"unary": true, "streaming": true, ModeGenerate: true}
 	validLoads          = map[string]bool{LoadClosed: true, LoadOpen: true, LoadRamp: true}
 )
 
@@ -139,7 +150,13 @@ func validateChoices() {
 		logger.Fatalf("Invalid compression: %s. Valid values: none, default, fastest", *compression)
 	}
 	if !validCallModes[*callMode] {
-		logger.Fatalf("Invalid call mode: %s. Valid values: unary, streaming", *callMode)
+		logger.Fatalf("Invalid call mode: %s. Valid values: unary, streaming, generate", *callMode)
+	}
+	if *callMode == ModeGenerate {
+		validateGenerate()
+	}
+	if *timeline < 0 {
+		logger.Fatalf("Invalid timeline: %s. Must be zero or positive", *timeline)
 	}
 	if !validLoads[*load] {
 		logger.Fatalf("Invalid load: %s. Valid values: closed, open, ramp", *load)
@@ -162,6 +179,28 @@ func validateDubboJava() {
 	}
 }
 
+// validateGenerate checks the flags of the generate call mode.
+func validateGenerate() {
+	if *load != LoadClosed {
+		// The open-loop window counts calls queued inside it that also
+		// end inside it, which leaves out the tail of every multi-second
+		// stream and would read as saturation.
+		logger.Fatalf("generate runs with --load closed; raise --concurrency to load it further")
+	}
+	if *payloadDist != "" || *responseDist != "" {
+		logger.Fatalf("--payload-dist and --response-dist apply to unary and streaming calls; generate sizes its stream with --chunks and --chunk-size")
+	}
+	if *chunks < 1 {
+		logger.Fatalf("Invalid chunks: %d. Must be 1 or more", *chunks)
+	}
+	if *chunkSize < 0 || *chunkSize > MaxChunkSize {
+		logger.Fatalf("Invalid chunk-size: %d. Must be between 0 and %d", *chunkSize, MaxChunkSize)
+	}
+	if err := generate.Validate(currentShape().request(nil)); err != nil {
+		logger.Fatalf("Invalid Generate stream: %v", err)
+	}
+}
+
 func validateDurations() settings {
 	var s settings
 	s.warmup = mustDuration("warmup", *warmupDuration)
@@ -171,7 +210,25 @@ func validateDurations() settings {
 	if s.duration <= 0 || s.timeout <= 0 || s.warmup < 0 {
 		logger.Fatalf("Durations must be positive (warmup may be zero)")
 	}
+	if *callMode == ModeGenerate {
+		validateStreamDurations(s)
+	}
 	return s
+}
+
+// validateStreamDurations checks that a Generate stream fits the call
+// timeout and the window.
+func validateStreamDurations(s settings) {
+	ideal := currentShape().ideal()
+	if s.timeout < ideal*3/2 {
+		logger.Fatalf("--timeout %s is too short for a %s stream; give it at least %s", s.timeout, ideal, ideal*3/2)
+	}
+	if s.duration < 2*ideal {
+		logger.Fatalf("--duration %s is too short for a %s stream; give it at least %s", s.duration, ideal, 2*ideal)
+	}
+	if s.warmup < ideal {
+		logger.Warnf("[WARN] --warmup %s is shorter than a stream (%s); the first streams still end in step", s.warmup, ideal)
+	}
 }
 
 // validateLoad checks the load model's flags and fills s.rates.
@@ -253,10 +310,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	call := func(ctx context.Context) error {
-		p, respSize := wl.next()
-		return caller.Call(ctx, p, respSize)
-	}
+	call, streams := benchmarkCall(caller, wl)
 
 	r := &Result{
 		Name:      *resultName,
@@ -269,14 +323,49 @@ func main() {
 	}
 
 	obs := newObserver(*serverPID, *serverPprof, *serverCPUs)
-	b := &bench{cfg: cfg, obs: obs, call: call, name: r.Name, host: currentHost()}
+	b := &bench{cfg: cfg, obs: obs, call: call, streams: streams, name: r.Name, host: currentHost()}
+
+	stopTimeline := startTimeline(ctx, r)
 
 	logger.Info("[INFO] Starting benchmark...")
 	if err := b.run(ctx, r); err != nil {
 		logger.Fatalf("Benchmark failed: %v", err)
 	}
+	r.ServerTimeline = stopTimeline()
 	addPeakRSS(r, sysMonitor)
 	saveResult(r)
+}
+
+// benchmarkCall returns the call the engine repeats, and the recorder of the
+// Generate streams in generate mode.
+func benchmarkCall(caller Caller, wl *workload) (engine.BenchmarkFunc, *streamRecorder) {
+	if *callMode != ModeGenerate {
+		return func(ctx context.Context) error {
+			p, respSize := wl.next()
+			return caller.Call(ctx, p, respSize)
+		}, nil
+	}
+	gen, ok := caller.(Generator)
+	if !ok {
+		logger.Fatalf("%s cannot open Generate streams", caller)
+	}
+	prompt, _ := wl.next()
+	streams := &streamRecorder{shape: currentShape(), dephase: int64(*concurrency)}
+	return streams.call(gen, prompt), streams
+}
+
+// startTimeline samples the server for --timeline and returns the function
+// that stops it and hands back the readings.
+func startTimeline(ctx context.Context, r *Result) func() []TimelinePoint {
+	if *timeline <= 0 {
+		return func() []TimelinePoint { return nil }
+	}
+	if *serverPprof == "" && *serverPID == 0 {
+		logger.Warnf("[WARN] --timeline needs --server-pprof or --pid; skipping it")
+		return func() []TimelinePoint { return nil }
+	}
+	r.TimelineStart = time.Now().UTC().Format(time.RFC3339Nano)
+	return sampleServer(ctx, *timeline, *serverPID, *serverPprof)
 }
 
 func startSysMonitor() *monitor.SystemMonitor {
@@ -320,8 +409,30 @@ type bench struct {
 	cfg  settings
 	obs  *observer
 	call engine.BenchmarkFunc
-	name string
-	host host
+	// streams records Generate streams; nil for other call modes.
+	streams *streamRecorder
+	name    string
+	host    host
+}
+
+// addStreams attaches the Generate streams that ended inside the window.
+func (b *bench) addStreams(step *Step, stats *engine.Statistics) {
+	if b.streams == nil {
+		return
+	}
+	step.Stream = b.streams.result(stats.MeasureStart, stats.Window)
+	if step.Stream != nil {
+		logger.Info("[STREAM] " + step.Stream.String())
+	}
+}
+
+// streamVerdict replaces the advice of a "neither" verdict on Generate
+// streams: they wait on their schedule by design, so idle CPUs are expected.
+func (b *bench) streamVerdict(v *Verdict) *Verdict {
+	if b.streams != nil && v != nil && v.Bottleneck == "neither" {
+		v.Reason = "neither side is saturated; Generate streams spend most of their time waiting on their schedule"
+	}
+	return v
 }
 
 // run measures with the load model of --load and fills r.
@@ -363,8 +474,9 @@ func (b *bench) closed(ctx context.Context) (*Step, []Profile) {
 	stats := e.Run(b.call)
 	logger.Info(stats.String())
 	step := newStep(stats)
+	b.addStreams(step, stats)
 	step.Client, step.Server = wait()
-	step.Bottleneck = judge(step.Client, step.Server, 0, 0, b.host)
+	step.Bottleneck = b.streamVerdict(judge(step.Client, step.Server, 0, 0, b.host))
 	logger.Infof("[INFO] Bottleneck: %s (%s)", step.Bottleneck.Bottleneck, step.Bottleneck.Reason)
 	return step, profiles()
 }
@@ -391,8 +503,9 @@ func (b *bench) open(ctx context.Context, r float64, warmup, duration time.Durat
 		return nil, nil, nil, err
 	}
 	step := newStep(stats)
+	b.addStreams(step, stats)
 	step.Client, step.Server = wait()
-	step.Bottleneck = judge(step.Client, step.Server, stats.DispatchLagP50, engine.DefaultKneeCriteria().MaxDispatchLagP50, b.host)
+	step.Bottleneck = b.streamVerdict(judge(step.Client, step.Server, stats.DispatchLagP50, engine.DefaultKneeCriteria().MaxDispatchLagP50, b.host))
 	return step, stats, profiles(), nil
 }
 
@@ -534,6 +647,10 @@ func printHeader(wl *workload) {
 	logger.Infof("Serialization:     %s", *serialization)
 	logger.Infof("Compression:       %s", *compression)
 	logger.Infof("Call Mode:         %s", *callMode)
+	if *callMode == ModeGenerate {
+		s := currentShape()
+		logger.Infof("Stream:            %d x %d B chunks every %s after %s, %d B prompt", s.Chunks, s.ChunkSize, s.ChunkInterval, s.FirstChunkDelay, s.PromptSize)
+	}
 	switch *load {
 	case LoadClosed:
 		logger.Infof("Load:              closed, concurrency %d", *concurrency)
@@ -576,6 +693,15 @@ func buildParams(cfg settings, wl *workload) Params {
 	if wl.request == nil {
 		p.PayloadSize = *payloadSize
 	}
+	if *callMode == ModeGenerate {
+		s := currentShape()
+		p.Generate = &GenerateParams{
+			FirstChunkDelay: s.FirstChunkDelay.String(),
+			Chunks:          s.Chunks,
+			ChunkSize:       s.ChunkSize,
+			ChunkInterval:   s.ChunkInterval.String(),
+		}
+	}
 	switch *load {
 	case LoadClosed:
 		p.Concurrency = *concurrency
@@ -601,7 +727,22 @@ func defaultName(wl *workload, cfg settings) string {
 	case LoadRamp:
 		loadPart = "ramp"
 	}
-	return strings.Join([]string{*framework, wl.label(), *serialization, *compression, loadPart, *callMode}, "_")
+	label := wl.label()
+	if *callMode == ModeGenerate {
+		s := currentShape()
+		label = fmt.Sprintf("gen%dx%dB-%s-p%s-prompt%dB", s.Chunks, s.ChunkSize, s.ChunkInterval, s.FirstChunkDelay, s.PromptSize)
+	}
+	return strings.Join([]string{*framework, label, *serialization, *compression, loadPart, *callMode}, "_")
+}
+
+func currentShape() genShape {
+	return genShape{
+		FirstChunkDelay: *firstChunk,
+		Chunks:          *chunks,
+		ChunkSize:       *chunkSize,
+		ChunkInterval:   *chunkInterval,
+		PromptSize:      *payloadSize,
+	}
 }
 
 func createCaller() (Caller, error) {

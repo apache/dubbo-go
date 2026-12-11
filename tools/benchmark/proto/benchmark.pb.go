@@ -134,6 +134,147 @@ func (x *BenchmarkResponse) GetPayload() []byte {
 	return nil
 }
 
+// GenerateRequest asks for a stream shaped like LLM inference: a first chunk
+// after a prefill delay, then chunk_count chunks of chunk_size bytes, one
+// every chunk_interval_us. The server follows an absolute schedule, so a late
+// chunk does not delay the ones after it.
+type GenerateRequest struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Prompt            []byte                 `protobuf:"bytes,1,opt,name=prompt,proto3" json:"prompt,omitempty"`
+	FirstChunkDelayUs int64                  `protobuf:"varint,2,opt,name=first_chunk_delay_us,json=firstChunkDelayUs,proto3" json:"first_chunk_delay_us,omitempty"`
+	ChunkCount        int32                  `protobuf:"varint,3,opt,name=chunk_count,json=chunkCount,proto3" json:"chunk_count,omitempty"`
+	ChunkSize         int32                  `protobuf:"varint,4,opt,name=chunk_size,json=chunkSize,proto3" json:"chunk_size,omitempty"`
+	ChunkIntervalUs   int64                  `protobuf:"varint,5,opt,name=chunk_interval_us,json=chunkIntervalUs,proto3" json:"chunk_interval_us,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *GenerateRequest) Reset() {
+	*x = GenerateRequest{}
+	mi := &file_benchmark_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GenerateRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GenerateRequest) ProtoMessage() {}
+
+func (x *GenerateRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_benchmark_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GenerateRequest.ProtoReflect.Descriptor instead.
+func (*GenerateRequest) Descriptor() ([]byte, []int) {
+	return file_benchmark_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *GenerateRequest) GetPrompt() []byte {
+	if x != nil {
+		return x.Prompt
+	}
+	return nil
+}
+
+func (x *GenerateRequest) GetFirstChunkDelayUs() int64 {
+	if x != nil {
+		return x.FirstChunkDelayUs
+	}
+	return 0
+}
+
+func (x *GenerateRequest) GetChunkCount() int32 {
+	if x != nil {
+		return x.ChunkCount
+	}
+	return 0
+}
+
+func (x *GenerateRequest) GetChunkSize() int32 {
+	if x != nil {
+		return x.ChunkSize
+	}
+	return 0
+}
+
+func (x *GenerateRequest) GetChunkIntervalUs() int64 {
+	if x != nil {
+		return x.ChunkIntervalUs
+	}
+	return 0
+}
+
+type GenerateChunk struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Index int32                  `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
+	// Wall-clock time the server handed the chunk to Send, in Unix nanoseconds.
+	SentUnixNano  int64  `protobuf:"varint,2,opt,name=sent_unix_nano,json=sentUnixNano,proto3" json:"sent_unix_nano,omitempty"`
+	Data          []byte `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GenerateChunk) Reset() {
+	*x = GenerateChunk{}
+	mi := &file_benchmark_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GenerateChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GenerateChunk) ProtoMessage() {}
+
+func (x *GenerateChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_benchmark_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GenerateChunk.ProtoReflect.Descriptor instead.
+func (*GenerateChunk) Descriptor() ([]byte, []int) {
+	return file_benchmark_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *GenerateChunk) GetIndex() int32 {
+	if x != nil {
+		return x.Index
+	}
+	return 0
+}
+
+func (x *GenerateChunk) GetSentUnixNano() int64 {
+	if x != nil {
+		return x.SentUnixNano
+	}
+	return 0
+}
+
+func (x *GenerateChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
 var File_benchmark_proto protoreflect.FileDescriptor
 
 const file_benchmark_proto_rawDesc = "" +
@@ -143,11 +284,24 @@ const file_benchmark_proto_rawDesc = "" +
 	"\apayload\x18\x01 \x01(\fR\apayload\x12#\n" +
 	"\rresponse_size\x18\x02 \x01(\x05R\fresponseSize\"-\n" +
 	"\x11BenchmarkResponse\x12\x18\n" +
-	"\apayload\x18\x01 \x01(\fR\apayload2\xa7\x01\n" +
+	"\apayload\x18\x01 \x01(\fR\apayload\"\xc6\x01\n" +
+	"\x0fGenerateRequest\x12\x16\n" +
+	"\x06prompt\x18\x01 \x01(\fR\x06prompt\x12/\n" +
+	"\x14first_chunk_delay_us\x18\x02 \x01(\x03R\x11firstChunkDelayUs\x12\x1f\n" +
+	"\vchunk_count\x18\x03 \x01(\x05R\n" +
+	"chunkCount\x12\x1d\n" +
+	"\n" +
+	"chunk_size\x18\x04 \x01(\x05R\tchunkSize\x12*\n" +
+	"\x11chunk_interval_us\x18\x05 \x01(\x03R\x0fchunkIntervalUs\"_\n" +
+	"\rGenerateChunk\x12\x14\n" +
+	"\x05index\x18\x01 \x01(\x05R\x05index\x12$\n" +
+	"\x0esent_unix_nano\x18\x02 \x01(\x03R\fsentUnixNano\x12\x12\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data2\xeb\x01\n" +
 	"\x10BenchmarkService\x12F\n" +
 	"\tUnaryCall\x12\x1b.benchmark.BenchmarkRequest\x1a\x1c.benchmark.BenchmarkResponse\x12K\n" +
 	"\n" +
-	"StreamCall\x12\x1b.benchmark.BenchmarkRequest\x1a\x1c.benchmark.BenchmarkResponse(\x010\x01Bj\n" +
+	"StreamCall\x12\x1b.benchmark.BenchmarkRequest\x1a\x1c.benchmark.BenchmarkResponse(\x010\x01\x12B\n" +
+	"\bGenerate\x12\x1a.benchmark.GenerateRequest\x1a\x18.benchmark.GenerateChunk0\x01Bj\n" +
 	"\x1aorg.apache.dubbo.benchmarkB\x0eBenchmarkProtoZ<dubbo.apache.org/dubbo-go/v3/tools/benchmark/proto;benchmarkb\x06proto3"
 
 var (
@@ -162,18 +316,22 @@ func file_benchmark_proto_rawDescGZIP() []byte {
 	return file_benchmark_proto_rawDescData
 }
 
-var file_benchmark_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_benchmark_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_benchmark_proto_goTypes = []any{
 	(*BenchmarkRequest)(nil),  // 0: benchmark.BenchmarkRequest
 	(*BenchmarkResponse)(nil), // 1: benchmark.BenchmarkResponse
+	(*GenerateRequest)(nil),   // 2: benchmark.GenerateRequest
+	(*GenerateChunk)(nil),     // 3: benchmark.GenerateChunk
 }
 var file_benchmark_proto_depIdxs = []int32{
 	0, // 0: benchmark.BenchmarkService.UnaryCall:input_type -> benchmark.BenchmarkRequest
 	0, // 1: benchmark.BenchmarkService.StreamCall:input_type -> benchmark.BenchmarkRequest
-	1, // 2: benchmark.BenchmarkService.UnaryCall:output_type -> benchmark.BenchmarkResponse
-	1, // 3: benchmark.BenchmarkService.StreamCall:output_type -> benchmark.BenchmarkResponse
-	2, // [2:4] is the sub-list for method output_type
-	0, // [0:2] is the sub-list for method input_type
+	2, // 2: benchmark.BenchmarkService.Generate:input_type -> benchmark.GenerateRequest
+	1, // 3: benchmark.BenchmarkService.UnaryCall:output_type -> benchmark.BenchmarkResponse
+	1, // 4: benchmark.BenchmarkService.StreamCall:output_type -> benchmark.BenchmarkResponse
+	3, // 5: benchmark.BenchmarkService.Generate:output_type -> benchmark.GenerateChunk
+	3, // [3:6] is the sub-list for method output_type
+	0, // [0:3] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -190,7 +348,7 @@ func file_benchmark_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_benchmark_proto_rawDesc), len(file_benchmark_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

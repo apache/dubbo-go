@@ -104,6 +104,7 @@ func (e *Engine) Run(benchmarkFunc BenchmarkFunc) *Statistics {
 	window := max(end.Sub(measureStart), 0)
 	stats := computeStatistics(shards, 0, nil, window, 0)
 	stats.Interrupted = end.Before(measureEnd)
+	stats.MeasureStart = measureStart
 	return stats
 }
 

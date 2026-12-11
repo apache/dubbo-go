@@ -28,9 +28,11 @@ tools/benchmark
 │   ├── clients/             # Client implementations
 │   │   ├── dubbo_client.go  # Dubbo-Go client
 │   │   └── grpc_client.go   # gRPC client
+│   ├── generate.go          # Generate streams and their metrics
 │   ├── observe.go           # Per-window CPU readings and bottleneck verdict
 │   ├── profile.go           # CPU profile capture
 │   ├── result.go            # Result JSON
+│   ├── timeline.go          # Server goroutines and RSS over a run
 │   ├── engine/              # Benchmark engine
 │   │   ├── engine.go        # Closed-loop engine
 │   │   ├── openloop.go      # Open-loop (fixed rate) engine
@@ -42,6 +44,7 @@ tools/benchmark
 │       ├── dist.go          # Payload size distributions
 │       └── payload.go       # Random payload generator
 ├── internal/
+│   ├── generate/            # Generate stream schedule of the servers
 │   ├── response/            # Response payloads of the servers
 │   └── rtstats/             # pprof and runtime stats endpoint
 ├── server/                  # Server demos
@@ -51,15 +54,18 @@ tools/benchmark
 │   │   └── pom.xml
 │   └── grpc/                # gRPC server
 │       └── main.go
+├── slowclient/              # Holds streams unread, like a stalled consumer
 ├── proto/                   # Protocol definitions and generated code
 │   ├── benchmark.proto      # Protobuf definition
 │   ├── benchmark.pb.go      # Generated Go code
 │   ├── benchmark_grpc.pb.go # Generated gRPC code
 │   └── benchmark.triple.go  # Generated Triple code
 ├── scripts/                 # Automation scripts
+│   ├── common.sh            # CPU pinning and helpers shared by the runners
 │   ├── gen_code.sh          # Protobuf code generation
 │   ├── run_all.sh           # Run all benchmarks
 │   ├── run_ramp.sh          # Open-loop ramp with knee detection and profiles
+│   ├── run_stream.sh        # AI streaming with and without slow clients
 │   └── run_single.sh        # Run single benchmark
 ├── config.yaml              # Benchmark configuration
 ├── README.md                # English documentation
@@ -229,6 +235,73 @@ The paper gives the medians per method and the tails over all RPCs; the preset
 uses them as one distribution, and draws request and response sizes
 independently.
 
+## AI Streaming
+
+`--mode generate` opens server streams shaped like LLM inference. The client
+sends a prompt of `--payload` bytes; the server waits `--first-chunk-delay`
+(the prefill), then sends `--chunks` chunks of `--chunk-size` bytes, one every
+`--chunk-interval` (the decode step). The server follows an absolute schedule
+from the start of the stream, so a late chunk does not delay the ones after
+it, and stamps each chunk with the time it handed it to `Send`. The Dubbo-Go
+and gRPC servers implement it.
+
+```bash
+go run ./client --mode generate --concurrency 50 \
+  --chunks 100 --chunk-size 64 --chunk-interval 20ms --first-chunk-delay 100ms
+```
+
+It runs with `--load closed`: `--concurrency` sets the number of concurrent
+streams, and `qps` counts streams completed per second. Each worker delays
+its first stream by a random part of the stream's duration, so the streams do
+not open and finish in lockstep; keep `--warmup` longer than one stream. The open-loop window
+counts calls that start and end inside it, which leaves out the tail of every
+multi-second stream. `latency_ms` covers whole streams, and a stream that ends
+before its last chunk counts as a failure. Each step adds a `stream` object:
+
+| Field | Meaning |
+|-------|---------|
+| `streams`, `streams_per_sec` | Streams that delivered every chunk and ended inside the window |
+| `chunks` | Chunks those streams delivered |
+| `ttft_ms` | Time to the first chunk |
+| `ttft_overhead_ms` | `ttft_ms` minus `--first-chunk-delay`: what the framework and the network add |
+| `chunk_gap_ms` | Time between consecutive chunks of a stream, against `--chunk-interval` |
+| `chunk_lag_ms` | Arrival time minus the server's send stamp (same host clock) |
+| `stretch` | Stream duration over its ideal, `--first-chunk-delay` + (`--chunks` − 1) × `--chunk-interval` |
+
+### Slow Clients
+
+`slowclient` holds streams open without reading them, like a consumer that
+stalled. It speaks gRPC, so it works against both servers. Its `--streams`
+streams (spread over `--conns` connections) open at once, read their first
+chunk and stop reading for `--hold`; the server's `Send` blocks once the
+stream's flow-control window (`--window`, 64 KiB) is full. After the hold a
+stream reads at most two windows of chunks: an error there means the server
+reset it, reading past it means it is still open, and the stream is then
+canceled and replaced. The first holds are staggered so the streams cycle at
+different times. A stream asks for `--chunks` chunks of `--chunk-size` bytes
+every `--chunk-interval` (default 1 KiB every 1ms), enough to fill the window
+at once; `--duration` and `--report` bound the run and write its summary.
+
+`scripts/run_stream.sh` runs the normal streams alone and next to the slow
+streams, and for Dubbo-Go with and without a stream send timeout on the
+server (`--stream-send-timeout`):
+
+```bash
+./scripts/run_stream.sh dubbo-go   # slow streams 0 and 200, timeout off and 5s
+./scripts/run_stream.sh grpc       # slow streams 0 and 200
+SLOW_STREAMS="0 50 200" SEND_TIMEOUTS="0 2s" ./scripts/run_stream.sh dubbo-go
+```
+
+Each run writes `data/<name>.json` with a `server_timeline` (server goroutines
+and RSS every `--timeline`, `t` in seconds from `timeline_start`; the step's
+`window_start` marks the window) and, with slow streams,
+`data/<name>.slowclient.json` (`opened`, `reset_by_server`, `held_to_end`,
+`stalled`). A Dubbo-Go server resets a timed-out stream with RST_STREAM, which
+gRPC clients report as `Internal` in `reset_codes`.
+Compare the normal streams' `ttft_ms` and `chunk_gap_ms` P99 across the slow
+counts, and the server goroutines: a stalled stream holds its handler until
+the send timeout resets it or the client lets go.
+
 ## Command Line Parameters
 
 | Parameter | Description | Default |
@@ -240,6 +313,10 @@ independently.
 | `--serialization` | Serialization protocol | protobuf |
 | `--compression` | Compression strategy | none |
 | `--mode` | Call mode | unary |
+| `--chunks` | Chunks per Generate stream | 100 |
+| `--chunk-size` | Bytes per Generate chunk | 64 |
+| `--chunk-interval` | Time between Generate chunks | 20ms |
+| `--first-chunk-delay` | Time before the first Generate chunk | 100ms |
 | `--load` | Load model: closed / open / ramp | closed |
 | `--concurrency` | Concurrency level (closed) | 100 |
 | `--rate` | Target QPS (open) | 1000 |
@@ -255,6 +332,7 @@ independently.
 | `--server-pprof` | Server pprof address, for runtime stats and profiles | - |
 | `--server-cpus` | Server CPUs when `--server-pprof` is unavailable | 0 |
 | `--pprof` | Expose the client's pprof on this address | - |
+| `--timeline` | Sample the server's goroutines and RSS at this interval | 0 (off) |
 | `--profile-dir` | Write CPU profiles here | - |
 | `--profile-seconds` | Length of each CPU profile | 10s |
 | `--output` | Result directory | ./data |
@@ -269,7 +347,7 @@ independently.
 | `--framework` | dubbo-go / dubbo-java / grpc |
 | `--serialization` | hessian2 / protobuf / msgpack |
 | `--compression` | none / default / fastest |
-| `--mode` | unary / streaming |
+| `--mode` | unary / streaming / generate |
 
 Triple gzips responses of 512 B or more whenever the client accepts gzip, which
 dubbo-go clients always do. gRPC and Dubbo Java servers answer uncompressed
@@ -289,7 +367,8 @@ go run main.go --serialization protobuf --compression none --port 20000 --pprof 
 cd server/grpc
 go run main.go --port 50051 --pprof 127.0.0.1:6061
 
-# Both servers take --mutex-profile-fraction and --block-profile-rate
+# Both servers take --mutex-profile-fraction and --block-profile-rate; the
+# Dubbo-Go server also takes --stream-send-timeout
 
 # Dubbo-Java Server
 cd server/dubbo-java

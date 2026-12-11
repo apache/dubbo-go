@@ -47,11 +47,19 @@ var filler = sync.OnceValue(func() []byte {
 	return b
 })
 
+// Bytes returns n random bytes, at most MaxSize. Callers must not modify them.
+func Bytes(n int) []byte {
+	if n <= 0 {
+		return nil
+	}
+	return filler()[:min(n, MaxSize)]
+}
+
 // Payload returns response_size bytes when the request sets it, and echoes
 // the request payload otherwise.
 func Payload(req *benchmark.BenchmarkRequest) []byte {
 	if n := int(req.GetResponseSize()); n > 0 {
-		return filler()[:min(n, MaxSize)]
+		return Bytes(n)
 	}
 	return req.GetPayload()
 }
