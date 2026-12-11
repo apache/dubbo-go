@@ -30,18 +30,32 @@ import (
 	"sync/atomic"
 )
 
-type untrackKey struct{}
+type gaugeKey struct{}
 
-// UntrackRequest releases the active-request count for the request carrying
-// ctx before its handler returns. Calling it more than once or outside Handler
-// is a no-op.
-func UntrackRequest(ctx context.Context) {
+// WithGauge binds gauge to ctx so long-lived handlers served under a counted
+// transport can temporarily exclude themselves via PauseRequest without adding
+// per-request overhead to Handler. Bind it once in http.Server.BaseContext.
+func WithGauge(ctx context.Context, gauge *Gauge) context.Context {
+	if ctx == nil || gauge == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, gaugeKey{}, gauge)
+}
+
+// PauseRequest subtracts 1 from the gauge bound to ctx via WithGauge and
+// returns a restore function that adds 1 back once. Outside a bound server
+// request it returns a no-op so uncounted transports never underflow.
+func PauseRequest(ctx context.Context) func() {
 	if ctx == nil {
-		return
+		return func() {}
 	}
-	if release, ok := ctx.Value(untrackKey{}).(func()); ok {
-		release()
+	gauge, ok := ctx.Value(gaugeKey{}).(*Gauge)
+	if !ok || gauge == nil {
+		return func() {}
 	}
+	gauge.n.Add(-1)
+	var once sync.Once
+	return func() { once.Do(func() { gauge.n.Add(1) }) }
 }
 
 // Gauge is a live count read by the metrics collector.
@@ -111,12 +125,7 @@ func Listener(ln net.Listener, gauge *Gauge) net.Listener {
 func Handler(h http.Handler, gauge *Gauge) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gauge.n.Add(1)
-		var once sync.Once
-		release := func() { once.Do(func() { gauge.n.Add(-1) }) }
-		defer release()
-		if r != nil {
-			r = r.WithContext(context.WithValue(r.Context(), untrackKey{}, release))
-		}
+		defer gauge.n.Add(-1)
 		h.ServeHTTP(w, r)
 	})
 }

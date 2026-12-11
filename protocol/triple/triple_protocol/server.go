@@ -92,11 +92,13 @@ func ServerStopping(ctx context.Context) <-chan struct{} {
 	return ch
 }
 
-// UntrackStream releases the active-stream transport count for the request
-// carrying ctx before the handler returns. Long-lived handlers, such as health
-// watches, call it so they do not appear as in-flight streams.
-func UntrackStream(ctx context.Context) {
-	transportstat.UntrackRequest(ctx)
+// PauseStream temporarily removes the current request from the Triple TCP
+// active-stream gauge until the returned restore function is called.
+// Long-lived handlers, such as health watches, defer the returned function so
+// they do not appear as in-flight streams while keeping normal RPCs free of
+// per-request overhead.
+func PauseStream(ctx context.Context) func() {
+	return transportstat.PauseRequest(ctx)
 }
 
 // newStopSignal starts a run: requests served from now on observe its stop.
@@ -107,7 +109,8 @@ func (s *Server) newStopSignal() *stopSignal {
 }
 
 func (sig *stopSignal) baseContext(net.Listener) context.Context {
-	return context.WithValue(context.Background(), stoppingKey{}, sig.ch)
+	ctx := context.WithValue(context.Background(), stoppingKey{}, sig.ch)
+	return transportstat.WithGauge(ctx, &transportstat.ProviderStreams)
 }
 
 func (sig *stopSignal) connContext(ctx context.Context, _ *quic.Conn) context.Context {

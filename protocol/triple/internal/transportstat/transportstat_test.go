@@ -90,33 +90,31 @@ func TestHandlerCountsServingRequests(t *testing.T) {
 	assert.EqualValues(t, 0, g.Value())
 }
 
-func TestHandlerUntrackRequestReleasesOnce(t *testing.T) {
-	// Outside Handler, UntrackRequest is a no-op.
-	UntrackRequest(context.Background())
-
+func TestPauseRequestRestoresOnce(t *testing.T) {
+	// Outside a bound context, PauseRequest is a no-op and never underflows.
 	var g Gauge
-	var before, afterUntrack, afterSecondUntrack int64
-	h := Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		before = g.Value()
-		UntrackRequest(r.Context())
-		afterUntrack = g.Value()
-		UntrackRequest(r.Context())
-		afterSecondUntrack = g.Value()
-	}), &g)
-
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil))
-	assert.Equal(t, int64(1), before)
-	assert.Equal(t, int64(0), afterUntrack)
-	assert.Equal(t, int64(0), afterSecondUntrack)
+	restoreNoop := PauseRequest(context.Background())
+	assert.Equal(t, int64(0), g.Value())
+	restoreNoop()
 	assert.Equal(t, int64(0), g.Value())
 
-	// A nil request still increments and decrements safely.
-	var nilReqDuring int64
-	hNil := Handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		nilReqDuring = g.Value()
+	var before, paused, restored, restoredAgain int64
+	h := Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		before = g.Value()
+		restore := PauseRequest(r.Context())
+		paused = g.Value()
+		restore()
+		restored = g.Value()
+		restore()
+		restoredAgain = g.Value()
 	}), &g)
-	hNil.ServeHTTP(nil, nil)
-	assert.Equal(t, int64(1), nilReqDuring)
+
+	req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(WithGauge(context.Background(), &g))
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	assert.Equal(t, int64(1), before)
+	assert.Equal(t, int64(0), paused)
+	assert.Equal(t, int64(1), restored)
+	assert.Equal(t, int64(1), restoredAgain)
 	assert.Equal(t, int64(0), g.Value())
 }
 

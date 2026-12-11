@@ -111,7 +111,7 @@ func TestHealthWatchUntracksProviderStream(t *testing.T) {
 
 	var g transportstat.Gauge
 	watchStream := &stubWatchServer{sent: make(chan *healthpb.HealthCheckResponse, 1)}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(transportstat.WithGauge(context.Background(), &g))
 	defer cancel()
 
 	done := make(chan struct{})
@@ -140,6 +140,30 @@ func TestHealthWatchUntracksProviderStream(t *testing.T) {
 	}
 	assert.Equal(t, int64(0), g.Value())
 
+	// Without a bound TCP gauge (e.g. HTTP/3 or direct call), Watch must not underflow.
+	uncountedStream := &stubWatchServer{sent: make(chan *healthpb.HealthCheckResponse, 1)}
+	uncountedCtx, cancelUncounted := context.WithCancel(context.Background())
+	defer cancelUncounted()
+	uncountedDone := make(chan struct{})
+	go func() {
+		defer close(uncountedDone)
+		_ = s.Watch(uncountedCtx, &healthpb.HealthCheckRequest{Service: testService}, uncountedStream)
+	}()
+	select {
+	case msg := <-uncountedStream.sent:
+		require.Equal(t, healthpb.HealthCheckResponse_SERVING, msg.GetStatus())
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for uncounted health watch status")
+	}
+	assert.Equal(t, int64(0), g.Value())
+	cancelUncounted()
+	select {
+	case <-uncountedDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for uncounted health watch to exit")
+	}
+	assert.Equal(t, int64(0), g.Value())
+
 	// Check remains counted while serving.
 	var (
 		checkDuring int64
@@ -150,7 +174,7 @@ func TestHealthWatchUntracksProviderStream(t *testing.T) {
 		checkResp, checkErr = s.Check(r.Context(), &healthpb.HealthCheckRequest{Service: testService})
 		checkDuring = g.Value()
 	}), &g)
-	checkHandler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, healthpb.HealthCheckProcedure, nil))
+	checkHandler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, healthpb.HealthCheckProcedure, nil).WithContext(transportstat.WithGauge(context.Background(), &g)))
 	require.NoError(t, checkErr)
 	require.Equal(t, healthpb.HealthCheckResponse_SERVING, checkResp.GetStatus())
 	assert.Equal(t, int64(1), checkDuring)
