@@ -61,8 +61,10 @@ type Statistics struct {
 	OfferedQPS float64
 	// QPS is the number of successful calls completed per second of the
 	// window.
-	QPS    float64
-	Window time.Duration
+	QPS float64
+	// MeasureStart is when the window opened; it closes Window later.
+	MeasureStart time.Time
+	Window       time.Duration
 	// Interrupted is set when the run was canceled before its window ended.
 	Interrupted bool
 
@@ -160,6 +162,12 @@ func computeStatistics(shards []*shard, dropped int64, lags []time.Duration, win
 		s.DispatchLagMax = lags[len(lags)-1]
 	}
 	return s
+}
+
+// Percentile returns the nearest-rank p quantile (0 < p <= 1) of sorted,
+// which must be non-empty and in ascending order.
+func Percentile(sorted []time.Duration, p float64) time.Duration {
+	return percentile(sorted, p)
 }
 
 // percentile returns the nearest-rank percentile of sorted values.

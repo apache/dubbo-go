@@ -35,6 +35,7 @@ import (
 )
 
 import (
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/generate"
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/response"
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/rtstats"
 	benchmark "dubbo.apache.org/dubbo-go/v3/tools/benchmark/proto"
@@ -70,6 +71,10 @@ func (s *benchmarkServiceImpl) StreamCall(stream benchmark.BenchmarkService_Stre
 			return err
 		}
 	}
+}
+
+func (s *benchmarkServiceImpl) Generate(req *benchmark.GenerateRequest, stream benchmark.BenchmarkService_GenerateServer) error {
+	return generate.Serve(stream.Context(), req, stream.Send)
 }
 
 func main() {

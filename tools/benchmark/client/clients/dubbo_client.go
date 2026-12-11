@@ -20,6 +20,7 @@ package clients
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 import (
@@ -98,6 +99,20 @@ func (c *DubboGoClient) streamCall(ctx context.Context, req *benchmark.Benchmark
 	}
 
 	return nil
+}
+
+// Generate opens a Generate stream and hands every chunk to onChunk with the
+// time it arrived. It returns the stream's error, nil after a clean end.
+func (c *DubboGoClient) Generate(ctx context.Context, req *benchmark.GenerateRequest, onChunk func(*benchmark.GenerateChunk, time.Time)) error {
+	stream, err := c.client.Generate(ctx, req)
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	for stream.Recv() {
+		onChunk(stream.Msg(), time.Now())
+	}
+	return stream.Err()
 }
 
 func (c *DubboGoClient) Close() error {

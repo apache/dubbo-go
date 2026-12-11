@@ -19,7 +19,10 @@ package clients
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"time"
 )
 
 import (
@@ -87,6 +90,27 @@ func (c *GrpcClient) streamCall(ctx context.Context, req *benchmark.BenchmarkReq
 
 	_, err = stream.Recv()
 	return err
+}
+
+// Generate opens a Generate stream and hands every chunk to onChunk with the
+// time it arrived. It returns the stream's error, nil after a clean end.
+func (c *GrpcClient) Generate(ctx context.Context, req *benchmark.GenerateRequest, onChunk func(*benchmark.GenerateChunk, time.Time)) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := c.client.Generate(ctx, req)
+	if err != nil {
+		return err
+	}
+	for {
+		chunk, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		onChunk(chunk, time.Now())
+	}
 }
 
 func (c *GrpcClient) Close() error {

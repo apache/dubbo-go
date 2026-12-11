@@ -55,6 +55,10 @@ type Result struct {
 	// before the capacity knee.
 	LatencyKnee *LatencyKnee `json:"latency_knee,omitempty"`
 	Profiles    []Profile    `json:"profiles,omitempty"`
+	// ServerTimeline samples the server over the whole run (--timeline);
+	// its t counts seconds from TimelineStart.
+	TimelineStart  string          `json:"timeline_start,omitempty"`
+	ServerTimeline []TimelinePoint `json:"server_timeline,omitempty"`
 }
 
 type Params struct {
@@ -74,6 +78,15 @@ type Params struct {
 	Warmup        string    `json:"warmup"`
 	Duration      string    `json:"duration"`
 	Timeout       string    `json:"timeout"`
+	// Generate describes the stream of the generate call mode.
+	Generate *GenerateParams `json:"generate,omitempty"`
+}
+
+type GenerateParams struct {
+	FirstChunkDelay string `json:"first_chunk_delay"`
+	Chunks          int    `json:"chunks"`
+	ChunkSize       int    `json:"chunk_size"`
+	ChunkInterval   string `json:"chunk_interval"`
 }
 
 type Env struct {
@@ -117,7 +130,9 @@ type Step struct {
 	TargetQPS  float64 `json:"target_qps,omitempty"`
 	OfferedQPS float64 `json:"offered_qps,omitempty"`
 	// QPS counts the successes completed per second of the window.
-	QPS           float64 `json:"qps"`
+	QPS float64 `json:"qps"`
+	// WindowStart is when the measurement window opened.
+	WindowStart   string  `json:"window_start,omitempty"`
 	WindowSeconds float64 `json:"window_seconds"`
 	// Interrupted is set when a signal cut the window short.
 	Interrupted bool    `json:"interrupted,omitempty"`
@@ -139,6 +154,8 @@ type Step struct {
 	// LatencyDegraded is set on ramp steps whose P99 grew past the limit.
 	LatencyDegraded bool   `json:"latency_degraded,omitempty"`
 	LatencyReason   string `json:"latency_reason,omitempty"`
+	// Stream describes the Generate streams of the step.
+	Stream *StreamResult `json:"stream,omitempty"`
 }
 
 // Knee is the capacity knee: where a ramp stopped delivering its target rate.
@@ -184,6 +201,9 @@ func newStep(s *engine.Statistics) *Step {
 		Dropped:       s.Dropped,
 		Total:         s.Total,
 		SuccessRate:   s.SuccessRate,
+	}
+	if !s.MeasureStart.IsZero() {
+		st.WindowStart = s.MeasureStart.UTC().Format(time.RFC3339Nano)
 	}
 	if s.Success > 0 {
 		st.LatencyMs = &Latency{

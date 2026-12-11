@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 )
 
 import (
@@ -32,6 +33,7 @@ import (
 )
 
 import (
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/generate"
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/response"
 	benchmark "dubbo.apache.org/dubbo-go/v3/tools/benchmark/proto"
 )
@@ -59,6 +61,10 @@ func (echoServer) StreamCall(stream benchmark.BenchmarkService_StreamCallServer)
 	}
 }
 
+func (echoServer) Generate(req *benchmark.GenerateRequest, stream benchmark.BenchmarkService_GenerateServer) error {
+	return generate.Serve(stream.Context(), req, stream.Send)
+}
+
 func startEcho(t *testing.T) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -83,4 +89,25 @@ func TestGrpcClientCalls(t *testing.T) {
 			require.NoError(t, c.Call(context.Background(), make([]byte, response.MaxSize), response.MaxSize))
 		})
 	}
+}
+
+func TestGrpcClientGenerate(t *testing.T) {
+	c, err := NewGrpcClient(startEcho(t), "generate")
+	require.NoError(t, err)
+	defer c.Close()
+
+	var got []int32
+	req := &benchmark.GenerateRequest{ChunkCount: 5, ChunkSize: 8, ChunkIntervalUs: 1000}
+	err = c.Generate(context.Background(), req, func(chunk *benchmark.GenerateChunk, at time.Time) {
+		got = append(got, chunk.GetIndex())
+		assert.Len(t, chunk.GetData(), 8)
+		assert.False(t, at.IsZero())
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []int32{0, 1, 2, 3, 4}, got)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err = c.Generate(ctx, &benchmark.GenerateRequest{ChunkCount: 2, ChunkIntervalUs: time.Hour.Microseconds()}, func(*benchmark.GenerateChunk, time.Time) {})
+	require.Error(t, err, "a stream cut by the deadline fails")
 }
