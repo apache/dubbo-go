@@ -18,6 +18,7 @@
 package rpc
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -46,11 +47,29 @@ func buildLabels(url *common.URL, invocation base.Invocation) map[string]string 
 		constant.TagHostname:           common.GetLocalHostName(),
 		constant.TagIp:                 common.GetLocalIp(),
 		constant.TagInterface:          url.Service(),
-		constant.TagMethod:             invocation.MethodName(),
+		constant.TagMethod:             methodLabel(url, invocation),
 		constant.TagGroup:              url.Group(),
 		constant.TagVersion:            url.GetParam(constant.VersionKey, ""),
 		constant.TagProtocol:           metricProtocol(url),
 	}
+}
+
+// methodLabel returns the method label of invocation: for a generic call, the
+// method it invokes. On the provider that name is request data, so it is kept
+// only when the service exports the method, and the label is $invoke
+// otherwise.
+func methodLabel(url *common.URL, invocation base.Invocation) string {
+	method := invocation.ActualMethodName()
+	if method == invocation.MethodName() || isConsumer(url) {
+		return method
+	}
+	if (url.Protocol == constant.RegistryProtocol || url.Protocol == constant.ServiceRegistryProtocol) && url.SubURL != nil {
+		url = url.SubURL
+	}
+	if slices.Contains(url.Methods, method) {
+		return method
+	}
+	return invocation.MethodName()
 }
 
 // metricProtocol returns the RPC protocol (e.g. "dubbo", "tri") of url. A

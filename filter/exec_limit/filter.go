@@ -59,6 +59,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/filter"
 	_ "dubbo.apache.org/dubbo-go/v3/filter/handler"
 	dubboLogger "dubbo.apache.org/dubbo-go/v3/logger"
@@ -149,6 +150,7 @@ func (f *executeLimitFilter) Invoke(ctx context.Context, invoker base.Invoker, i
 		if err != nil {
 			logger.CtxWarnf(ctx, "[Filter][ExecLimit] get rejected execution handler failed, err=%v", err)
 		} else {
+			rpcerror.RecordKind(ctx, rpcerror.KindLimit)
 			return rejectedExecutionHandler.RejectedExecution(ivkURL, invocation)
 		}
 	}
