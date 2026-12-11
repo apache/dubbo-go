@@ -160,7 +160,7 @@ func TestCompressionPoolResetsCompressorOncePerMessage(t *testing.T) {
 		},
 	)
 	const messages = 8
-	for i := 0; i < messages; i++ {
+	for i := range messages {
 		message := strings.Repeat("message ", i+1)
 		compressed := bytes.NewBuffer(nil)
 		if err := pool.Compress(compressed, bytes.NewBufferString(message)); err != nil {
@@ -295,7 +295,7 @@ func TestCompressionPoolDefersStateRelease(t *testing.T) {
 		},
 	)
 	const messages = 8
-	for i := 0; i < messages; i++ {
+	for i := range messages {
 		if err := pool.Compress(bytes.NewBuffer(nil), bytes.NewBufferString("message")); err != nil {
 			t.Fatalf("compress message %d: %v", i, err)
 		}

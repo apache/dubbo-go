@@ -627,10 +627,10 @@ func setRunScriptEnv() *goja.Runtime {
 
 	getArgs := func() ([]base.Invoker, *invocation.RPCInvocation, context.Context) {
 		return []base.Invoker{
-				newScriptInvokerImpl(srcInvoker1), newScriptInvokerImpl(srcInvoker2), newScriptInvokerImpl(srcInvoker3),
-			}, invocation.NewRPCInvocation("GetUser", nil, map[string]any{
-				"attachmentKey": []string{"attachmentValue"},
-			}), context.TODO()
+			newScriptInvokerImpl(srcInvoker1), newScriptInvokerImpl(srcInvoker2), newScriptInvokerImpl(srcInvoker3),
+		}, invocation.NewRPCInvocation("GetUser", nil, map[string]any{
+			"attachmentKey": []string{"attachmentValue"},
+		}), context.TODO()
 	}
 
 	invokers, invocation, context := getArgs()
