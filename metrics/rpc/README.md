@@ -104,7 +104,7 @@ Every RPC series carries exactly these labels, on both sides:
 | `hostname` | Local host name | 1 per process |
 | `ip` | Local IP | 1 per process |
 | `interface` | Service interface, e.g. `org.apache.dubbo.UserService` | Bounded by code |
-| `method` | RPC method name | Bounded by code |
+| `method` | RPC method name; on the provider, `unknown` when the service does not export the requested method | Bounded by code |
 | `group` | Service group, empty when unset | Bounded by config |
 | `version` | Service version, empty when unset | Bounded by config |
 | `protocol` | RPC protocol from the service URL: `dubbo`, `tri`, ... | Bounded by config |
@@ -123,9 +123,12 @@ Deliberately **not** labels:
 The series count of one RPC metric is roughly
 `instances x interfaces x methods x groups x versions x protocols`.
 `interface`, `method` and `protocol` are bounded by your code and
-configuration. The real cardinality risks are (a) generic invocations whose
-method names come from untrusted input and (b) dynamically generated groups or
-versions. Avoid both, or drop those labels with Prometheus `metric_relabel_configs`.
+configuration. The real cardinality risks are (a) generic invocations on the
+consumer, whose method names come from untrusted input, and (b) dynamically
+generated groups or versions. Avoid both, or drop those labels with Prometheus
+`metric_relabel_configs`. On the provider, a Dubbo request naming a method the
+service does not export is labeled `unknown`, so a caller cannot grow the
+series count with arbitrary method names.
 Series are created lazily: success-only traffic never creates failure series.
 
 ### Failure taxonomy (#3337)
@@ -248,6 +251,11 @@ sum by (interface) (rate(dubbo_provider_requests_business_failed_total[5m]))
   - Sentinel default-fallback rejections counted by the consumer go to limit.
 
   `requests_failed_total` is unchanged.
+- **New `method` label value.** A Dubbo provider call to a method the service
+  does not export is now labeled `method="unknown"` instead of the requested
+  name. It still counts as service_unavailable. Dashboards that selected such
+  calls by the requested method name should use `unknown`; label values are now
+  bounded by the exported methods.
 - **No renames.** No metric is renamed or removed. A few names still differ
   from the [Dubbo standard metrics](https://cn.dubbo.apache.org/zh-cn/overview/reference/metrics/standard_metrics/),
   and dubbo-go keeps its own names for compatibility:
