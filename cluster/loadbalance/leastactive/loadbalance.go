@@ -57,6 +57,9 @@ func (lb *leastActiveLoadBalance) Select(invokers []base.Invoker, invocation bas
 		return nil
 	}
 	if count == 1 {
+		if invokers[0] == nil || invokers[0].GetURL() == nil {
+			return nil
+		}
 		return invokers[0]
 	}
 
@@ -84,10 +87,16 @@ func (lb *leastActiveLoadBalance) Select(invokers []base.Invoker, invocation bas
 	now := time.Now().Unix()
 	for i := range count {
 		invoker := invokers[i]
-		// Active number
-		active := base.GetMethodActive(invoker.GetURL(), invocation.MethodName())
+		if invoker == nil {
+			continue
+		}
+		url := invoker.GetURL()
+		if url == nil {
+			continue
+		}
+		active := base.GetMethodActive(url, invocation.MethodName())
 		// current weight (maybe in warmUp)
-		afterWarmup := loadbalance.GetWeightAt(invoker, invocation, now)
+		afterWarmup := loadbalance.GetWeightForURLAt(url, invocation, now)
 		// save for later use
 		weights[i] = afterWarmup
 		// There are smaller active services
@@ -109,6 +118,9 @@ func (lb *leastActiveLoadBalance) Select(invokers []base.Invoker, invocation bas
 		}
 	}
 
+	if leastCount == 0 {
+		return nil
+	}
 	if leastCount == 1 {
 		return invokers[leastIndexes[0]]
 	}

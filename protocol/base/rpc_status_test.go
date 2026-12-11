@@ -53,11 +53,13 @@ func TestEndCount(t *testing.T) {
 	defer CleanAllStatus()
 
 	url, _ := common.NewURL(mockCommonDubboUrl)
+	BeginCount(url, "test")
+	EndCount(url, "test", 100, true)
 	EndCount(url, "test", 100, true)
 	urlStatus := GetURLStatus(url)
 	methodStatus := GetMethodStatus(url, "test")
-	assert.Equal(t, int32(-1), methodStatus.active.Load())
-	assert.Equal(t, int32(-1), urlStatus.active.Load())
+	assert.Zero(t, methodStatus.active.Load())
+	assert.Zero(t, urlStatus.active.Load())
 	assert.Equal(t, int32(1), methodStatus.total.Load())
 	assert.Equal(t, int32(1), urlStatus.total.Load())
 }
@@ -69,6 +71,7 @@ func TestEndCountMaxElapsedConcurrent(t *testing.T) {
 	require.NoError(t, err)
 	const method = "test"
 	const requests = 64
+	defer RetainURLStatus(url)()
 	statuses := []*RPCStatus{GetURLStatus(url), GetMethodStatus(url, method)}
 
 	start := make(chan struct{})
@@ -134,6 +137,126 @@ func TestRetainURLStatus(t *testing.T) {
 	assert.Same(t, url2MethodStatus, GetMethodStatus(url2, method))
 	assert.Equal(t, int32(1), url2ServiceStatus.GetTotal())
 	assert.Equal(t, int32(1), url2MethodStatus.GetTotal())
+}
+
+func TestBeginStatusCallStaleSnapshotDoesNotLeak(t *testing.T) {
+	defer CleanAllStatus()
+
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	const method = "test"
+
+	release := RetainURLStatus(url)
+	release()
+
+	a := BeginStatusCall(url, method)
+	b := BeginStatusCall(url, method)
+	assert.Equal(t, int32(2), GetMethodActive(url, method))
+	a.End(50, true)
+	assert.Equal(t, int32(1), GetMethodActive(url, method))
+	b.End(50, true)
+
+	assert.Zero(t, GetMethodActive(url, method))
+	_, exists := rpcStatistics.Load(url.Key())
+	assert.False(t, exists)
+}
+
+func TestStatusResetInvalidatesOldRelease(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	oldRelease := RetainURLStatus(url)
+	BeginCount(url, "m")
+	CleanAllStatus()
+	release := RetainURLStatus(url)
+	call := BeginStatusCall(url, "m")
+	oldRelease()
+	EndCount(url, "m", 1, false)
+	assert.Equal(t, int32(1), GetMethodActive(url, "m"))
+	call.End(1, true)
+	assert.Equal(t, int32(1), GetMethodStatus(url, "m").GetTotal())
+	release()
+	_, found := rpcStatistics.Load(url.Key())
+	assert.False(t, found)
+}
+
+func TestStatusLegacyCalls(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	key := url.Key()
+	release := RetainURLStatus(url)
+	BeginCount(url, "m")
+	EndCount(url, "another", 1, false)
+	assert.Equal(t, int32(1), GetURLStatus(url).GetActive())
+	release()
+	release = RetainURLStatus(url)
+	EndCount(url, "m", 1, true)
+	assert.Zero(t, GetMethodActive(url, "m"))
+	release()
+
+	for _, legacyFirst := range []bool{false, true} {
+		if legacyFirst {
+			BeginCount(url, "m")
+		}
+		call := BeginStatusCall(url, "m")
+		if !legacyFirst {
+			BeginCount(url, "m")
+		}
+		call.End(1, true)
+		assert.Equal(t, int32(1), GetMethodActive(url, "m"))
+		EndCount(url, "m", 1, true)
+		_, found := rpcStatistics.Load(key)
+		assert.False(t, found)
+	}
+
+	assert.Zero(t, GetURLStatus(url).GetActive())
+	assert.Zero(t, GetMethodStatus(url, "m").GetActive())
+	_, found := rpcStatistics.Load(key)
+	assert.False(t, found, "polling a removed URL must not recreate it")
+	call := BeginStatusCall(url, "m")
+	assert.Equal(t, int32(1), GetMethodStatus(url, "m").GetActive())
+	call.End(1, true)
+	_, found = rpcStatistics.Load(key)
+	assert.False(t, found)
+}
+
+func TestStatusRetainDuringEnd(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	for range 100 {
+		call := BeginStatusCall(url, "m")
+		start := make(chan struct{})
+		var release func()
+		var retained *RPCStatus
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			release = RetainURLStatus(url)
+			retained = GetURLStatus(url)
+		})
+		wg.Go(func() {
+			<-start
+			call.End(1, true)
+		})
+		close(start)
+		wg.Wait()
+		assert.Same(t, retained, GetURLStatus(url))
+		assert.Zero(t, retained.GetActive())
+		release()
+		_, found := rpcStatistics.Load(url.Key())
+		require.False(t, found)
+	}
+}
+
+func TestStatusNilURL(t *testing.T) {
+	BeginCount(nil, "m")
+	EndCount(nil, "m", 1, true)
+	BeginStatusCall(nil, "m").End(1, true)
+	assert.Zero(t, GetMethodActive(nil, "m"))
+	assert.Zero(t, GetURLStatus(nil).GetTotal())
+	assert.Zero(t, GetMethodStatus(nil, "m").GetTotal())
 }
 
 func TestGetMethodStatus(t *testing.T) {

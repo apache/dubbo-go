@@ -50,6 +50,7 @@ func TestFilterInvoke(t *testing.T) {
 			url, err := common.NewURL("dubbo://127.0.0.1:20000/ActiveStatusService")
 			require.NoError(t, err)
 			t.Cleanup(base.CleanAllStatus)
+			t.Cleanup(base.RetainURLStatus(url))
 
 			ctx := context.Background()
 			inv := invocation.NewRPCInvocation("test", nil, nil)
@@ -98,6 +99,7 @@ func TestFilterInvokeCompletesDetachedStatus(t *testing.T) {
 		require.Equal(t, int32(1), oldService.GetActive())
 		require.Equal(t, int32(1), oldMethod.GetActive())
 		releaseOld()
+		t.Cleanup(base.RetainURLStatus(url))
 
 		// A replacement can record its own attempt on the same invocation before the old one returns.
 		res := filter.Invoke(ctx, newInvoker, inv)
@@ -116,4 +118,33 @@ func TestFilterInvokeCompletesDetachedStatus(t *testing.T) {
 		assert.Zero(t, status.GetActive())
 		assert.Equal(t, int32(1), status.GetTotal())
 	}
+}
+
+func TestFilterInvokeNilAndPanic(t *testing.T) {
+	url, err := common.NewURL("dubbo://127.0.0.1:20000/ActiveStatusService")
+	require.NoError(t, err)
+	t.Cleanup(base.RetainURLStatus(url))
+	filter := activeFilter{}
+	ctx := context.Background()
+	inv := struct{ base.Invocation }{invocation.NewRPCInvocation("test", nil, nil)}
+	for _, res := range []result.Result{nil, (*result.RPCResult)(nil)} {
+		invoker := mock.NewMockInvoker(gomock.NewController(t))
+		invoker.EXPECT().GetURL().Return(url)
+		invoker.EXPECT().Invoke(ctx, inv).Return(res)
+		assert.Nil(t, filter.Invoke(ctx, invoker, inv))
+	}
+	invoker := mock.NewMockInvoker(gomock.NewController(t))
+	invoker.EXPECT().GetURL().Return(url)
+	invoker.EXPECT().Invoke(ctx, inv).Do(func(context.Context, base.Invocation) {
+		panic("downstream")
+	})
+	assert.PanicsWithValue(t, "downstream", func() { filter.Invoke(ctx, invoker, inv) })
+	status := base.GetMethodStatus(url, "test")
+	assert.Zero(t, status.GetActive())
+	assert.Equal(t, int32(3), status.GetFailed())
+
+	invoker.EXPECT().GetURL().Return(nil)
+	want := &result.RPCResult{}
+	invoker.EXPECT().Invoke(ctx, inv).Return(want)
+	assert.Same(t, want, filter.Invoke(ctx, invoker, inv))
 }

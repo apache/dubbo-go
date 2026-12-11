@@ -19,6 +19,7 @@ package active
 
 import (
 	"context"
+	"reflect"
 	"sync"
 )
 
@@ -56,8 +57,16 @@ func (f *activeFilter) Invoke(ctx context.Context, invoker base.Invoker, inv bas
 	startTime := base.CurrentTimeMillis()
 	// Keep the counters local because cluster attempts can share an invocation.
 	call := base.BeginStatusCall(invoker.GetURL(), inv.MethodName())
+	succeeded := false
+	defer func() {
+		call.End(base.CurrentTimeMillis()-startTime, succeeded)
+	}()
 	res := invoker.Invoke(ctx, inv)
-	call.End(base.CurrentTimeMillis()-startTime, res != nil && res.Error() == nil)
+	value := reflect.ValueOf(res)
+	if res == nil || (value.Kind() == reflect.Pointer && value.IsNil()) {
+		return nil
+	}
+	succeeded = res.Error() == nil
 	return res
 }
 
