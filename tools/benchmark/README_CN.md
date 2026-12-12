@@ -426,8 +426,8 @@ JSON 结构（`schema_version` 1；closed 和 open 填写 `result`，ramp 填写
 | 配置项 | 说明 |
 |--------|------|
 | `WithClientNoCheck()` | 跳过服务检查，减少不必要的开销 |
-| `MaxCallRecvMsgSize: 16MB` | 最大接收消息大小，支持大报文测试 |
-| `MaxCallSendMsgSize: 16MB` | 最大发送消息大小，支持大报文测试 |
+| `MaxCallRecvMsgSize: 16MiB` | 最大接收消息大小，支持大报文测试 |
+| `MaxCallSendMsgSize: 16MiB` | 最大发送消息大小，支持大报文测试 |
 
 ### Dubbo-Go 服务端优化
 
@@ -435,8 +435,8 @@ JSON 结构（`schema_version` 1；closed 和 open 填写 `result`，ramp 填写
 
 | 配置项 | 说明 |
 |--------|------|
-| `WithMaxServerRecvMsgSize("16MB")` | 最大接收消息大小 |
-| `WithMaxServerSendMsgSize("16MB")` | 最大发送消息大小 |
+| `WithMaxServerRecvMsgSize("16MiB")` | 最大接收消息大小 |
+| `WithMaxServerSendMsgSize("16MiB")` | 最大发送消息大小 |
 
 ## 许可证
 

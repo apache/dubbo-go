@@ -91,8 +91,8 @@ func main() {
 	startPprof(*pprofAddr)
 
 	tripleOpts := []triple.Option{
-		triple.WithMaxServerRecvMsgSize("16MB"),
-		triple.WithMaxServerSendMsgSize("16MB"),
+		triple.WithMaxServerRecvMsgSize("16MiB"),
+		triple.WithMaxServerSendMsgSize("16MiB"),
 	}
 	if *compression == "none" {
 		// Triple gzips responses of 512 B or more whenever the client accepts

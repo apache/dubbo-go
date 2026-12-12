@@ -87,8 +87,8 @@ func main() {
 	}
 
 	s := grpc.NewServer(
-		grpc.MaxRecvMsgSize(response.MaxSize),
-		grpc.MaxSendMsgSize(response.MaxSize),
+		grpc.MaxRecvMsgSize(response.MessageLimit),
+		grpc.MaxSendMsgSize(response.MessageLimit),
 	)
 	benchmark.RegisterBenchmarkServiceServer(s, &benchmarkServiceImpl{})
 

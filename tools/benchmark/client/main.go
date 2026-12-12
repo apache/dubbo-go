@@ -39,6 +39,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/client/clients"
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/client/engine"
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/client/monitor"
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/response"
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/rtstats"
 )
 
@@ -47,7 +48,7 @@ const (
 	FrameworkDubboJava = "dubbo-java"
 	FrameworkGRPC      = "grpc"
 	Separator          = "========================================"
-	MaxPayloadSize     = 16 * 1024 * 1024 // 16MB
+	MaxPayloadSize     = response.MaxSize
 	MinPayloadSize     = 1
 	MinConcurrency     = 1
 	MaxConcurrency     = 10000

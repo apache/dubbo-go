@@ -28,6 +28,7 @@ import (
 )
 
 import (
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/response"
 	benchmark "dubbo.apache.org/dubbo-go/v3/tools/benchmark/proto"
 )
 
@@ -40,8 +41,8 @@ type GrpcClient struct {
 func NewGrpcClient(addr string, callMode string) (*GrpcClient, error) {
 	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		// Match the 16 MB message limit of the benchmark servers.
-		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16<<20), grpc.MaxCallSendMsgSize(16<<20)),
+		// Match the message limit of the benchmark servers.
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(response.MessageLimit), grpc.MaxCallSendMsgSize(response.MessageLimit)),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gRPC client: %v", err)

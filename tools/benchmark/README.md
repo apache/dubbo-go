@@ -446,8 +446,8 @@ For best performance, Dubbo-Go client uses the following optimizations:
 | Configuration | Description |
 |---------------|-------------|
 | `WithClientNoCheck()` | Skip service check, reduce unnecessary overhead |
-| `MaxCallRecvMsgSize: 16MB` | Max receive message size for large payload tests |
-| `MaxCallSendMsgSize: 16MB` | Max send message size for large payload tests |
+| `MaxCallRecvMsgSize: 16MiB` | Max receive message size for large payload tests |
+| `MaxCallSendMsgSize: 16MiB` | Max send message size for large payload tests |
 
 ### Dubbo-Go Server Optimization
 
@@ -455,8 +455,8 @@ Server configuration includes the following optimizations:
 
 | Configuration | Description |
 |---------------|-------------|
-| `WithMaxServerRecvMsgSize("16MB")` | Max receive message size |
-| `WithMaxServerSendMsgSize("16MB")` | Max send message size |
+| `WithMaxServerRecvMsgSize("16MiB")` | Max receive message size |
+| `WithMaxServerSendMsgSize("16MiB")` | Max send message size |
 
 ## License
 

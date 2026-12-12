@@ -50,8 +50,8 @@ func NewDubboGoClient(addr string, serialization, compression, callMode string) 
 	service, err := benchmark.NewTripleBenchmarkService(cli,
 		client.WithURL(fmt.Sprintf("tri://%s/%s", addr, benchmark.BenchmarkServiceName)),
 		client.WithSerialization(serialization),
-		client.WithParam(constant.MaxCallRecvMsgSize, "16MB"),
-		client.WithParam(constant.MaxCallSendMsgSize, "16MB"),
+		client.WithParam(constant.MaxCallRecvMsgSize, "16MiB"),
+		client.WithParam(constant.MaxCallSendMsgSize, "16MiB"),
 		client.WithParam("compression", compression),
 	)
 	if err != nil {

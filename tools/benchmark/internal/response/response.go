@@ -27,9 +27,16 @@ import (
 	benchmark "dubbo.apache.org/dubbo-go/v3/tools/benchmark/proto"
 )
 
-// MaxSize bounds the response_size a request may ask for. It matches the
-// 16 MB message limit of the benchmark servers.
-const MaxSize = 16 * 1024 * 1024
+const (
+	// MessageLimit is the message size limit of the benchmark servers and
+	// clients. Triple takes it as "16MiB": its size strings use SI units,
+	// so "16MB" would mean 16,000,000 bytes.
+	MessageLimit = 16 << 20
+	// MaxSize bounds payloads and the response_size a request may ask for.
+	// It stays 64 bytes under MessageLimit, room for the other fields and
+	// the length prefixes of a message.
+	MaxSize = MessageLimit - 64
+)
 
 // filler holds random bytes, like the client's payloads, so compression
 // gains nothing on either direction. It is allocated on first use, so echo
