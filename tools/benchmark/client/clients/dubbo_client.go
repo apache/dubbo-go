@@ -36,7 +36,7 @@ type DubboGoClient struct {
 	compression string
 }
 
-func NewDubboGoClient(addr string, serialization, compression, callMode string) (*DubboGoClient, error) {
+func NewDubboGoClient(addr, serialization, compression, callMode string) (*DubboGoClient, error) {
 	cli, err := client.NewClient(
 		client.WithClientNoCheck(),
 		client.WithClientSerialization(serialization),

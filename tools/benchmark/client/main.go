@@ -144,13 +144,20 @@ func validateChoices() {
 	if !validLoads[*load] {
 		logger.Fatalf("Invalid load: %s. Valid values: closed, open, ramp", *load)
 	}
-	if *framework == FrameworkDubboJava && *callMode != "unary" {
+	if *framework == FrameworkDubboJava {
+		validateDubboJava()
+	}
+}
+
+// validateDubboJava checks what the Dubbo-Java server supports.
+func validateDubboJava() {
+	if *callMode != "unary" {
 		logger.Fatalf("Invalid call mode for dubbo-java: %s. Only unary is supported", *callMode)
 	}
-	if *framework == FrameworkDubboJava && *serialization != "protobuf" {
+	if *serialization != "protobuf" {
 		logger.Fatalf("Invalid serialization for dubbo-java: %s. Only protobuf is supported", *serialization)
 	}
-	if *framework == FrameworkDubboJava && *responseDist != "" {
+	if *responseDist != "" {
 		logger.Fatalf("--response-dist needs a server that honors response_size; the dubbo-java server echoes")
 	}
 }
@@ -421,21 +428,31 @@ func (b *bench) ramp(ctx context.Context) ([]*Step, *Knee, *LatencyKnee, []Profi
 
 	var profiles []Profile
 	if knee.Found && *profileDir != "" && ctx.Err() == nil {
-		rates := []float64{knee.Rate}
-		if knee.LastHealthyRate > 0 {
-			rates = []float64{knee.LastHealthyRate, knee.Rate}
-		}
-		duration := max(b.cfg.duration, b.cfg.profileLength+time.Second)
-		for _, r := range rates {
-			logger.Infof("[INFO] Profiling at %g QPS", r)
-			_, _, p, err := b.open(ctx, r, b.cfg.warmup, duration, true)
-			if err != nil {
-				return nil, nil, nil, nil, err
-			}
-			profiles = append(profiles, p...)
+		var err error
+		if profiles, err = b.profileKnee(ctx, knee); err != nil {
+			return nil, nil, nil, nil, err
 		}
 	}
 	return steps, knee, latencyKnee, profiles, nil
+}
+
+// profileKnee reruns the knee and the step before it with CPU profiles.
+func (b *bench) profileKnee(ctx context.Context, knee *Knee) ([]Profile, error) {
+	rates := []float64{knee.Rate}
+	if knee.LastHealthyRate > 0 {
+		rates = []float64{knee.LastHealthyRate, knee.Rate}
+	}
+	duration := max(b.cfg.duration, b.cfg.profileLength+time.Second)
+	var profiles []Profile
+	for _, r := range rates {
+		logger.Infof("[INFO] Profiling at %g QPS", r)
+		_, _, p, err := b.open(ctx, r, b.cfg.warmup, duration, true)
+		if err != nil {
+			return nil, err
+		}
+		profiles = append(profiles, p...)
+	}
+	return profiles, nil
 }
 
 func logStep(s *Step) {
