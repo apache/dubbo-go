@@ -36,53 +36,74 @@ func ParseRates(spec string) ([]float64, error) {
 	if spec == "" {
 		return nil, fmt.Errorf("empty rate list")
 	}
-
-	var rates []float64
+	var (
+		rates []float64
+		err   error
+	)
 	if parts := strings.Split(spec, ":"); len(parts) == 3 {
-		var nums [3]float64
-		for i, p := range parts {
-			v, err := parseFinite(p)
-			if err != nil {
-				return nil, fmt.Errorf("invalid ramp %q: %w", spec, err)
-			}
-			nums[i] = v
-		}
-		startRate, stopRate, step := nums[0], nums[1], nums[2]
-		if step <= 0 || stopRate < startRate {
-			return nil, fmt.Errorf("invalid ramp %q: want start:stop:step with stop >= start and step > 0", spec)
-		}
-		if (stopRate-startRate)/step >= MaxRampSteps {
-			return nil, fmt.Errorf("invalid ramp %q: more than %d steps", spec, MaxRampSteps)
-		}
-		for i := 0; ; i++ {
-			r := startRate + float64(i)*step
-			if r > stopRate+step*1e-9 {
-				break
-			}
-			rates = append(rates, r)
-		}
+		rates, err = parseRange(spec, parts)
 	} else {
-		for p := range strings.SplitSeq(spec, ",") {
-			v, err := parseFinite(p)
-			if err != nil {
-				return nil, fmt.Errorf("invalid rate %q: %w", p, err)
-			}
-			rates = append(rates, v)
-		}
+		rates, err = parseList(spec)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if len(rates) > MaxRampSteps {
 		return nil, fmt.Errorf("invalid ramp %q: more than %d steps", spec, MaxRampSteps)
 	}
+	return rates, checkIncreasing(rates)
+}
 
-	for i, r := range rates {
-		if r <= 0 {
-			return nil, fmt.Errorf("rate must be positive, got %v", r)
+// parseRange expands start:stop:step, stop included.
+func parseRange(spec string, parts []string) ([]float64, error) {
+	var nums [3]float64
+	for i, p := range parts {
+		v, err := parseFinite(p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ramp %q: %w", spec, err)
 		}
-		if i > 0 && r <= rates[i-1] {
-			return nil, fmt.Errorf("rates must increase, got %v after %v", r, rates[i-1])
+		nums[i] = v
+	}
+	startRate, stopRate, step := nums[0], nums[1], nums[2]
+	if step <= 0 || stopRate < startRate {
+		return nil, fmt.Errorf("invalid ramp %q: want start:stop:step with stop >= start and step > 0", spec)
+	}
+	if (stopRate-startRate)/step >= MaxRampSteps {
+		return nil, fmt.Errorf("invalid ramp %q: more than %d steps", spec, MaxRampSteps)
+	}
+	var rates []float64
+	for i := 0; ; i++ {
+		r := startRate + float64(i)*step
+		if r > stopRate+step*1e-9 {
+			return rates, nil
 		}
+		rates = append(rates, r)
+	}
+}
+
+// parseList parses comma-separated rates.
+func parseList(spec string) ([]float64, error) {
+	var rates []float64
+	for p := range strings.SplitSeq(spec, ",") {
+		v, err := parseFinite(p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid rate %q: %w", p, err)
+		}
+		rates = append(rates, v)
 	}
 	return rates, nil
+}
+
+func checkIncreasing(rates []float64) error {
+	for i, r := range rates {
+		if r <= 0 {
+			return fmt.Errorf("rate must be positive, got %v", r)
+		}
+		if i > 0 && r <= rates[i-1] {
+			return fmt.Errorf("rates must increase, got %v after %v", r, rates[i-1])
+		}
+	}
+	return nil
 }
 
 func parseFinite(s string) (float64, error) {

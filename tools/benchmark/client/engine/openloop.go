@@ -50,7 +50,7 @@ type OpenLoopConfig struct {
 }
 
 func (c OpenLoopConfig) validate() error {
-	if !(c.Rate > 0) || math.IsInf(c.Rate, 0) {
+	if math.IsNaN(c.Rate) || c.Rate <= 0 || math.IsInf(c.Rate, 0) {
 		return fmt.Errorf("rate must be a positive finite number, got %v", c.Rate)
 	}
 	if c.Arrival != ArrivalConstant && c.Arrival != ArrivalPoisson {
@@ -100,8 +100,44 @@ func RunOpenLoop(ctx context.Context, cfg OpenLoopConfig, fn BenchmarkFunc) (*St
 	measureEnd := measureStart.Add(cfg.Duration)
 
 	jobs := make(chan job, cfg.MaxInFlight)
+	shards, wg := startWorkers(runCtx, cfg, fn, jobs, measureEnd)
+
+	seed := cfg.Seed
+	if seed == 0 {
+		seed = rand.Uint64()
+	}
+	rng := rand.New(rand.NewPCG(seed, seed>>1|1))
+	interval := float64(time.Second) / cfg.Rate
+	d := &dispatcher{
+		start:        start,
+		measureStart: measureStart,
+		measureEnd:   measureEnd,
+		jobs:         jobs,
+		gap: func() float64 {
+			if cfg.Arrival == ArrivalPoisson {
+				return rng.ExpFloat64() * interval
+			}
+			return interval
+		},
+	}
+	end := d.run(ctx)
+	// Once ctx is canceled, runCtx aborts the calls in flight and the
+	// workers discard their results.
+	close(jobs)
+	wg.Wait()
+	lags, dropped := d.lags, d.dropped
+
+	window := max(end.Sub(measureStart), 0)
+	stats := computeStatistics(shards, dropped, lags, window, cfg.Rate)
+	stats.Interrupted = ctx.Err() != nil
+	return stats, nil
+}
+
+// startWorkers starts MaxInFlight workers that take calls from jobs until it
+// is closed, each recording into its own shard.
+func startWorkers(runCtx context.Context, cfg OpenLoopConfig, fn BenchmarkFunc, jobs <-chan job, measureEnd time.Time) ([]*shard, *sync.WaitGroup) {
 	shards := make([]*shard, cfg.MaxInFlight)
-	var wg sync.WaitGroup
+	wg := &sync.WaitGroup{}
 	for i := range shards {
 		sh := &shard{}
 		shards[i] = sh
@@ -117,73 +153,72 @@ func RunOpenLoop(ctx context.Context, cfg OpenLoopConfig, fn BenchmarkFunc) (*St
 			}
 		})
 	}
+	return shards, wg
+}
 
-	seed := cfg.Seed
-	if seed == 0 {
-		seed = rand.Uint64()
-	}
-	rng := rand.New(rand.NewPCG(seed, seed>>1|1))
-	interval := float64(time.Second) / cfg.Rate
-	gap := func() float64 {
-		if cfg.Arrival == ArrivalPoisson {
-			return rng.ExpFloat64() * interval
-		}
-		return interval
-	}
+// dispatcher queues calls on the arrival schedule.
+type dispatcher struct {
+	start, measureStart, measureEnd time.Time
+	jobs                            chan<- job
+	gap                             func() float64
+	// offset is the next arrival in nanoseconds from start, kept in float to
+	// avoid drift.
+	offset  float64
+	lags    []time.Duration
+	dropped int64
+}
 
-	var (
-		lags    []time.Duration
-		dropped int64
-		offset  float64 // nanoseconds from start, kept in float to avoid drift
-		end     = measureEnd
-		timer   = time.NewTimer(0)
-	)
-	<-timer.C
-
-dispatch:
+// run queues calls until the schedule leaves the window or ctx is canceled,
+// and returns when the window ended.
+func (d *dispatcher) run(ctx context.Context) time.Time {
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
 	for {
-		now := time.Now()
-		next := start.Add(time.Duration(offset))
-		for !next.After(now) {
-			if !next.Before(measureEnd) {
-				break dispatch
-			}
-			measuring := !next.Before(measureStart)
-			queued := time.Now()
-			select {
-			case jobs <- job{queued: queued, measured: measuring}:
-				if measuring {
-					lags = append(lags, queued.Sub(next))
-				}
-			default:
-				if measuring {
-					dropped++
-				}
-			}
-			offset += gap()
-			next = start.Add(time.Duration(offset))
-		}
-		if !next.Before(measureEnd) {
-			break
+		next, ok := d.enqueueDue(time.Now())
+		if !ok {
+			return d.measureEnd
 		}
 		timer.Reset(time.Until(next))
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
-			if now := time.Now(); now.Before(measureEnd) {
-				end = now
+			if now := time.Now(); now.Before(d.measureEnd) {
+				return now
 			}
-			break dispatch
+			return d.measureEnd
 		}
 	}
-	timer.Stop()
-	// Once ctx is canceled, runCtx aborts the calls in flight and the
-	// workers discard their results.
-	close(jobs)
-	wg.Wait()
+}
 
-	window := max(end.Sub(measureStart), 0)
-	stats := computeStatistics(shards, dropped, lags, window, cfg.Rate)
-	stats.Interrupted = ctx.Err() != nil
-	return stats, nil
+// enqueueDue queues every call due by now and returns the next arrival; ok
+// is false once that arrival falls outside the window.
+func (d *dispatcher) enqueueDue(now time.Time) (next time.Time, ok bool) {
+	next = d.start.Add(time.Duration(d.offset))
+	for !next.After(now) {
+		if !next.Before(d.measureEnd) {
+			return next, false
+		}
+		d.enqueue(next)
+		d.offset += d.gap()
+		next = d.start.Add(time.Duration(d.offset))
+	}
+	return next, next.Before(d.measureEnd)
+}
+
+// enqueue hands a call due at due to a worker, or drops it when every worker
+// is busy and the queue is full. Only calls inside the window are counted.
+func (d *dispatcher) enqueue(due time.Time) {
+	measuring := !due.Before(d.measureStart)
+	queued := time.Now()
+	select {
+	case d.jobs <- job{queued: queued, measured: measuring}:
+		if measuring {
+			d.lags = append(d.lags, queued.Sub(due))
+		}
+	default:
+		if measuring {
+			d.dropped++
+		}
+	}
 }

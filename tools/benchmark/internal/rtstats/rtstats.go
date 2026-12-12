@@ -162,9 +162,15 @@ func Handler() http.Handler {
 	})
 }
 
-// Serve exposes net/http/pprof and Handler on addr until the process exits.
-// Bind it to a loopback address: pprof shows the command line and stacks.
+// Serve exposes Mux on addr until the process exits. Bind it to a loopback
+// address: pprof shows the command line and stacks.
 func Serve(addr string) error {
+	srv := &http.Server{Addr: addr, Handler: Mux(), ReadHeaderTimeout: 5 * time.Second}
+	return srv.ListenAndServe()
+}
+
+// Mux serves net/http/pprof under /debug/pprof/ and Handler on Path.
+func Mux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
 	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
@@ -172,8 +178,7 @@ func Serve(addr string) error {
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	mux.Handle(Path, Handler())
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	return srv.ListenAndServe()
+	return mux
 }
 
 // Fetch reads a Snapshot from a process started with Serve. base is

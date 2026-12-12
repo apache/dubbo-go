@@ -118,6 +118,14 @@ type settings struct {
 }
 
 func validateParams() settings {
+	validateChoices()
+	s := validateDurations()
+	validateLoad(&s)
+	return s
+}
+
+// validateChoices checks the framework, payload and call settings.
+func validateChoices() {
 	if !validFrameworks[*framework] {
 		logger.Fatalf("Invalid framework: %s. Valid values: dubbo-go, dubbo-java, grpc", *framework)
 	}
@@ -145,7 +153,9 @@ func validateParams() settings {
 	if *framework == FrameworkDubboJava && *responseDist != "" {
 		logger.Fatalf("--response-dist needs a server that honors response_size; the dubbo-java server echoes")
 	}
+}
 
+func validateDurations() settings {
 	var s settings
 	s.warmup = mustDuration("warmup", *warmupDuration)
 	s.duration = mustDuration("duration", *testDuration)
@@ -154,14 +164,18 @@ func validateParams() settings {
 	if s.duration <= 0 || s.timeout <= 0 || s.warmup < 0 {
 		logger.Fatalf("Durations must be positive (warmup may be zero)")
 	}
+	return s
+}
 
+// validateLoad checks the load model's flags and fills s.rates.
+func validateLoad(s *settings) {
 	switch *load {
 	case LoadClosed:
 		if *concurrency < MinConcurrency || *concurrency > MaxConcurrency {
 			logger.Fatalf("Invalid concurrency: %d. Must be between %d and %d", *concurrency, MinConcurrency, MaxConcurrency)
 		}
 	case LoadOpen:
-		if !(*rate > 0) || math.IsInf(*rate, 0) {
+		if math.IsNaN(*rate) || *rate <= 0 || math.IsInf(*rate, 0) {
 			logger.Fatalf("Invalid rate: %v. Must be a positive finite number", *rate)
 		}
 		s.rates = []float64{*rate}
@@ -183,7 +197,6 @@ func validateParams() settings {
 			logger.Fatalf("Invalid arrival: %s. Valid values: poisson, constant", *arrival)
 		}
 	}
-	return s
 }
 
 func mustDuration(name, v string) time.Duration {
@@ -220,12 +233,9 @@ func main() {
 	}
 	defer caller.Close()
 
-	var sysMonitor *monitor.SystemMonitor
-	if *serverPID != 0 {
-		sysMonitor = monitor.NewSystemMonitor(*serverPID, 1*time.Second)
-		sysMonitor.Start()
+	sysMonitor := startSysMonitor()
+	if sysMonitor != nil {
 		defer sysMonitor.Stop()
-		logger.Infof("[INFO] System monitor started, monitoring PID: %d", *serverPID)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -250,31 +260,37 @@ func main() {
 	b := &bench{cfg: cfg, obs: obs, call: call, name: r.Name, host: currentHost()}
 
 	logger.Info("[INFO] Starting benchmark...")
-	switch *load {
-	case LoadClosed:
-		r.Result, r.Profiles = b.closed(ctx)
-	case LoadOpen:
-		var stats *engine.Statistics
-		r.Result, stats, r.Profiles, err = b.open(ctx, cfg.rates[0], cfg.warmup, cfg.duration, *profileDir != "")
-		if err == nil {
-			logger.Info(stats.String())
-			logger.Infof("[INFO] Bottleneck: %s (%s)", r.Result.Bottleneck.Bottleneck, r.Result.Bottleneck.Reason)
-		}
-	case LoadRamp:
-		r.Steps, r.Knee, r.LatencyKnee, r.Profiles, err = b.ramp(ctx)
-	}
-	if err != nil {
+	if err := b.run(ctx, r); err != nil {
 		logger.Fatalf("Benchmark failed: %v", err)
 	}
+	addPeakRSS(r, sysMonitor)
+	saveResult(r)
+}
 
-	if sysMonitor != nil {
-		logger.Info(sysMonitor.String())
-		if r.Result != nil && r.Result.Server != nil {
-			_, peak := sysMonitor.GetSummary()
-			r.Result.Server.RSSMB = max(r.Result.Server.RSSMB, float64(peak)/1024/1024)
-		}
+func startSysMonitor() *monitor.SystemMonitor {
+	if *serverPID == 0 {
+		return nil
 	}
+	m := monitor.NewSystemMonitor(*serverPID, 1*time.Second)
+	m.Start()
+	logger.Infof("[INFO] System monitor started, monitoring PID: %d", *serverPID)
+	return m
+}
 
+// addPeakRSS reports the monitor's view of the server and keeps the larger
+// of its peak RSS and the window's reading.
+func addPeakRSS(r *Result, m *monitor.SystemMonitor) {
+	if m == nil {
+		return
+	}
+	logger.Info(m.String())
+	if r.Result != nil && r.Result.Server != nil {
+		_, peak := m.GetSummary()
+		r.Result.Server.RSSMB = max(r.Result.Server.RSSMB, float64(peak)/1024/1024)
+	}
+}
+
+func saveResult(r *Result) {
 	dir := *outputDir
 	if dir == "" {
 		dir = "data"
@@ -294,6 +310,25 @@ type bench struct {
 	call engine.BenchmarkFunc
 	name string
 	host host
+}
+
+// run measures with the load model of --load and fills r.
+func (b *bench) run(ctx context.Context, r *Result) error {
+	var err error
+	switch *load {
+	case LoadClosed:
+		r.Result, r.Profiles = b.closed(ctx)
+	case LoadOpen:
+		var stats *engine.Statistics
+		r.Result, stats, r.Profiles, err = b.open(ctx, b.cfg.rates[0], b.cfg.warmup, b.cfg.duration, *profileDir != "")
+		if err == nil {
+			logger.Info(stats.String())
+			logger.Infof("[INFO] Bottleneck: %s (%s)", r.Result.Bottleneck.Bottleneck, r.Result.Bottleneck.Reason)
+		}
+	case LoadRamp:
+		r.Steps, r.Knee, r.LatencyKnee, r.Profiles, err = b.ramp(ctx)
+	}
+	return err
 }
 
 // profile captures CPU profiles over the measurement window, or the first
@@ -410,22 +445,28 @@ func logStep(s *Step) {
 	}
 	line := fmt.Sprintf("target %8g | qps %8.0f | p50 %7.2fms | p99 %7.2fms | err %5.2f%% | lag p50/p99 %.3f/%.3fms",
 		s.TargetQPS, s.QPS, p50, p99, 100-s.SuccessRate, s.DispatchLagMs.P50, s.DispatchLagMs.P99)
+	logger.Info("[STEP] " + line + stepFindings(s))
+}
+
+// stepFindings formats the CPU readings and the verdicts of a ramp step.
+func stepFindings(s *Step) string {
+	var b strings.Builder
 	if s.Client != nil {
-		line += fmt.Sprintf(" | client cpu %.2f", s.Client.CPUCores)
+		fmt.Fprintf(&b, " | client cpu %.2f", s.Client.CPUCores)
 	}
 	if s.Server != nil {
-		line += fmt.Sprintf(" | server cpu %.2f", s.Server.CPUCores)
+		fmt.Fprintf(&b, " | server cpu %.2f", s.Server.CPUCores)
 	}
 	if s.LatencyDegraded {
-		line += " | P99 degraded"
+		b.WriteString(" | P99 degraded")
 	}
 	if s.Saturated {
-		line += " | SATURATED: " + s.SaturatedReason
+		b.WriteString(" | SATURATED: " + s.SaturatedReason)
 	}
 	if s.Bottleneck != nil {
-		line += " | " + s.Bottleneck.Bottleneck
+		b.WriteString(" | " + s.Bottleneck.Bottleneck)
 	}
-	logger.Info("[STEP] " + line)
+	return b.String()
 }
 
 // applyConfig fills the duration flags left unset from config.yaml.

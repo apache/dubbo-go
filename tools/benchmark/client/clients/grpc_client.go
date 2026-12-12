@@ -38,7 +38,7 @@ type GrpcClient struct {
 	callMode string
 }
 
-func NewGrpcClient(addr string, callMode string) (*GrpcClient, error) {
+func NewGrpcClient(addr, callMode string) (*GrpcClient, error) {
 	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		// Match the message limit of the benchmark servers.

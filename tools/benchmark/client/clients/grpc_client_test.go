@@ -1,0 +1,86 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *       http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package clients
+
+import (
+	"context"
+	"io"
+	"net"
+	"testing"
+)
+
+import (
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"google.golang.org/grpc"
+)
+
+import (
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/response"
+	benchmark "dubbo.apache.org/dubbo-go/v3/tools/benchmark/proto"
+)
+
+type echoServer struct {
+	benchmark.UnimplementedBenchmarkServiceServer
+}
+
+func (echoServer) UnaryCall(_ context.Context, req *benchmark.BenchmarkRequest) (*benchmark.BenchmarkResponse, error) {
+	return &benchmark.BenchmarkResponse{Payload: response.Payload(req)}, nil
+}
+
+func (echoServer) StreamCall(stream benchmark.BenchmarkService_StreamCallServer) error {
+	for {
+		req, err := stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(&benchmark.BenchmarkResponse{Payload: response.Payload(req)}); err != nil {
+			return err
+		}
+	}
+}
+
+func startEcho(t *testing.T) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	s := grpc.NewServer(grpc.MaxRecvMsgSize(response.MessageLimit), grpc.MaxSendMsgSize(response.MessageLimit))
+	benchmark.RegisterBenchmarkServiceServer(s, echoServer{})
+	go func() { _ = s.Serve(lis) }()
+	t.Cleanup(s.Stop)
+	return lis.Addr().String()
+}
+
+func TestGrpcClientCalls(t *testing.T) {
+	addr := startEcho(t)
+	for _, mode := range []string{"unary", "streaming"} {
+		t.Run(mode, func(t *testing.T) {
+			c, err := NewGrpcClient(addr, mode)
+			require.NoError(t, err)
+			defer c.Close()
+			assert.Contains(t, c.String(), mode)
+			require.NoError(t, c.Call(context.Background(), []byte("hi"), 0))
+			// The largest payload fits the message limit both ways.
+			require.NoError(t, c.Call(context.Background(), make([]byte, response.MaxSize), response.MaxSize))
+		})
+	}
+}
