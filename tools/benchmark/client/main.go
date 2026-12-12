@@ -197,12 +197,17 @@ func validateLoad(s *settings) {
 		}
 	}
 	if *load != LoadClosed {
-		if *maxInFlight < 1 || *maxInFlight > MaxConcurrency {
-			logger.Fatalf("Invalid max-inflight: %d. Must be between 1 and %d", *maxInFlight, MaxConcurrency)
-		}
-		if *arrival != engine.ArrivalPoisson && *arrival != engine.ArrivalConstant {
-			logger.Fatalf("Invalid arrival: %s. Valid values: poisson, constant", *arrival)
-		}
+		validateArrivals()
+	}
+}
+
+// validateArrivals checks the flags of the open-loop schedule.
+func validateArrivals() {
+	if *maxInFlight < 1 || *maxInFlight > MaxConcurrency {
+		logger.Fatalf("Invalid max-inflight: %d. Must be between 1 and %d", *maxInFlight, MaxConcurrency)
+	}
+	if *arrival != engine.ArrivalPoisson && *arrival != engine.ArrivalConstant {
+		logger.Fatalf("Invalid arrival: %s. Valid values: poisson, constant", *arrival)
 	}
 }
 
