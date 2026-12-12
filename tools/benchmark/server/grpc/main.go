@@ -35,13 +35,19 @@ import (
 )
 
 import (
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/generate"
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/response"
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/rtstats"
 	benchmark "dubbo.apache.org/dubbo-go/v3/tools/benchmark/proto"
 )
 
 const separator = "========================================"
 
 var (
-	port = flag.Int("port", 50051, "Server port")
+	port          = flag.Int("port", 50051, "Server port")
+	pprofAddr     = flag.String("pprof", "", "Expose pprof and runtime stats on this address, e.g. 127.0.0.1:6061")
+	mutexFraction = flag.Int("mutex-profile-fraction", 0, "Sample one in N mutex contention events for the pprof mutex profile (0: off)")
+	blockRate     = flag.Int("block-profile-rate", 0, "Sample one blocking event per N nanoseconds blocked for the pprof block profile (0: off)")
 )
 
 type benchmarkServiceImpl struct {
@@ -49,7 +55,7 @@ type benchmarkServiceImpl struct {
 }
 
 func (s *benchmarkServiceImpl) UnaryCall(ctx context.Context, req *benchmark.BenchmarkRequest) (*benchmark.BenchmarkResponse, error) {
-	return &benchmark.BenchmarkResponse{Payload: req.Payload}, nil
+	return &benchmark.BenchmarkResponse{Payload: response.Payload(req)}, nil
 }
 
 func (s *benchmarkServiceImpl) StreamCall(stream benchmark.BenchmarkService_StreamCallServer) error {
@@ -61,10 +67,14 @@ func (s *benchmarkServiceImpl) StreamCall(stream benchmark.BenchmarkService_Stre
 			}
 			return err
 		}
-		if err := stream.Send(&benchmark.BenchmarkResponse{Payload: req.Payload}); err != nil {
+		if err := stream.Send(&benchmark.BenchmarkResponse{Payload: response.Payload(req)}); err != nil {
 			return err
 		}
 	}
+}
+
+func (s *benchmarkServiceImpl) Generate(req *benchmark.GenerateRequest, stream benchmark.BenchmarkService_GenerateServer) error {
+	return generate.Serve(stream.Context(), req, stream.Send)
 }
 
 func main() {
@@ -74,13 +84,17 @@ func main() {
 	logger.Info("      gRPC Benchmark Server")
 	logger.Info(separator)
 	logger.Infof("[INFO] Port:          %d", *port)
+	startPprof(*pprofAddr)
 
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
 	if err != nil {
 		logger.Fatalf("Failed to listen: %v", err)
 	}
 
-	s := grpc.NewServer()
+	s := grpc.NewServer(
+		grpc.MaxRecvMsgSize(response.MessageLimit),
+		grpc.MaxSendMsgSize(response.MessageLimit),
+	)
 	benchmark.RegisterBenchmarkServiceServer(s, &benchmarkServiceImpl{})
 
 	go func() {
@@ -98,4 +112,17 @@ func main() {
 	logger.Info("[INFO] Stopping server...")
 	s.GracefulStop()
 	logger.Info("[INFO] Server stopped")
+}
+
+func startPprof(addr string) {
+	if addr == "" {
+		return
+	}
+	rtstats.EnableContentionProfiles(*mutexFraction, *blockRate)
+	go func() {
+		if err := rtstats.Serve(addr); err != nil {
+			logger.Fatalf("Failed to serve pprof on %s: %v", addr, err)
+		}
+	}()
+	logger.Infof("[INFO] pprof:         http://%s/debug/pprof/", addr)
 }

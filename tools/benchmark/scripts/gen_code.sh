@@ -47,11 +47,17 @@ protoc --proto_path="$PROTO_DIR" \
   "benchmark.proto"
 
 echo "[INFO] Generating triple code using protoc-gen-go-triple..."
+# benchmark.triple.go is maintained by hand: the generator's type names
+# collide with the gRPC stubs in the same package. Write its output aside as
+# the reference for porting new methods.
+TRIPLE_REF="$PROTO_DIR/benchmark.triple.go.generated"
 protoc --proto_path="$PROTO_DIR" \
   --plugin=protoc-gen-go-triple="$CLEANUP_DIR/protoc-gen-go-triple" \
-  --go-triple_out="$OUT_DIR" \
+  --go-triple_out="$CLEANUP_DIR" \
   --go-triple_opt=paths=source_relative \
   "benchmark.proto"
+mv "$CLEANUP_DIR/benchmark.triple.go" "$TRIPLE_REF"
+echo "[INFO] Triple reference written to $TRIPLE_REF; port changes into benchmark.triple.go"
 
 echo "[INFO] Code generation completed"
 ls -la "$OUT_DIR"
