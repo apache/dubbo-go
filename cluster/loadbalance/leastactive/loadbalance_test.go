@@ -24,6 +24,8 @@ import (
 
 import (
 	"github.com/stretchr/testify/assert"
+
+	"go.uber.org/mock/gomock"
 )
 
 import (
@@ -31,6 +33,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
+	"dubbo.apache.org/dubbo-go/v3/protocol/mock"
 )
 
 func TestLeastActiveSelect(t *testing.T) {
@@ -80,4 +83,17 @@ func TestLeastActiveByWeight(t *testing.T) {
 	}
 
 	assert.Equal(t, firstCount+secondCount, loop)
+}
+
+func TestLeastActiveSkipsNilURLs(t *testing.T) {
+	lb := newLeastActiveLoadBalance()
+	inv := invocation.NewRPCInvocation("test", nil, nil)
+	ctrl := gomock.NewController(t)
+	invalid := mock.NewMockInvoker(ctrl)
+	invalid.EXPECT().GetURL().Return(nil).Times(3)
+	assert.Nil(t, lb.Select([]base.Invoker{invalid}, inv))
+	assert.Nil(t, lb.Select([]base.Invoker{nil, invalid}, inv))
+	valid := mock.NewMockInvoker(ctrl)
+	valid.EXPECT().GetURL().Return(common.NewURLWithOptions())
+	assert.Same(t, valid, lb.Select([]base.Invoker{invalid, valid}, inv))
 }
