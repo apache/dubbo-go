@@ -80,4 +80,5 @@ func TestLeastActiveByWeight(t *testing.T) {
 	}
 
 	assert.Equal(t, firstCount+secondCount, loop)
+	assert.InDelta(t, float64(loop)/3, float64(firstCount), float64(loop)/20)
 }
