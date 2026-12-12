@@ -22,6 +22,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"syscall"
@@ -37,6 +38,8 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/protocol"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple"
 	"dubbo.apache.org/dubbo-go/v3/server"
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/response"
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/rtstats"
 	benchmark "dubbo.apache.org/dubbo-go/v3/tools/benchmark/proto"
 )
 
@@ -44,8 +47,11 @@ const separator = "========================================"
 
 var (
 	serialization = flag.String("serialization", "protobuf", "Serialization protocol: hessian2 / protobuf / msgpack")
-	compression   = flag.String("compression", "none", "Compression strategy: none / default / fastest")
+	compression   = flag.String("compression", "none", "Response compression: none turns it off; default and fastest keep Triple's default (gzip for responses of 512 B or more)")
 	port          = flag.Int("port", 20000, "Server port")
+	pprofAddr     = flag.String("pprof", "", "Expose pprof and runtime stats on this address, e.g. 127.0.0.1:6060")
+	mutexFraction = flag.Int("mutex-profile-fraction", 0, "Sample one in N mutex contention events for the pprof mutex profile (0: off)")
+	blockRate     = flag.Int("block-profile-rate", 0, "Sample one blocking event per N nanoseconds blocked for the pprof block profile (0: off)")
 )
 
 type BenchmarkServiceImpl struct {
@@ -53,7 +59,7 @@ type BenchmarkServiceImpl struct {
 }
 
 func (s *BenchmarkServiceImpl) UnaryCall(ctx context.Context, req *benchmark.BenchmarkRequest) (*benchmark.BenchmarkResponse, error) {
-	return &benchmark.BenchmarkResponse{Payload: req.Payload}, nil
+	return &benchmark.BenchmarkResponse{Payload: response.Payload(req)}, nil
 }
 
 func (s *BenchmarkServiceImpl) StreamCall(ctx context.Context, stream benchmark.TripleBenchmarkService_StreamCallServer) error {
@@ -67,7 +73,7 @@ func (s *BenchmarkServiceImpl) StreamCall(ctx context.Context, stream benchmark.
 			}
 			return err
 		}
-		if err := stream.Send(&benchmark.BenchmarkResponse{Payload: req.Payload}); err != nil {
+		if err := stream.Send(&benchmark.BenchmarkResponse{Payload: response.Payload(req)}); err != nil {
 			return err
 		}
 	}
@@ -82,13 +88,22 @@ func main() {
 	logger.Infof("[INFO] Serialization: %s", *serialization)
 	logger.Infof("[INFO] Compression:   %s", *compression)
 	logger.Infof("[INFO] Port:          %d", *port)
+	startPprof(*pprofAddr)
+
+	tripleOpts := []triple.Option{
+		triple.WithMaxServerRecvMsgSize("16MiB"),
+		triple.WithMaxServerSendMsgSize("16MiB"),
+	}
+	if *compression == "none" {
+		// Triple gzips responses of 512 B or more whenever the client accepts
+		// gzip, which dubbo-go clients always do. A threshold above the send
+		// limit leaves every response uncompressed.
+		tripleOpts = append(tripleOpts, triple.WithServerCompressMinBytes(math.MaxInt32))
+	}
 
 	srv, err := server.NewServer(
 		server.WithServerProtocol(
-			protocol.WithTriple(
-				triple.WithMaxServerRecvMsgSize("16MB"),
-				triple.WithMaxServerSendMsgSize("16MB"),
-			),
+			protocol.WithTriple(tripleOpts...),
 			protocol.WithPort(*port),
 			protocol.WithParams(map[string]string{
 				"serialization": *serialization,
@@ -122,4 +137,17 @@ func main() {
 	}
 	logger.Info("[INFO] Server stopped")
 	os.Exit(0)
+}
+
+func startPprof(addr string) {
+	if addr == "" {
+		return
+	}
+	rtstats.EnableContentionProfiles(*mutexFraction, *blockRate)
+	go func() {
+		if err := rtstats.Serve(addr); err != nil {
+			logger.Fatalf("Failed to serve pprof on %s: %v", addr, err)
+		}
+	}()
+	logger.Infof("[INFO] pprof:         http://%s/debug/pprof/", addr)
 }

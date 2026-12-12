@@ -20,7 +20,6 @@ package engine
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -28,98 +27,116 @@ import (
 	"github.com/dubbogo/gost/log/logger"
 )
 
-type BenchmarkFunc func(ctx context.Context) (duration time.Duration, err error)
+// BenchmarkFunc performs one call. The engine measures its latency.
+type BenchmarkFunc func(ctx context.Context) error
 
+// Engine runs a closed-loop benchmark: each worker sends its next call as
+// soon as the previous one returns, so the offered load follows the
+// service's speed. Use RunOpenLoop to offer a fixed arrival rate instead.
+// An Engine runs once.
 type Engine struct {
-	concurrency      int
-	warmupDuration   time.Duration
-	testDuration     time.Duration
-	requestTimeout   time.Duration
-	metricsCollector *MetricsCollector
-	stats            *Statistics
-	isWarmup         atomic.Bool
-	wg               sync.WaitGroup
-	stopChan         chan struct{}
-	ctx              context.Context
-	cancel           context.CancelFunc
-	stopOnce         sync.Once
+	concurrency    int
+	warmupDuration time.Duration
+	testDuration   time.Duration
+	requestTimeout time.Duration
+
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopChan chan struct{}
+	stopOnce sync.Once
 }
 
 func NewEngine(concurrency int, warmupDuration, testDuration, requestTimeout time.Duration) *Engine {
 	ctx, cancel := context.WithCancel(context.Background())
-	e := &Engine{
-		concurrency:      concurrency,
-		warmupDuration:   warmupDuration,
-		testDuration:     testDuration,
-		requestTimeout:   requestTimeout,
-		metricsCollector: NewMetricsCollector(),
-		stats:            NewStatistics(),
-		stopChan:         make(chan struct{}),
-		ctx:              ctx,
-		cancel:           cancel,
+	return &Engine{
+		concurrency:    concurrency,
+		warmupDuration: warmupDuration,
+		testDuration:   testDuration,
+		requestTimeout: requestTimeout,
+		ctx:            ctx,
+		cancel:         cancel,
+		stopChan:       make(chan struct{}),
 	}
-	e.isWarmup.Store(true)
-	return e
 }
 
+// Run warms up, measures for the test duration and returns the statistics of
+// the calls that completed inside the measurement window. Stop ends the run
+// early; the window then ends at the moment Stop was called.
 func (e *Engine) Run(benchmarkFunc BenchmarkFunc) *Statistics {
+	start := time.Now()
+	measureStart := start.Add(e.warmupDuration)
+	measureEnd := measureStart.Add(e.testDuration)
+
 	logger.Info("[INFO] Starting warmup...")
+	shards := make([]*shard, e.concurrency)
+	var wg sync.WaitGroup
+	for i := range shards {
+		sh := &shard{}
+		shards[i] = sh
+		wg.Go(func() {
+			e.worker(benchmarkFunc, sh, measureStart, measureEnd)
+		})
+	}
 
-	e.startWorkers(benchmarkFunc)
+	warmup := time.NewTimer(e.warmupDuration)
+	select {
+	case <-warmup.C:
+		logger.Info("[INFO] Warmup completed, starting benchmark...")
+	case <-e.stopChan:
+	}
+	warmup.Stop()
 
-	time.Sleep(e.warmupDuration)
-
-	logger.Info("[INFO] Warmup completed, starting benchmark...")
-	e.metricsCollector.Reset()
-	e.isWarmup.Store(false)
-
-	timer := time.NewTimer(e.testDuration)
-	defer timer.Stop()
-
-	<-timer.C
+	timer := time.NewTimer(time.Until(measureEnd))
+	select {
+	case <-timer.C:
+	case <-e.stopChan:
+	}
+	timer.Stop()
+	end := time.Now()
+	if end.After(measureEnd) {
+		end = measureEnd
+	}
 
 	e.Stop()
+	wg.Wait()
+	logger.Info("[INFO] Benchmark completed")
 
-	return e.stats.Compute(e.metricsCollector)
+	window := max(end.Sub(measureStart), 0)
+	stats := computeStatistics(shards, 0, nil, window, 0)
+	stats.Interrupted = end.Before(measureEnd)
+	return stats
 }
 
-func (e *Engine) startWorkers(benchmarkFunc BenchmarkFunc) {
-	for i := 0; i < e.concurrency; i++ {
-		e.wg.Add(1)
-		go e.worker(benchmarkFunc)
-	}
-}
-
-func (e *Engine) worker(benchmarkFunc BenchmarkFunc) {
-	defer e.wg.Done()
-
+func (e *Engine) worker(benchmarkFunc BenchmarkFunc, sh *shard, measureStart, measureEnd time.Time) {
 	for {
 		select {
 		case <-e.stopChan:
 			return
 		default:
-			ctx, cancel := context.WithTimeout(e.ctx, e.requestTimeout)
-			start := time.Now()
-			_, err := benchmarkFunc(ctx)
-			duration := time.Since(start)
-			cancel()
+		}
+		ctx, cancel := context.WithTimeout(e.ctx, e.requestTimeout)
+		begin := time.Now()
+		err := benchmarkFunc(ctx)
+		done := time.Now()
+		cancel()
 
-			if !e.isWarmup.Load() {
-				e.metricsCollector.Record(duration, err)
-			}
+		select {
+		case <-e.stopChan:
+			// Stop aborts calls in flight; they say nothing about the service.
+			return
+		default:
+		}
+		if !done.Before(measureStart) && done.Before(measureEnd) {
+			sh.record(done.Sub(begin), err, true)
 		}
 	}
 }
 
+// Stop ends the run and aborts calls still in flight. It is safe to call more
+// than once and from another goroutine.
 func (e *Engine) Stop() {
 	e.stopOnce.Do(func() {
 		close(e.stopChan)
-		e.wg.Wait()
 		e.cancel()
-		logger.Info("[INFO] Benchmark completed")
 	})
-}
-
-func (e *Engine) GetMetricsCollector() *MetricsCollector {
-	return e.metricsCollector
 }
