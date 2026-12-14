@@ -53,6 +53,7 @@ func TestEndCount(t *testing.T) {
 	defer CleanAllStatus()
 
 	url, _ := common.NewURL(mockCommonDubboUrl)
+	defer RetainURLStatus(url)()
 	BeginCount(url, "test")
 	EndCount(url, "test", 100, true)
 	EndCount(url, "test", 100, true)
@@ -185,6 +186,16 @@ func TestStatusLegacyCalls(t *testing.T) {
 	url, err := common.NewURL(mockCommonDubboUrl)
 	require.NoError(t, err)
 	key := url.Key()
+
+	BeginCount(url, "m")
+	service := GetURLStatus(url)
+	method := GetMethodStatus(url, "m")
+	EndCount(url, "m", 1, true)
+	assert.Equal(t, int32(1), service.GetTotal())
+	assert.Equal(t, int32(1), method.GetTotal())
+	_, exists := rpcStatistics.Load(key)
+	require.False(t, exists, "a legacy call without an owner must release its entry")
+
 	release := RetainURLStatus(url)
 	BeginCount(url, "m")
 	EndCount(url, "another", 1, false)
@@ -250,6 +261,48 @@ func TestStatusRetainDuringEnd(t *testing.T) {
 	}
 }
 
+func TestBeginStatusCallDuringLastRelease(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	for range 100 {
+		release := RetainURLStatus(url)
+		BeginCount(url, "m")
+		done := make(chan struct{})
+		go func() {
+			release()
+			EndCount(url, "m", 1, true)
+			close(done)
+		}()
+		call := BeginStatusCall(url, "m")
+		<-done
+		require.Same(t, call.stats, lookupStatistics(url))
+		require.Equal(t, int32(1), call.service.GetActive())
+		require.Equal(t, int32(1), call.method.GetActive())
+		call.End(1, true)
+		require.Nil(t, lookupStatistics(url))
+	}
+}
+
+func BenchmarkBeginStatusCallOwned64(b *testing.B) {
+	var urls [64]*common.URL
+	for i := range urls {
+		url, err := common.NewURL("dubbo://localhost:" + strconv.Itoa(20000+i) + "/BenchStatus")
+		require.NoError(b, err)
+		urls[i] = url
+		b.Cleanup(RetainURLStatus(url))
+		BeginStatusCall(url, "m").End(1, true)
+	}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			BeginStatusCall(urls[i%len(urls)], "m").End(1, true)
+			i++
+		}
+	})
+}
+
 func TestStatusNilURL(t *testing.T) {
 	BeginCount(nil, "m")
 	EndCount(nil, "m", 1, true)
@@ -290,6 +343,7 @@ func TestAll(t *testing.T) {
 	defer CleanAllStatus()
 
 	url, _ := common.NewURL(mockCommonDubboUrl)
+	defer RetainURLStatus(url)()
 	request(url, "test", 100, false, true)
 	urlStatus := GetURLStatus(url)
 	methodStatus := GetMethodStatus(url, "test")
@@ -359,6 +413,7 @@ func TestRPCStatusGetters(t *testing.T) {
 	defer CleanAllStatus()
 
 	url, _ := common.NewURL(mockCommonDubboUrl)
+	defer RetainURLStatus(url)()
 
 	// Test all getter methods
 	request(url, "test", 100, false, true)
@@ -528,6 +583,7 @@ func TestMultipleMethodsStatus(t *testing.T) {
 	defer CleanAllStatus()
 
 	url, _ := common.NewURL(mockCommonDubboUrl)
+	defer RetainURLStatus(url)()
 
 	// Test multiple methods on same URL
 	request(url, "method1", 100, false, true)

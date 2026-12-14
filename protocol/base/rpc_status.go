@@ -115,7 +115,10 @@ func (rpc *RPCStatus) GetSuccessiveRequestFailureCount() int32 {
 func getStatistics(key string) *urlStatistics {
 	stats, found := rpcStatistics.Load(key)
 	if !found {
-		stats, _ = rpcStatistics.LoadOrStore(key, &urlStatistics{})
+		// Only RetainURLStatus can publish an entry as owned.
+		fresh := &urlStatistics{}
+		fresh.ephemeral.Store(true)
+		stats, _ = rpcStatistics.LoadOrStore(key, fresh)
 	}
 	return stats.(*urlStatistics)
 }
@@ -186,22 +189,36 @@ func BeginStatusCall(url *common.URL, methodName string) RPCStatusCall {
 		return RPCStatusCall{}
 	}
 	key := url.Key()
-	// Keep the entry mapped until the call has incremented its active count.
-	statusOwnersMu.RLock()
-	defer statusOwnersMu.RUnlock()
-	stats := getStatistics(key)
-	if statusOwners[key] == 0 {
-		stats.ephemeral.Store(true)
-	}
-	call := RPCStatusCall{
+	stats := beginService(key)
+	method := stats.methodStatus(methodName)
+	beginCount0(method)
+	return RPCStatusCall{
 		key:     key,
 		stats:   stats,
 		service: &stats.service,
-		method:  stats.methodStatus(methodName),
+		method:  method,
 	}
-	beginCount0(call.service)
-	beginCount0(call.method)
-	return call
+}
+
+func beginService(key string) *urlStatistics {
+	if raw, ok := rpcStatistics.Load(key); ok {
+		stats := raw.(*urlStatistics)
+		if !stats.ephemeral.Load() {
+			beginCount0(&stats.service)
+			// The last owner may have removed or retired this generation.
+			if current, _ := rpcStatistics.Load(key); current == stats && !stats.ephemeral.Load() {
+				return stats
+			}
+			stats.service.active.Add(-1)
+		}
+	}
+
+	// Exclude final cleanup until the temporary entry has an active call.
+	statusOwnersMu.RLock()
+	stats := getStatistics(key)
+	beginCount0(&stats.service)
+	statusOwnersMu.RUnlock()
+	return stats
 }
 
 // End completes the invocation against the same counters used at start.
@@ -222,6 +239,7 @@ func (call RPCStatusCall) End(elapsed int64, succeeded bool) {
 
 // BeginCount starts a legacy call. Pin its generation until EndCount because
 // the legacy API only passes a URL and method back to the completion path.
+// Without a cache owner, the last completion releases the entry.
 //
 // Deprecated: Use BeginStatusCall and RPCStatusCall.End instead.
 func BeginCount(url *common.URL, methodName string) {
