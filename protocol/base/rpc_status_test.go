@@ -47,6 +47,7 @@ func TestBeginCount(t *testing.T) {
 	assert.Equal(t, int32(1), methodStatus.active.Load())
 	assert.Equal(t, int32(1), urlStatus.active.Load())
 	assert.Equal(t, int32(0), methodStatus1.active.Load())
+	EndCount(url, "test", 1, true)
 }
 
 func TestEndCount(t *testing.T) {
@@ -132,8 +133,7 @@ func TestRetainURLStatus(t *testing.T) {
 	// Releasing the final owner removes url1 without affecting url2.
 	release1b()
 	assert.Zero(t, GetMethodActive(url1, method))
-	_, exists := rpcStatistics.Load(url1.Key())
-	assert.False(t, exists)
+	assert.Nil(t, lookupStatistics(url1))
 	assert.Same(t, url2ServiceStatus, GetURLStatus(url2))
 	assert.Same(t, url2MethodStatus, GetMethodStatus(url2, method))
 	assert.Equal(t, int32(1), url2ServiceStatus.GetTotal())
@@ -158,8 +158,7 @@ func TestBeginStatusCallStaleSnapshotDoesNotLeak(t *testing.T) {
 	b.End(50, true)
 
 	assert.Zero(t, GetMethodActive(url, method))
-	_, exists := rpcStatistics.Load(url.Key())
-	assert.False(t, exists)
+	assert.Nil(t, lookupStatistics(url))
 }
 
 func TestStatusResetInvalidatesOldRelease(t *testing.T) {
@@ -177,24 +176,40 @@ func TestStatusResetInvalidatesOldRelease(t *testing.T) {
 	call.End(1, true)
 	assert.Equal(t, int32(1), GetMethodStatus(url, "m").GetTotal())
 	release()
-	_, found := rpcStatistics.Load(url.Key())
-	assert.False(t, found)
+	assert.Nil(t, lookupStatistics(url))
+}
+
+func TestLegacyCompletionAfterReset(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	BeginCount(url, "m")
+	CleanAllStatus()
+
+	defer RetainURLStatus(url)()
+	BeginCount(url, "m")
+	EndCount(url, "m", 123, false) // completion from before the reset
+	assert.Equal(t, int32(1), GetMethodActive(url, "m"))
+	EndCount(url, "m", 1, true)
+	for _, status := range []*RPCStatus{GetURLStatus(url), GetMethodStatus(url, "m")} {
+		assert.Zero(t, status.GetActive())
+		assert.Equal(t, int32(1), status.GetTotal())
+		assert.Zero(t, status.GetFailed())
+		assert.Equal(t, int64(1), status.GetTotalElapsed())
+	}
 }
 
 func TestStatusLegacyCalls(t *testing.T) {
 	t.Cleanup(CleanAllStatus)
 	url, err := common.NewURL(mockCommonDubboUrl)
 	require.NoError(t, err)
-	key := url.Key()
-
 	BeginCount(url, "m")
 	service := GetURLStatus(url)
 	method := GetMethodStatus(url, "m")
 	EndCount(url, "m", 1, true)
 	assert.Equal(t, int32(1), service.GetTotal())
 	assert.Equal(t, int32(1), method.GetTotal())
-	_, exists := rpcStatistics.Load(key)
-	require.False(t, exists, "a legacy call without an owner must release its entry")
+	require.Nil(t, lookupStatistics(url), "a legacy call without an owner must release its entry")
 
 	release := RetainURLStatus(url)
 	BeginCount(url, "m")
@@ -217,19 +232,16 @@ func TestStatusLegacyCalls(t *testing.T) {
 		call.End(1, true)
 		assert.Equal(t, int32(1), GetMethodActive(url, "m"))
 		EndCount(url, "m", 1, true)
-		_, found := rpcStatistics.Load(key)
-		assert.False(t, found)
+		assert.Nil(t, lookupStatistics(url))
 	}
 
 	assert.Zero(t, GetURLStatus(url).GetActive())
 	assert.Zero(t, GetMethodStatus(url, "m").GetActive())
-	_, found := rpcStatistics.Load(key)
-	assert.False(t, found, "polling a removed URL must not recreate it")
+	assert.Nil(t, lookupStatistics(url), "polling a removed URL must not recreate it")
 	call := BeginStatusCall(url, "m")
 	assert.Equal(t, int32(1), GetMethodStatus(url, "m").GetActive())
 	call.End(1, true)
-	_, found = rpcStatistics.Load(key)
-	assert.False(t, found)
+	assert.Nil(t, lookupStatistics(url))
 }
 
 func TestStatusRetainDuringEnd(t *testing.T) {
@@ -256,8 +268,7 @@ func TestStatusRetainDuringEnd(t *testing.T) {
 		assert.Same(t, retained, GetURLStatus(url))
 		assert.Zero(t, retained.GetActive())
 		release()
-		_, found := rpcStatistics.Load(url.Key())
-		require.False(t, found)
+		require.Nil(t, lookupStatistics(url))
 	}
 }
 
