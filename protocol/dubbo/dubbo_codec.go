@@ -175,11 +175,19 @@ func (c *DubboCodec) EncodeResponse(response *remoting.Response) (*bytes.Buffer,
 		if err != nil {
 			return nil, err
 		}
-		resp.Body = &impl.ResponsePayload{
+		payload := &impl.ResponsePayload{
 			RspObj:      rpcResult.Rest,
 			Exception:   rpcResult.Err,
 			Attachments: rpcResult.Attrs,
 		}
+		// Only doHandleRequest creates a serviceError, at the top level of the
+		// result, so a direct type assertion is enough and an errors.As would
+		// also match one wrapped by some other path.
+		if se, ok := rpcResult.Err.(*serviceError); ok {
+			resp.Header.ResponseStatus = impl.Response_SERVICE_ERROR
+			payload.Exception = se.cause
+		}
+		resp.Body = payload
 	}
 
 	codec := c.newPackage(nil).Codec
@@ -198,6 +206,17 @@ func (c *DubboCodec) EncodeResponse(response *remoting.Response) (*bytes.Buffer,
 
 	return bytes.NewBuffer(pkg), nil
 }
+
+// serviceError is a provider failure that Java Dubbo throws out of the filter
+// chain, such as an ExecuteLimitFilter rejection. The codec writes it as a
+// SERVICE_ERROR response whose body is a string, as Java's
+// HeaderExchangeHandler does, so Java consumers fail over to another provider.
+// The string is the error text only; Java writes StringUtils.toString of the
+// exception, with its class name and stack trace.
+type serviceError struct{ cause error }
+
+func (e *serviceError) Error() string { return e.cause.Error() }
+func (e *serviceError) Unwrap() error { return e.cause }
 
 func rpcResultFromResponse(value any) (result.RPCResult, error) {
 	switch rpcResult := value.(type) {

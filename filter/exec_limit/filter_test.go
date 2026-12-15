@@ -379,3 +379,63 @@ func (i *trackingInvoker) Invoke(context.Context, base.Invocation) result.Result
 	time.Sleep(10 * time.Microsecond)
 	return &result.RPCResult{}
 }
+
+type resultRejectedHandler struct{}
+
+func (resultRejectedHandler) RejectedExecution(*common.URL, base.Invocation) result.Result {
+	return &result.RPCResult{Rest: "fallback"}
+}
+
+// TestFilterInvokeRecordsServiceError checks the mark the Dubbo protocol turns
+// into a SERVICE_ERROR response. Java's ExecuteLimitFilter throws a rejection
+// and an unparsable limit, so both are marked; everything else is not.
+func TestFilterInvokeRecordsServiceError(t *testing.T) {
+	extension.SetRejectedExecutionHandler("result-exec-service-error-test", func() filter.RejectedExecutionHandler {
+		return resultRejectedHandler{}
+	})
+	for name, tc := range map[string]struct {
+		limit, handler string
+		marked         bool
+		kind           rpcerror.Kind
+	}{
+		"rejected by default handler":   {limit: "0", marked: true, kind: rpcerror.KindLimit},
+		"rejected, handler answers":     {limit: "0", handler: "result-exec-service-error-test", kind: rpcerror.KindLimit},
+		"rejected, handler not found":   {limit: "0", handler: "no-such-handler"},
+		"under the limit":               {limit: "20"},
+		"limit disabled":                {limit: "-1"},
+		"invalid limit is not a reject": {limit: "1O", marked: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			params := []common.Option{
+				common.WithParams(url.Values{}),
+				common.WithParamsValue(constant.InterfaceKey, "greet.ServiceError"+name),
+				common.WithParamsValue(constant.ExecuteLimitKey, tc.limit),
+			}
+			if tc.handler != "" {
+				params = append(params, common.WithParamsValue(constant.ExecuteRejectedExecutionHandlerKey, tc.handler))
+			}
+			inv := invocation.NewRPCInvocation("Greet", nil, nil)
+			ctx, marked := rpcerror.WithServiceErrorRecorder(context.Background(), inv)
+			ctx, o := rpcerror.WithObservation(ctx)
+			res := newFilter().Invoke(ctx, base.NewBaseInvoker(common.NewURLWithOptions(params...)), inv)
+			assert.Equal(t, tc.marked, marked())
+			assert.Equal(t, tc.kind, completedKind(t, o, res.Error()))
+		})
+	}
+}
+
+// A rejection on a downstream call made with a provider request's context,
+// for example execute configured on a reference, must not mark the enclosing
+// provider request.
+func TestFilterInvokeDownstreamRejectionDoesNotMarkEnclosingRequest(t *testing.T) {
+	provider := invocation.NewRPCInvocation("Greet", nil, nil)
+	ctx, marked := rpcerror.WithServiceErrorRecorder(context.Background(), provider)
+	invokeURL := common.NewURLWithOptions(
+		common.WithParams(url.Values{}),
+		common.WithParamsValue(constant.InterfaceKey, "greet.Downstream"),
+		common.WithParamsValue(constant.ExecuteLimitKey, "0"),
+	)
+	res := newFilter().Invoke(ctx, base.NewBaseInvoker(invokeURL), invocation.NewRPCInvocation("Lookup", nil, nil))
+	require.Error(t, res.Error())
+	assert.False(t, marked())
+}
