@@ -330,6 +330,10 @@ func WithPath(path string) Option {
 // by Kubernetes for container health checks.
 //
 // Probe endpoints are disabled by default (applied at instance initialization).
+//
+// Deprecated: enable QoS with qos.WithEnabled instead; its live, ready and
+// startup commands run the same checks. It will be removed in the next major
+// version.
 func WithProbeEnabled() Option {
 	return func(opts *Options) {
 		b := true
@@ -340,6 +344,10 @@ func WithProbeEnabled() Option {
 // WithProbePort sets the port on which the probe endpoints are served.
 //
 // The default (22222) is applied at instance initialization.
+//
+// Deprecated: enable QoS with qos.WithEnabled instead; its live, ready and
+// startup commands run the same checks. It will be removed in the next major
+// version.
 func WithProbePort(port int) Option {
 	return func(opts *Options) {
 		opts.Metrics.Probe.Port = strconv.Itoa(port)
@@ -349,6 +357,10 @@ func WithProbePort(port int) Option {
 // WithProbeLivenessPath sets the http path of the liveness probe.
 //
 // The default ("/live") is applied at instance initialization.
+//
+// Deprecated: enable QoS with qos.WithEnabled instead; its live, ready and
+// startup commands run the same checks. It will be removed in the next major
+// version.
 func WithProbeLivenessPath(path string) Option {
 	return func(opts *Options) {
 		opts.Metrics.Probe.LivenessPath = path
@@ -358,6 +370,10 @@ func WithProbeLivenessPath(path string) Option {
 // WithProbeReadinessPath sets the http path of the readiness probe.
 //
 // The default ("/ready") is applied at instance initialization.
+//
+// Deprecated: enable QoS with qos.WithEnabled instead; its live, ready and
+// startup commands run the same checks. It will be removed in the next major
+// version.
 func WithProbeReadinessPath(path string) Option {
 	return func(opts *Options) {
 		opts.Metrics.Probe.ReadinessPath = path
@@ -367,6 +383,10 @@ func WithProbeReadinessPath(path string) Option {
 // WithProbeStartupPath sets the http path of the startup probe.
 //
 // The default ("/startup") is applied at instance initialization.
+//
+// Deprecated: enable QoS with qos.WithEnabled instead; its live, ready and
+// startup commands run the same checks. It will be removed in the next major
+// version.
 func WithProbeStartupPath(path string) Option {
 	return func(opts *Options) {
 		opts.Metrics.Probe.StartupPath = path
@@ -377,6 +397,8 @@ func WithProbeStartupPath(path string) Option {
 // internal state of the framework (e.g. whether the dubbo server has
 // started up and is ready to serve) as the probe result, instead of
 // answering only with the result of the registered custom checks.
+//
+// It also applies to the QoS commands ready and startup.
 //
 // The default (true) is applied at instance initialization.
 func WithProbeUseInternalState(use bool) Option {

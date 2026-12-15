@@ -126,37 +126,23 @@ func (srvOpts *ServerOptions) init(opts ...ServerOption) error {
 	return initQosAndProbe(srvOpts)
 }
 
-// initQosAndProbe starts the QoS and probe servers. They share one listener
-// when configured on the same port.
+// initQosAndProbe starts the QoS server and serves the probe paths of the
+// deprecated metrics.probe configuration through it.
 func initQosAndProbe(srvOpts *ServerOptions) error {
 	probeCfg := srvOpts.Metrics.Probe
-	if err := qos.Start(srvOpts.Application, true, probe.BuildProbeConfig(probeCfg)); err != nil {
+	resolved := probe.BuildProbeConfig(probeCfg)
+	if err := qos.Start(srvOpts.Application, true, resolved); err != nil {
 		return err
 	}
 	useInternalState := probeCfg == nil || probeCfg.UseInternalState == nil || *probeCfg.UseInternalState
 	// The QoS probe commands report the server's own state, as the probe
-	// server does, unless the probe configuration turns that off. That also
+	// paths do, unless the probe configuration turns that off. That also
 	// holds for a QoS server a client started, while this server's own
 	// configuration leaves QoS off.
 	if useInternalState && (qos.BuildConfig(srvOpts.Application) != nil || qos.Running()) {
 		probe.UseInternalState()
 	}
-	if cfg := probe.BuildProbeConfig(probeCfg); cfg != nil {
-		shared, err := qos.ShareProbe(cfg)
-		if err != nil {
-			return err
-		}
-		if shared {
-			// Covers a QoS server started by a client whose application
-			// config enables QoS while this server's does not.
-			if cfg.UseInternalState {
-				probe.UseInternalState()
-			}
-		} else {
-			probe.Init(cfg)
-		}
-	}
-	return nil
+	return qos.ServeProbe(resolved)
 }
 
 type ServerOption func(*ServerOptions)

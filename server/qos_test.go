@@ -35,6 +35,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/client"
 	"dubbo.apache.org/dubbo-go/v3/global"
+	"dubbo.apache.org/dubbo-go/v3/qos"
 )
 
 // TestNewServerSharesProbePortWithQos checks the wiring of a server that
@@ -104,4 +105,100 @@ func TestNewServerUsesInternalStateWithClientQos(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "not ready before the server serves")
+}
+
+func freeTestPort(t *testing.T) string {
+	t.Helper()
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := strconv.Itoa(free.Addr().(*net.TCPAddr).Port)
+	require.NoError(t, free.Close())
+	return port
+}
+
+func getTestPath(t *testing.T, port, path string) (int, string) {
+	t.Helper()
+	resp, err := http.Get("http://127.0.0.1:" + port + path)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, string(body)
+}
+
+// TestNewServerQosAndProbeCombinations checks what a server serves for each
+// combination of QoS and metrics.probe that the shared-port test does not
+// cover. Each runs in a child process, since QoS and the probe listener start
+// once per process.
+func TestNewServerQosAndProbeCombinations(t *testing.T) {
+	enabled := true
+	cases := map[string]func(t *testing.T){
+		"both off": func(t *testing.T) {
+			_, err := NewServer()
+			require.NoError(t, err)
+			assert.False(t, qos.Running())
+		},
+		"qos only": func(t *testing.T) {
+			port := freeTestPort(t)
+			app := global.DefaultApplicationConfig()
+			app.QosEnable, app.QosPort = &enabled, port
+			_, err := NewServer(SetServerApplication(app))
+			require.NoError(t, err)
+			code, body := getTestPath(t, port, "/ready")
+			assert.Equal(t, http.StatusServiceUnavailable, code, "not ready before the server serves")
+			assert.Equal(t, "false", body)
+			code, body = getTestPath(t, port, "/live")
+			assert.Equal(t, http.StatusOK, code)
+			assert.Equal(t, "true", body)
+		},
+		"probe only": func(t *testing.T) {
+			port := freeTestPort(t)
+			metrics := global.DefaultMetricsConfig()
+			metrics.Probe = &global.ProbeConfig{Enabled: &enabled, Port: port}
+			_, err := NewServer(SetServerMetrics(metrics))
+			require.NoError(t, err)
+			assert.False(t, qos.Running(), "metrics.probe does not turn the QoS commands on")
+			code, body := getTestPath(t, port, "/live")
+			assert.Equal(t, http.StatusOK, code)
+			assert.Equal(t, "ok", body)
+			code, _ = getTestPath(t, port, "/ready")
+			assert.Equal(t, http.StatusServiceUnavailable, code, "not ready before the server serves")
+			code, _ = getTestPath(t, port, "/startup")
+			assert.Equal(t, http.StatusServiceUnavailable, code, "not started before the server serves")
+			code, body = getTestPath(t, port, "/version")
+			assert.Equal(t, http.StatusNotFound, code)
+			assert.Equal(t, "404 page not found\n", body, "the probe port answers other paths as before")
+		},
+		"qos and probe on different ports": func(t *testing.T) {
+			qosPort, probePort := freeTestPort(t), freeTestPort(t)
+			app := global.DefaultApplicationConfig()
+			app.QosEnable, app.QosPort = &enabled, qosPort
+			metrics := global.DefaultMetricsConfig()
+			metrics.Probe = &global.ProbeConfig{Enabled: &enabled, Port: probePort}
+			_, err := NewServer(SetServerApplication(app), SetServerMetrics(metrics))
+			require.NoError(t, err)
+			code, body := getTestPath(t, qosPort, "/live")
+			assert.Equal(t, http.StatusOK, code)
+			assert.Equal(t, "true", body, "the QoS port answers with the QoS command")
+			code, _ = getTestPath(t, qosPort, "/version")
+			assert.Equal(t, http.StatusOK, code)
+			code, body = getTestPath(t, probePort, "/live")
+			assert.Equal(t, http.StatusOK, code)
+			assert.Equal(t, "ok", body, "the probe port answers as before")
+			code, _ = getTestPath(t, probePort, "/version")
+			assert.Equal(t, http.StatusNotFound, code, "the probe port serves no QoS command")
+		},
+	}
+	if name := os.Getenv("QOS_TEST_COMBINATION"); name != "" {
+		cases[name](t)
+		return
+	}
+	for name := range cases {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestNewServerQosAndProbeCombinations$", "-test.count=1")
+			cmd.Env = append(os.Environ(), "QOS_TEST_COMBINATION="+name)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "child process:\n%s", out)
+		})
+	}
 }

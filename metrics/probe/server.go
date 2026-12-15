@@ -35,6 +35,8 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/global"
 )
 
+// Config is the resolved metrics.probe configuration. A server serves it
+// through the QoS server.
 type Config struct {
 	Enabled          bool
 	Port             string
@@ -95,7 +97,11 @@ func Handlers(cfg *Config) map[string]http.HandlerFunc {
 	return handlers
 }
 
-// Init starts the probe server.
+// Init starts a standalone probe server for cfg.
+//
+// Deprecated: a server serves metrics.probe through the QoS server. Init
+// starts a listener of its own and is kept for callers that start it
+// themselves; it will be removed in the next major version.
 func Init(cfg *Config) {
 	if cfg == nil || !cfg.Enabled {
 		return

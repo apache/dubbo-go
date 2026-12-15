@@ -437,31 +437,3 @@ func Running() bool {
 	defer startMu.Unlock()
 	return running != nil
 }
-
-// ShareProbe serves the probe paths on the QoS server when the probe server
-// is configured on the port QoS listens on, and reports whether it did; the
-// probe server must then not bind. The probe paths are served by the probe
-// server's handlers, so they answer as before: same paths, methods, status
-// codes and bodies, open to every caller. The QoS commands of the same names
-// stay reachable on paths that are not probe paths.
-//
-// The QoS server takes the probe paths over only when it listens on all
-// interfaces, as the probe server does. Bound to one address, the probe
-// server could not bind the port next to it, so the configuration is rejected
-// with an error.
-func ShareProbe(cfg *probe.Config) (bool, error) {
-	startMu.Lock()
-	s := running
-	startMu.Unlock()
-	if s == nil || cfg == nil {
-		return false, nil
-	}
-	if port, err := strconv.Atoi(cfg.Port); err != nil || port != s.port() {
-		return false, nil
-	}
-	if err := probeConflict(cfg, s.port(), s.cfg.Host); err != nil {
-		return false, err
-	}
-	s.serveProbes(probe.Handlers(cfg))
-	return true, nil
-}
