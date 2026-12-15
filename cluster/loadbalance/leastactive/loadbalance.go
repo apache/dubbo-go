@@ -114,7 +114,7 @@ func (lb *leastActiveLoadBalance) Select(invokers []base.Invoker, invocation bas
 	}
 
 	if !sameWeight && totalWeight > 0 {
-		offsetWeight := rand.Int63n(totalWeight) + 1
+		offsetWeight := rand.Int63n(totalWeight)
 		for i := 0; i < leastCount; i++ {
 			leastIndex := leastIndexes[i]
 			offsetWeight -= weights[leastIndex]
