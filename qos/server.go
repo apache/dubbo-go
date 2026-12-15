@@ -242,8 +242,10 @@ func (errorLogWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// writeText answers body with a Content-Length, as Dubbo Java does.
 func writeText(w http.ResponseWriter, status int, body string) {
 	w.Header().Set(contentTypeHeader, "text/plain; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
 	_, _ = io.WriteString(w, body)
 }

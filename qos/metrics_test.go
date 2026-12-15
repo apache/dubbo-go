@@ -19,6 +19,8 @@ package qos
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -60,12 +62,58 @@ func TestMetricsWithoutRegistry(t *testing.T) {
 		"/metrics/" + testApplication:     reporterNotInit,
 		"/metrics/other":                  noSuchApplication + "other",
 		"/metrics?app=" + testApplication: reporterNotInit,
+		"/metrics?app=":                   noSuchApplication,
 		"/metrics/" + allApplications:     `{"` + testApplication + `":"` + reporterNotInit + `"}`,
 	} {
 		code, body := getBody(t, s, path, "127.0.0.1")
 		assert.Equal(t, http.StatusOK, code, path)
 		assert.Equal(t, want, body, path)
 	}
+}
+
+func TestMetricsEmptyApplicationName(t *testing.T) {
+	s := defaultTestServer(Config{})
+	_, body := getBody(t, s, "/metrics?app=", "127.0.0.1")
+	assert.Equal(t, noSuchApplication, body, "an empty name matches no application")
+	_, body = getBody(t, s, "/metrics/"+allApplications, "127.0.0.1")
+	assert.JSONEq(t, `{"":"`+reporterNotInit+`"}`, body)
+}
+
+// useScrape replaces the metrics registry for the duration of the test.
+func useScrape(t *testing.T, text string, err error) {
+	t.Helper()
+	saved := scrapeMetrics
+	scrapeMetrics = func() (string, error) { return text, err }
+	t.Cleanup(func() { scrapeMetrics = saved })
+}
+
+func TestMetricsLineRule(t *testing.T) {
+	s := defaultTestServer(Config{Application: testApplication})
+	for text, want := range map[string]string{
+		"":           noApplicationWithData,
+		"a 1\n":      noApplicationWithData,
+		"a 1\nb 2":   noApplicationWithData,
+		"a 1\nb 2\n": "a 1\nb 2\n",
+	} {
+		useScrape(t, text, nil)
+		_, body := getBody(t, s, "/metrics", "127.0.0.1")
+		assert.Equal(t, want, body, "%q", text)
+		_, body = getBody(t, s, "/metrics/"+testApplication, "127.0.0.1")
+		assert.Equal(t, text, body, "the name answers %q as it is", text)
+	}
+}
+
+func TestMetricsScrapeError(t *testing.T) {
+	s := defaultTestServer(Config{Application: testApplication})
+	useScrape(t, "", errors.New("gather failed"))
+	for _, path := range []string{"/metrics", "/metrics/" + testApplication, "/metrics/" + allApplications} {
+		code, body := getBody(t, s, path, "127.0.0.1")
+		assert.Equal(t, http.StatusInternalServerError, code, path)
+		assert.Equal(t, "gather failed", body, path)
+	}
+	useScrape(t, "", fmt.Errorf("wrapped: %w", metrics.ErrNotScrapable))
+	_, body := getBody(t, s, "/metrics/"+testApplication, "127.0.0.1")
+	assert.Equal(t, reporterNotInit, body, "a wrapped ErrNotScrapable is no registry")
 }
 
 func TestMetricsPermission(t *testing.T) {
@@ -105,6 +153,9 @@ func TestMetricsWithRegistry(t *testing.T) {
 		require.NoError(t, err, "child process:\n%s", out)
 		return
 	}
+	// A private registry holds only what the test records, so separate scrapes
+	// answer the same bytes; the default one adds go and process collectors
+	// whose values change between scrapes.
 	var registry metrics.MetricRegistry
 	metrics.SetRegistry("qos-test", func(url *common.URL) metrics.MetricRegistry {
 		registry = prometheus.NewPromMetricRegistry(prom.NewRegistry(), url)
@@ -119,6 +170,7 @@ func TestMetricsWithRegistry(t *testing.T) {
 		"application_name": testApplication,
 		"interface":        "org.apache.dubbo.Greeter",
 	})).Add(3)
+	registry.Counter(metrics.NewMetricIdByLabels(metrics.NewMetricKey("my.metric_total", "dotted"), nil)).Inc()
 
 	app := enabledApp("0")
 	app.Name = testApplication
@@ -131,6 +183,8 @@ func TestMetricsWithRegistry(t *testing.T) {
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, "text/plain; charset=utf-8", resp.Header.Get("Content-Type"))
+	assert.Positive(t, resp.ContentLength, "the body has a Content-Length, as in Java")
+	assert.Empty(t, resp.TransferEncoding)
 	parser := expfmt.NewTextParser(model.UTF8Validation)
 	families, err := parser.TextToMetricFamilies(resp.Body)
 	require.NoError(t, err, "the body is Prometheus text")
@@ -140,6 +194,8 @@ func TestMetricsWithRegistry(t *testing.T) {
 	assert.InDelta(t, 3.0, family.GetMetric()[0].GetCounter().GetValue(), 0)
 
 	_, text := httpGet(t, base+"/metrics")
+	assert.True(t, strings.HasPrefix(text, "# HELP dubbo_consumer_requests_total"))
+	assert.Contains(t, text, "\nmy_metric_total 1\n", "names are escaped as in the 0.0.4 format")
 	_, named := httpGet(t, base+"/metrics/"+testApplication)
 	assert.Equal(t, text, named, "the application name answers the same metrics")
 	assert.Contains(t, text, `dubbo_consumer_requests_total{application_name="`+testApplication+`",interface="org.apache.dubbo.Greeter"} 3`)
@@ -152,5 +208,4 @@ func TestMetricsWithRegistry(t *testing.T) {
 
 	_, other := httpGet(t, base+"/metrics/other")
 	assert.Equal(t, noSuchApplication+"other", other)
-	assert.True(t, strings.HasPrefix(text, "# HELP dubbo_consumer_requests_total"))
 }

@@ -54,7 +54,9 @@ func TestBuildConfig(t *testing.T) {
 	} {
 		opt(app)
 	}
+	app.Name = "shop-user"
 	assert.Equal(t, Config{
+		Application:                    "shop-user",
 		Host:                           "127.0.0.1",
 		Port:                           "33333",
 		AcceptForeignIP:                true,

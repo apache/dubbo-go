@@ -35,7 +35,8 @@ const DefaultPort = "22222"
 
 // Config is the resolved QoS configuration.
 type Config struct {
-	// Application is the name of the application the server belongs to.
+	// Application is the name of the application of the server or client
+	// that started QoS; one process serves one application.
 	Application                    string
 	Host                           string
 	Port                           string

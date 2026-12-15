@@ -50,16 +50,28 @@ func init() {
 }
 
 // runMetrics answers the metrics of the application in the Prometheus text
-// exposition format, as Dubbo Java's metrics command does:
-//   - without arguments it answers the metrics when there are at least two
-//     lines of them, or "There is no application with data";
+// exposition format, version 0.0.4, as Dubbo Java's metrics command does:
+//   - without arguments it answers the metrics when they hold at least two
+//     line terminators, or "There is no application with data";
 //   - with the application name it answers the metrics as they are;
 //   - with "application_all" it answers a JSON object from the application
 //     name to its metrics;
-//   - with any other name it answers "Not exist application: <name>".
+//   - with any other name, the empty one included, it answers
+//     "Not exist application: <name>".
 //
-// Without a started metrics registry the metrics read "MetricsReporter not
-// init".
+// One process serves one application: the metrics are the registry
+// metrics.Init started, shared by every server and client in the process, and
+// the application name is that of the server or client that started QoS. The
+// registry is the one the Prometheus exporter serves. Metrics are off by
+// default, unlike in Dubbo Java, so without metrics.enable the metrics read
+// "MetricsReporter not init".
+//
+// The command is PROTECTED. Dubbo Admin and Prometheus scrape from other
+// hosts, so they need a qos-accept-foreign-ip-whitelist entry,
+// qos-anonymous-access-permission-level PROTECTED, or metrics in
+// qos-anonymous-allow-commands; otherwise they get 403 with an empty body.
+//
+// Gathering takes no context, so ctx is unused.
 func runMetrics(_ context.Context, req *Request) (Result, error) {
 	if len(req.Args) == 0 {
 		text, err := applicationMetrics()
@@ -85,6 +97,8 @@ func runMetrics(_ context.Context, req *Request) (Result, error) {
 			return Result{}, err
 		}
 		return Result{Body: strings.TrimSuffix(body.String(), "\n")}, nil
+	case "":
+		return Result{Body: noSuchApplication}, nil
 	case req.Application:
 		text, err := applicationMetrics()
 		if err != nil {
@@ -96,9 +110,12 @@ func runMetrics(_ context.Context, req *Request) (Result, error) {
 	}
 }
 
+// scrapeMetrics renders the metrics registry of the process; tests replace it.
+var scrapeMetrics = metrics.Scrape
+
 // applicationMetrics renders the metrics registry of the process.
 func applicationMetrics() (string, error) {
-	text, err := metrics.Scrape()
+	text, err := scrapeMetrics()
 	if errors.Is(err, metrics.ErrNotScrapable) {
 		return reporterNotInit, nil
 	}
