@@ -52,6 +52,11 @@ const (
 	// example a Dubbo BAD_REQUEST/BAD_RESPONSE status (Java SERIALIZATION_EXCEPTION).
 	// Local codec failures are recorded as Origin Codec instead.
 	KindCodec
+	// KindNetwork is a provider-side failure outside the application result
+	// that the remote peer reported with a Dubbo response status, namely
+	// SERVICE_ERROR or SERVER_THREADPOOL_EXHAUSTED_ERROR (Java NETWORK_EXCEPTION).
+	// Local transport failures are recorded as Origin Network instead.
+	KindNetwork
 
 	kindConflict Kind = 255
 )
@@ -69,13 +74,15 @@ func (k Kind) String() string {
 		return "business"
 	case KindCodec:
 		return "codec"
+	case KindNetwork:
+		return "network"
 	default:
 		return "unknown"
 	}
 }
 
 func (k Kind) valid() bool {
-	return k >= KindTimeout && k <= KindCodec
+	return k >= KindTimeout && k <= KindNetwork
 }
 
 type kindError struct {

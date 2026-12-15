@@ -139,9 +139,9 @@ Provider and consumer share one taxonomy. It mirrors Java Dubbo's
 | limit | `requests_limit_total` | `LIMIT_EXCEEDED_EXCEPTION` | Triple `ResourceExhausted`; provider `tps` and `execute` rejections; Sentinel default fallback (provider and consumer) |
 | service_unavailable | `requests_failed_service_unavailable_total` | `FORBIDDEN_EXCEPTION`, `NO_INVOKER_AVAILABLE_AFTER_FILTER`, `METHOD_NOT_FOUND` | Triple `Unavailable`/`PermissionDenied`; destroyed invoker; closed remoting client; provider service or method not found; Dubbo `SERVICE_NOT_FOUND` status |
 | business | `requests_business_failed_total` | `BIZ_EXCEPTION` | Triple `BizError`; error returned by the provider service implementation; Dubbo exception payload with status `OK` |
-| network | `requests_failed_network_total` | `NETWORK_EXCEPTION` | Confirmed transport failure (`net.OpError` at Getty write / Triple HTTP Do); no Getty session; closed Getty client |
+| network | `requests_failed_network_total` | `NETWORK_EXCEPTION` | Confirmed transport failure (`net.OpError` at Getty write / Triple HTTP Do); no Getty session; closed Getty client; Dubbo `SERVICE_ERROR`/`SERVER_THREADPOOL_EXHAUSTED_ERROR` status |
 | codec | `requests_failed_codec_total` | `SERIALIZATION_EXCEPTION` | Local serializer failure; Dubbo `SERIALIZATION_ERROR`/`BAD_REQUEST`/`BAD_RESPONSE` status |
-| unknown | `requests_unknown_failed_total` | `UNKNOWN_EXCEPTION` | Everything else, e.g. a provider panic, Dubbo `SERVICE_ERROR`/`SERVER_ERROR`/`CLIENT_ERROR`, a canceled context |
+| unknown | `requests_unknown_failed_total` | `UNKNOWN_EXCEPTION` | Everything else, e.g. a provider panic, Dubbo `SERVER_ERROR`/`CLIENT_ERROR`, a canceled context |
 
 Producers declare categories in one of two ways. Neither changes the error
 message or breaks `errors.Is`/`errors.As`:
@@ -179,6 +179,9 @@ Known limits:
 - Consumers see a provider's `tps` or `execute` rejection differently by
   protocol: a Triple consumer as service_unavailable (`UNAVAILABLE`), a Dubbo
   protocol consumer as business (status `OK` plus an exception payload).
+- A Dubbo protocol consumer counts `BAD_REQUEST`/`BAD_RESPONSE` as codec,
+  `SERVICE_NOT_FOUND` as service_unavailable and `SERVER_ERROR`/`CLIENT_ERROR`
+  as unknown. Java counts all of them as network.
 - Failures raised by the cluster before a provider invoker is selected, such
   as "no provider available", happen outside the per-invoker filter chain, so
   consumer metrics do not count them. Java counts them as service_unavailable.
@@ -253,6 +256,8 @@ sum by (interface) (rate(dubbo_provider_requests_business_failed_total[5m]))
   - Missing Getty sessions and closed Getty clients go to network.
   - Dubbo `SERIALIZATION_ERROR`/`BAD_REQUEST`/`BAD_RESPONSE` go to codec.
   - Sentinel default-fallback rejections counted by the consumer go to limit.
+  - Dubbo `SERVICE_ERROR`/`SERVER_THREADPOOL_EXHAUSTED_ERROR` responses go to
+    network, as Java's `MetricsSupport` counts them.
 
   `requests_failed_total` is unchanged.
 - **No renames.** No metric is renamed or removed. A few names still differ

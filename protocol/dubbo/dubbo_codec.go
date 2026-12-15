@@ -406,17 +406,24 @@ func (c *DubboCodec) newPackage(data *bytes.Buffer) *impl.DubboPackage {
 // Dubbo response that carries an exception. The kind is reported to metrics
 // through remoting.Response.Kind, so the decoded exception itself is unchanged.
 //
-// The mapping follows the Dubbo response status semantics:
+// Java consumers turn every status other than OK, the timeouts and
+// SERIALIZATION_ERROR into RpcException.NETWORK_EXCEPTION, which MetricsSupport
+// counts as a network failure. The mapping follows that where the status names
+// no more precise category:
 //   - OK with an exception payload (RESPONSE_WITH_EXCEPTION) is thrown by the
 //     provider application: business.
 //   - CLIENT_TIMEOUT / SERVER_TIMEOUT: timeout.
+//   - SERIALIZATION_ERROR: codec, as Java's SERIALIZATION_EXCEPTION.
+//   - SERVICE_ERROR and SERVER_THREADPOOL_EXHAUSTED_ERROR: network, as in Java.
+//     SERVICE_ERROR covers any provider framework failure thrown before the
+//     application result exists, such as an execute limit rejection, an invalid
+//     token or a missing exporter, not only limits.
+//
+// Deliberate deviations from Java, which counts all of these as network:
+//   - BAD_REQUEST / BAD_RESPONSE: codec, because the peer failed to decode the
+//     request or encode the response.
 //   - SERVICE_NOT_FOUND: service unavailable.
-//   - SERIALIZATION_ERROR, BAD_REQUEST / BAD_RESPONSE: the peer failed to
-//     (de)serialize: codec. Java reports SERIALIZATION_ERROR as
-//     RpcException.SERIALIZATION_EXCEPTION.
-//   - SERVICE_ERROR, SERVER_ERROR, CLIENT_ERROR and unknown statuses stay
-//     unclassified, because Java providers also report framework failures such
-//     as a missing exporter as SERVICE_ERROR.
+//   - SERVER_ERROR, CLIENT_ERROR and unknown statuses: unclassified.
 func responseExceptionKind(status uint8) rpcerror.Kind {
 	switch status {
 	case impl.Response_OK:
@@ -427,6 +434,8 @@ func responseExceptionKind(status uint8) rpcerror.Kind {
 		return rpcerror.KindServiceUnavailable
 	case impl.Response_SERIALIZATION_ERROR, impl.Response_BAD_REQUEST, impl.Response_BAD_RESPONSE:
 		return rpcerror.KindCodec
+	case impl.Response_SERVICE_ERROR, impl.Response_SERVER_THREADPOOL_EXHAUSTED_ERROR:
+		return rpcerror.KindNetwork
 	default:
 		return rpcerror.KindUnknown
 	}
