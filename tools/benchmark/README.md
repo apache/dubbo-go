@@ -250,12 +250,12 @@ go run ./client --mode generate --concurrency 50 \
   --chunks 100 --chunk-size 64 --chunk-interval 20ms --first-chunk-delay 100ms
 ```
 
-It runs with `--load closed`: `--concurrency` sets the number of concurrent
+It runs with `--load closed`: streams are swept by how many run at once, which
+closed load fixes directly. `--concurrency` sets the number of concurrent
 streams, and `qps` counts streams completed per second. Each worker delays
-its first stream by a random part of the stream's duration, so the streams do
-not open and finish in lockstep; keep `--warmup` longer than one stream. The open-loop window
-counts calls that start and end inside it, which leaves out the tail of every
-multi-second stream. `latency_ms` covers whole streams, and a stream that ends
+its first stream by a random part of the stream's duration, outside the call
+timeout and latency, so the streams do not open and finish in lockstep; keep
+`--warmup` longer than one stream. `latency_ms` covers whole streams, and a stream that ends
 before its last chunk counts as a failure. Each step adds a `stream` object:
 
 | Field | Meaning |

@@ -324,6 +324,9 @@ func main() {
 
 	obs := newObserver(*serverPID, *serverPprof, *serverCPUs)
 	b := &bench{cfg: cfg, obs: obs, call: call, streams: streams, name: r.Name, host: currentHost()}
+	if *profileDir != "" {
+		b.serverProfiles = serverProfileKinds(ctx, *serverPprof)
+	}
 
 	stopTimeline := startTimeline(ctx, r)
 
@@ -350,7 +353,7 @@ func benchmarkCall(caller Caller, wl *workload) (engine.BenchmarkFunc, *streamRe
 		logger.Fatalf("%s cannot open Generate streams", caller)
 	}
 	prompt, _ := wl.next()
-	streams := &streamRecorder{shape: currentShape(), dephase: int64(*concurrency)}
+	streams := &streamRecorder{shape: currentShape()}
 	return streams.call(gen, prompt), streams
 }
 
@@ -413,6 +416,8 @@ type bench struct {
 	streams *streamRecorder
 	name    string
 	host    host
+	// serverProfiles lists the server profiles to take with --profile-dir.
+	serverProfiles []string
 }
 
 // addStreams attaches the Generate streams that ended inside the window.
@@ -460,11 +465,16 @@ func (b *bench) profile(ctx context.Context, label string, warmup, window time.D
 	if *profileDir == "" {
 		return func() []Profile { return nil }
 	}
-	return captureProfiles(ctx, *profileDir, label, warmup, min(b.cfg.profileLength, window), *serverPprof, rate)
+	return captureProfiles(ctx, *profileDir, label, warmup, min(b.cfg.profileLength, window), *serverPprof, b.serverProfiles, rate)
 }
 
 func (b *bench) closed(ctx context.Context) (*Step, []Profile) {
 	e := engine.NewEngine(*concurrency, b.cfg.warmup, b.cfg.duration, b.cfg.timeout)
+	if b.streams != nil {
+		// Streams that open together would finish and reopen together for
+		// the whole run.
+		e.SetStartJitter(b.streams.shape.ideal())
+	}
 	go func() {
 		<-ctx.Done()
 		e.Stop()

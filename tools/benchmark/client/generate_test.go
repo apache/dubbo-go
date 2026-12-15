@@ -116,22 +116,6 @@ func TestGenShapeRequest(t *testing.T) {
 	assert.Equal(t, 300*time.Millisecond, s.ideal())
 }
 
-func TestStreamRecorderDephasesOnlyTheFirstCalls(t *testing.T) {
-	rec := &streamRecorder{shape: genShape{FirstChunkDelay: time.Hour, Chunks: 1}, dephase: 1}
-	call := rec.call(fakeGenerator{arrivals: []time.Duration{0}}, nil)
-
-	// The first call waits a random part of an hour; a canceled context ends
-	// the wait.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	require.ErrorIs(t, call(ctx), context.DeadlineExceeded)
-
-	// Later calls start at once.
-	start := time.Now()
-	require.NoError(t, call(context.Background()))
-	assert.Less(t, time.Since(start), time.Second)
-}
-
 func TestStreamVerdict(t *testing.T) {
 	b := &bench{streams: &streamRecorder{}}
 	v := b.streamVerdict(&Verdict{Bottleneck: "neither", Reason: "look for contention"})

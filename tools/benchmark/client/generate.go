@@ -21,10 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -76,13 +74,7 @@ type streamSample struct {
 // streamRecorder collects the streams of a run. Each stream records once, at
 // its end, so one lock is enough.
 type streamRecorder struct {
-	shape genShape
-	// dephase is the number of calls, one per closed-loop worker, that first
-	// wait a random part of a stream's ideal duration. Workers that start
-	// together would otherwise open, finish and reopen their streams in
-	// lockstep for the whole run.
-	dephase int64
-	started atomic.Int64
+	shape   genShape
 	mu      sync.Mutex
 	samples []streamSample
 }
@@ -91,9 +83,6 @@ type streamRecorder struct {
 func (r *streamRecorder) call(g Generator, prompt []byte) engine.BenchmarkFunc {
 	req := r.shape.request(prompt)
 	return func(ctx context.Context) error {
-		if err := r.dephaseWait(ctx); err != nil {
-			return err
-		}
 		begin := time.Now()
 		s := streamSample{
 			gaps: make([]time.Duration, 0, min(max(r.shape.Chunks-1, 0), 1024)),
@@ -122,23 +111,6 @@ func (r *streamRecorder) call(g Generator, prompt []byte) engine.BenchmarkFunc {
 		r.mu.Lock()
 		r.samples = append(r.samples, s)
 		r.mu.Unlock()
-		return nil
-	}
-}
-
-// dephaseWait delays each of the first dephase calls by a random part of a
-// stream's ideal duration.
-func (r *streamRecorder) dephaseWait(ctx context.Context) error {
-	ideal := r.shape.ideal()
-	if r.started.Add(1) > r.dephase || ideal <= 0 {
-		return nil
-	}
-	t := time.NewTimer(rand.N(ideal))
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
 		return nil
 	}
 }

@@ -20,9 +20,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -100,7 +102,7 @@ func TestServerProfile(t *testing.T) {
 
 func TestCaptureProfilesWritesTheClientProfile(t *testing.T) {
 	dir := t.TempDir()
-	profiles := captureProfiles(context.Background(), dir, "run", 0, 200*time.Millisecond, "", 100)()
+	profiles := captureProfiles(context.Background(), dir, "run", 0, 200*time.Millisecond, "", nil, 100)()
 	require.Len(t, profiles, 1)
 	assert.Equal(t, Profile{Kind: "client-cpu", Rate: 100, Path: "run_client.cpu.pprof"}, profiles[0])
 	info, err := os.Stat(filepath.Join(dir, profiles[0].Path))
@@ -111,7 +113,23 @@ func TestCaptureProfilesWritesTheClientProfile(t *testing.T) {
 func TestCaptureProfilesStopsWithTheContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	assert.Empty(t, captureProfiles(ctx, t.TempDir(), "run", time.Hour, time.Second, "", 0)())
+	assert.Empty(t, captureProfiles(ctx, t.TempDir(), "run", time.Hour, time.Second, "", nil, 0)())
+}
+
+func TestServerProfileKinds(t *testing.T) {
+	assert.Nil(t, serverProfileKinds(context.Background(), ""))
+
+	// An unreachable server still gets its CPU profile asked for.
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	assert.Equal(t, []string{"profile"}, serverProfileKinds(context.Background(), srv.URL))
+
+	// The test process stands in for the server.
+	live := httptest.NewServer(rtstats.Mux())
+	defer live.Close()
+	prev := runtime.SetMutexProfileFraction(1)
+	defer runtime.SetMutexProfileFraction(prev)
+	assert.Equal(t, []string{"profile", "mutex"}, serverProfileKinds(context.Background(), live.URL))
 }
 
 func TestObserverWatchReadsBothSides(t *testing.T) {

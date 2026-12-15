@@ -37,11 +37,36 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/rtstats"
 )
 
-// captureProfiles records CPU profiles of the client (in process) and of the
-// server (through its pprof endpoint) for seconds, starting after warmup,
-// plus the server's mutex and block profiles when they are on. The
-// returned function waits for both and lists the files written.
-func captureProfiles(ctx context.Context, dir, label string, warmup, seconds time.Duration, serverPprof string, rate float64) func() []Profile {
+// serverProfileKinds lists the pprof profiles to take from the server: CPU,
+// plus mutex and block when the server was started with them on. It asks the
+// server once, before any measurement is armed, so a slow answer cannot shift
+// one profile against another.
+func serverProfileKinds(ctx context.Context, serverPprof string) []string {
+	if serverPprof == "" {
+		return nil
+	}
+	kinds := []string{"profile"}
+	fetchCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	snap, err := rtstats.Fetch(fetchCtx, serverPprof)
+	if err != nil {
+		return kinds
+	}
+	if snap.MutexProfileFraction > 0 {
+		kinds = append(kinds, "mutex")
+	}
+	if snap.BlockProfileRate > 0 {
+		kinds = append(kinds, "block")
+	}
+	return kinds
+}
+
+// captureProfiles records a CPU profile of the client (in process) and the
+// serverKinds profiles of the server (through its pprof endpoint) for
+// seconds, starting after warmup; the mutex and block ones are deltas over
+// the same window. The returned function waits for all of them and lists the
+// files written.
+func captureProfiles(ctx context.Context, dir, label string, warmup, seconds time.Duration, serverPprof string, serverKinds []string, rate float64) func() []Profile {
 	var (
 		mu       sync.Mutex
 		profiles []Profile
@@ -71,21 +96,7 @@ func captureProfiles(ctx context.Context, dir, label string, warmup, seconds tim
 	})
 
 	if serverPprof != "" {
-		// The mutex and block profiles are captured when the server was
-		// started with them on; they are deltas over the same window.
-		kinds := []string{"profile"}
-		fetchCtx, cancel := context.WithTimeout(ctx, time.Second)
-		snap, err := rtstats.Fetch(fetchCtx, serverPprof)
-		cancel()
-		if err == nil {
-			if snap.MutexProfileFraction > 0 {
-				kinds = append(kinds, "mutex")
-			}
-			if snap.BlockProfileRate > 0 {
-				kinds = append(kinds, "block")
-			}
-		}
-		for _, kind := range kinds {
+		for _, kind := range serverKinds {
 			wg.Go(func() {
 				if !sleepCtx(ctx, warmup) {
 					return

@@ -231,9 +231,8 @@ go run ./client --mode generate --concurrency 50 \
   --chunks 100 --chunk-size 64 --chunk-interval 20ms --first-chunk-delay 100ms
 ```
 
-该模式使用 `--load closed`：`--concurrency` 设定并发流数，`qps` 即每秒完成的流数。
-每个 worker 的第一条流随机推迟一段（小于单条流时长），避免所有流同步开始、同步结束；`--warmup` 应长于单条流。
-开环的测量窗口只统计在窗口内开始且结束的调用，长达数秒的流在窗口尾部会被漏掉。
+该模式使用 `--load closed`：流式场景按同时在途的流数扫描，闭环直接固定这个数。`--concurrency` 设定并发流数，`qps` 即每秒完成的流数。
+每个 worker 的第一条流随机推迟一段（小于单条流时长，在调用超时和延迟的计时之外），避免所有流同步开始、同步结束；`--warmup` 应长于单条流。
 `latency_ms` 统计整条流的时长，收到最后一块之前结束的流记为失败。每档结果增加 `stream` 字段：
 
 | 字段 | 含义 |
