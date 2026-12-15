@@ -151,7 +151,7 @@ func BuildProbeConfig(probeCfg *global.ProbeConfig) *Config {
 		return nil
 	}
 
-	useInternal := probeCfg.UseInternalState == nil || *probeCfg.UseInternalState
+	useInternal := UsesInternalState(probeCfg)
 	port := probeCfg.Port
 
 	if port == "" {
@@ -182,4 +182,12 @@ func BuildProbeConfig(probeCfg *global.ProbeConfig) *Config {
 		StartupPath:      startupPath,
 		UseInternalState: useInternal,
 	}
+}
+
+// UsesInternalState reports whether probeCfg lets readiness and startup
+// report the server's state, on the probe paths and in the QoS commands ready
+// and startup. It does unless use-internal-state is set to false, also when
+// probeCfg is nil or metrics.probe is disabled.
+func UsesInternalState(probeCfg *global.ProbeConfig) bool {
+	return probeCfg == nil || probeCfg.UseInternalState == nil || *probeCfg.UseInternalState
 }

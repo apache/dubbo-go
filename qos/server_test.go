@@ -267,7 +267,7 @@ func resetStart(t *testing.T) {
 			}
 		}
 		attempted, running = false, nil
-		probeAttempted, probeOnly = false, nil
+		probeAttempted, probeOnly, serverState = false, nil, false
 	}
 	stop()
 	t.Cleanup(stop)

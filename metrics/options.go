@@ -331,9 +331,9 @@ func WithPath(path string) Option {
 //
 // Probe endpoints are disabled by default (applied at instance initialization).
 //
-// Deprecated: enable QoS with qos.WithEnabled instead; its live, ready and
-// startup commands run the same checks. It will be removed in the next major
-// version.
+// Deprecated: enable QoS with dubbo.WithQos(qos.WithEnabled()) instead; its
+// live, ready and startup commands run the same checks. It will be removed in
+// the next major version.
 func WithProbeEnabled() Option {
 	return func(opts *Options) {
 		b := true
@@ -345,9 +345,8 @@ func WithProbeEnabled() Option {
 //
 // The default (22222) is applied at instance initialization.
 //
-// Deprecated: enable QoS with qos.WithEnabled instead; its live, ready and
-// startup commands run the same checks. It will be removed in the next major
-// version.
+// Deprecated: set the QoS port with dubbo.WithQos(qos.WithPort(port))
+// instead. It will be removed in the next major version.
 func WithProbePort(port int) Option {
 	return func(opts *Options) {
 		opts.Metrics.Probe.Port = strconv.Itoa(port)
@@ -358,9 +357,9 @@ func WithProbePort(port int) Option {
 //
 // The default ("/live") is applied at instance initialization.
 //
-// Deprecated: enable QoS with qos.WithEnabled instead; its live, ready and
-// startup commands run the same checks. It will be removed in the next major
-// version.
+// Deprecated: use the QoS live command, enabled with
+// dubbo.WithQos(qos.WithEnabled()), instead. It will be removed in the next
+// major version.
 func WithProbeLivenessPath(path string) Option {
 	return func(opts *Options) {
 		opts.Metrics.Probe.LivenessPath = path
@@ -371,9 +370,9 @@ func WithProbeLivenessPath(path string) Option {
 //
 // The default ("/ready") is applied at instance initialization.
 //
-// Deprecated: enable QoS with qos.WithEnabled instead; its live, ready and
-// startup commands run the same checks. It will be removed in the next major
-// version.
+// Deprecated: use the QoS ready command, enabled with
+// dubbo.WithQos(qos.WithEnabled()), instead. It will be removed in the next
+// major version.
 func WithProbeReadinessPath(path string) Option {
 	return func(opts *Options) {
 		opts.Metrics.Probe.ReadinessPath = path
@@ -384,9 +383,9 @@ func WithProbeReadinessPath(path string) Option {
 //
 // The default ("/startup") is applied at instance initialization.
 //
-// Deprecated: enable QoS with qos.WithEnabled instead; its live, ready and
-// startup commands run the same checks. It will be removed in the next major
-// version.
+// Deprecated: use the QoS startup command, enabled with
+// dubbo.WithQos(qos.WithEnabled()), instead. It will be removed in the next
+// major version.
 func WithProbeStartupPath(path string) Option {
 	return func(opts *Options) {
 		opts.Metrics.Probe.StartupPath = path
@@ -398,7 +397,10 @@ func WithProbeStartupPath(path string) Option {
 // started up and is ready to serve) as the probe result, instead of
 // answering only with the result of the registered custom checks.
 //
-// It also applies to the QoS commands ready and startup.
+// It is the switch for both the probe paths and the QoS commands ready and
+// startup, whichever of a server or a client starts QoS. It is not
+// deprecated and stays after the next major version, when the probe listener
+// options are removed.
 //
 // The default (true) is applied at instance initialization.
 func WithProbeUseInternalState(use bool) Option {

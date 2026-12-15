@@ -79,27 +79,37 @@ type PrometheusConfig struct {
 // ProbeConfig configures the probe paths. Each runs its probe checks and
 // answers a GET with 200 and "ok" when they pass, or 503 and the error.
 //
-// The probe server is deprecated: enable QoS with dubbo.application.qos-enable
-// instead, whose live, ready and startup commands run the same checks and
-// answer 200 "true" or 503 "false". The probe paths keep working: on the QoS
-// port the QoS server serves them, on any other port a listener that serves
-// only them. The fields that configure them will be removed in the next major
-// version.
+// The probe listener is deprecated: enable QoS with
+// dubbo.application.qos-enable instead, whose live, ready and startup
+// commands run the same checks and answer 200 "true" or 503 "false". The
+// probe paths keep working: on the QoS port, the QoS server serves them; on
+// any other port, a listener serves only them. Only the listener fields,
+// Enabled, Port, LivenessPath, ReadinessPath and StartupPath, will be removed
+// in the next major version. UseInternalState is not deprecated and stays
+// after it, as the switch for both the probe paths and the QoS commands ready
+// and startup.
 type ProbeConfig struct {
-	// Deprecated: enable QoS instead.
+	// Deprecated: enable QoS with dubbo.application.qos-enable instead. It
+	// will be removed in the next major version.
 	Enabled *bool `default:"false" yaml:"enabled" json:"enabled,omitempty" property:"enabled"`
-	// Deprecated: use the QoS port instead.
+	// Deprecated: use dubbo.application.qos-port instead. It will be removed
+	// in the next major version.
 	Port string `default:"22222" yaml:"port" json:"port,omitempty" property:"port"`
-	// Deprecated: use the QoS live command instead.
+	// Deprecated: use the QoS live command instead. It will be removed in the
+	// next major version.
 	LivenessPath string `default:"/live" yaml:"liveness-path" json:"liveness-path,omitempty" property:"liveness-path"`
-	// Deprecated: use the QoS ready command instead.
+	// Deprecated: use the QoS ready command instead. It will be removed in the
+	// next major version.
 	ReadinessPath string `default:"/ready" yaml:"readiness-path" json:"readiness-path,omitempty" property:"readiness-path"`
-	// Deprecated: use the QoS startup command instead.
+	// Deprecated: use the QoS startup command instead. It will be removed in
+	// the next major version.
 	StartupPath string `default:"/startup" yaml:"startup-path" json:"startup-path,omitempty" property:"startup-path"`
 	// UseInternalState makes readiness and startup also report the server's
-	// state: not started and not ready until it serves, not ready once it
-	// shuts down. It applies to the probe paths and to the QoS commands ready
-	// and startup, and is on by default.
+	// state: not started and not ready until it serves, not ready once
+	// graceful shutdown starts. It is the switch for both the probe paths and
+	// the QoS commands ready and startup, whichever of a server or a client
+	// starts QoS, and is on by default. It is not deprecated and stays after
+	// the next major version, when the listener fields are removed.
 	UseInternalState *bool `default:"true" yaml:"use-internal-state" json:"use-internal-state,omitempty" property:"use-internal-state"`
 }
 

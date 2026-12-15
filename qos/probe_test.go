@@ -19,8 +19,10 @@ package qos
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -48,13 +50,46 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 )
 
+// freePorts returns n distinct ports that were free on every interface. They
+// are held until all are picked, so no two are the same.
+func freePorts(t *testing.T, n int) []string {
+	t.Helper()
+	ports := make([]string, 0, n)
+	for range n {
+		free, err := net.Listen("tcp", ":0")
+		require.NoError(t, err)
+		defer free.Close()
+		ports = append(ports, strconv.Itoa(free.Addr().(*net.TCPAddr).Port))
+	}
+	return ports
+}
+
 func freePort(t *testing.T) string {
 	t.Helper()
-	free, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	_, port, _ := net.SplitHostPort(free.Addr().String())
-	require.NoError(t, free.Close())
-	return port
+	return freePorts(t, 1)[0]
+}
+
+// inChildren runs test in a child process for each mode, since QoS, the
+// probe listener, internal state and graceful shutdown are once per process.
+// In the child it returns the mode to run; in the parent it returns "".
+func inChildren(t *testing.T, modes ...string) string {
+	t.Helper()
+	const env = "QOS_TEST_CHILD"
+	name := t.Name()
+	if value := os.Getenv(env); value != "" {
+		test, mode, _ := strings.Cut(value, ":")
+		require.Equal(t, name, test)
+		return mode
+	}
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^"+name+"$", "-test.count=1")
+			cmd.Env = append(os.Environ(), env+"="+name+":"+mode)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "child process:\n%s", out)
+		})
+	}
+	return ""
 }
 
 // probeConfig is metrics.probe enabled on port with the default paths.
@@ -66,6 +101,21 @@ func probeConfig(port string) *probe.Config {
 		ReadinessPath: "/ready",
 		StartupPath:   "/startup",
 	}
+}
+
+// failingLiveness registers a liveness check that fails while the returned
+// flag is set.
+func failingLiveness(t *testing.T) *atomic.Bool {
+	t.Helper()
+	failing := &atomic.Bool{}
+	probe.RegisterLiveness("qos-test-"+t.Name(), func(context.Context) error {
+		if failing.Load() {
+			return errors.New("broken")
+		}
+		return nil
+	})
+	t.Cleanup(func() { failing.Store(false) })
+	return failing
 }
 
 func TestServeProbeIgnoresDisabledProbe(t *testing.T) {
@@ -99,6 +149,16 @@ func TestServeProbeSharesQosPort(t *testing.T) {
 	assert.Equal(t, http.StatusOK, code)
 	assert.Equal(t, "true", body, "/live is not a probe path here, so the QoS command answers")
 
+	failing := failingLiveness(t)
+	failing.Store(true)
+	code, body = httpGet(t, base+"/healthz")
+	assert.Equal(t, http.StatusServiceUnavailable, code, "a registered check drives the probe path")
+	assert.Contains(t, body, "broken")
+	code, body = httpGet(t, base+"/live")
+	assert.Equal(t, http.StatusServiceUnavailable, code, "and the QoS command on the same port")
+	assert.Equal(t, "false", body)
+	failing.Store(false)
+
 	// Probe paths keep the probe server's contract, for every caller, also
 	// with anonymous access NONE: its status codes and bodies, GET only, and
 	// exact paths.
@@ -125,7 +185,7 @@ func TestServeProbeServesProbeByKind(t *testing.T) {
 	resetStart(t)
 	require.NoError(t, Start(enabledApp("0"), true, nil))
 	cfg := &probe.Config{Enabled: true, Port: strconv.Itoa(running.port()), LivenessPath: "/ready", UseInternalState: true}
-	require.NoError(t, ServeProbe(cfg)) // not ready until the server serves
+	require.NoError(t, ServeProbe(cfg))
 	probe.SetReady(false)
 	rec := serve(running, httptest.NewRequest(http.MethodGet, "/ready", nil), "192.168.1.9")
 	assert.Equal(t, http.StatusOK, rec.Code, "the liveness probe answers, although the server is not ready")
@@ -151,15 +211,15 @@ func TestServeProbeRejectsQosBoundToOneAddress(t *testing.T) {
 	assert.Equal(t, "ok", body)
 }
 
-// TestServeProbeWithoutQos covers metrics.probe with QoS off: a QoS server
+// TestServeProbeWithoutQos covers metrics.probe with QoS off: a listener
 // serves the probe paths alone, and no QoS command is reachable.
 func TestServeProbeWithoutQos(t *testing.T) {
 	resetStart(t)
-	port := freePort(t)
-	require.NoError(t, ServeProbe(probeConfig(port)))
+	ports := freePorts(t, 2)
+	require.NoError(t, ServeProbe(probeConfig(ports[0])))
 	require.NotNil(t, probeOnly)
 	assert.Nil(t, running, "the QoS server stays off")
-	base := "http://127.0.0.1:" + port
+	base := "http://127.0.0.1:" + ports[0]
 
 	code, body := httpGet(t, base+"/live")
 	assert.Equal(t, http.StatusOK, code)
@@ -171,16 +231,16 @@ func TestServeProbeWithoutQos(t *testing.T) {
 	}
 
 	first := probeOnly
-	require.NoError(t, ServeProbe(probeConfig(freePort(t))))
+	require.NoError(t, ServeProbe(probeConfig(ports[1])))
 	assert.Same(t, first, probeOnly, "the probe listener starts once per process, as the probe server did")
 }
 
 // TestServeProbeOnOtherPortThanQos covers QoS and metrics.probe on different
-// ports: each port keeps its own contract.
+// ports: each port keeps its own contract, and registered checks drive both.
 func TestServeProbeOnOtherPortThanQos(t *testing.T) {
 	resetStart(t)
 	require.NoError(t, Start(enabledApp("0"), true, nil))
-	probePort := freePort(t)
+	probePort := freePort(t) // picked while QoS holds its port
 	require.NoError(t, ServeProbe(probeConfig(probePort)))
 	require.NotNil(t, probeOnly)
 	qosBase := "http://" + running.listener.Addr().String()
@@ -197,6 +257,14 @@ func TestServeProbeOnOtherPortThanQos(t *testing.T) {
 	assert.Equal(t, "ok", body, "the probe port answers as the probe server")
 	code, _ = httpGet(t, probeBase+"/version")
 	assert.Equal(t, http.StatusNotFound, code, "the probe port serves no QoS command")
+
+	failingLiveness(t).Store(true)
+	code, body = httpGet(t, qosBase+"/live")
+	assert.Equal(t, http.StatusServiceUnavailable, code, "a registered check drives the QoS command")
+	assert.Equal(t, "false", body)
+	code, body = httpGet(t, probeBase+"/live")
+	assert.Equal(t, http.StatusServiceUnavailable, code, "and the probe path")
+	assert.Equal(t, "probe qos-test-"+t.Name()+": broken\n", body)
 }
 
 func TestServeProbeBindFailureIsLogged(t *testing.T) {
@@ -206,20 +274,20 @@ func TestServeProbeBindFailureIsLogged(t *testing.T) {
 	_, port, _ := net.SplitHostPort(occupied.Addr().String())
 
 	resetStart(t)
+	rec := recordLogs(t)
 	require.NoError(t, ServeProbe(probeConfig(port)), "as on the probe server, a busy port does not fail the server")
 	assert.Nil(t, probeOnly)
+	errs := rec.snapshot()
+	require.Len(t, errs.errors, 1)
+	assert.Contains(t, errs.errors[0], "[Metrics][Probe] probe server stopped")
+	assert.Contains(t, errs.errors[0], port)
 }
 
 // TestServeProbeMatchesProbeServer sends the same requests to the standalone
-// probe server and to the QoS listener that replaces it, and expects the same
-// answers. It runs in a child process, since the probe server starts once per
-// process.
+// probe server and to the listener that replaces it, and expects the same
+// answers.
 func TestServeProbeMatchesProbeServer(t *testing.T) {
-	if os.Getenv("QOS_TEST_PROBE_MATCH_CHILD") != "1" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestServeProbeMatchesProbeServer$", "-test.count=1")
-		cmd.Env = append(os.Environ(), "QOS_TEST_PROBE_MATCH_CHILD=1")
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "child process:\n%s", out)
+	if inChildren(t, "compare") == "" {
 		return
 	}
 	cfg := func(port string) *probe.Config {
@@ -232,7 +300,8 @@ func TestServeProbeMatchesProbeServer(t *testing.T) {
 			UseInternalState: true,
 		}
 	}
-	legacyPort, qosPort := freePort(t), freePort(t)
+	ports := freePorts(t, 2)
+	legacyPort, qosPort := ports[0], ports[1]
 	probe.Init(cfg(legacyPort))
 	require.NoError(t, ServeProbe(cfg(qosPort)))
 	require.Eventually(t, func() bool {
@@ -242,18 +311,12 @@ func TestServeProbeMatchesProbeServer(t *testing.T) {
 		}
 		return err == nil
 	}, 5*time.Second, 10*time.Millisecond, "the probe server listens")
+	failing := failingLiveness(t)
 
-	var failing atomic.Bool
-	probe.RegisterLiveness("qos-test-match", func(context.Context) error {
-		if failing.Load() {
-			return fmt.Errorf("broken")
-		}
-		return nil
-	})
-
-	answer := func(port, method, path string) string {
+	answer := func(port, method, path string, header http.Header) string {
 		req, err := http.NewRequest(method, "http://127.0.0.1:"+port+path, nil)
 		require.NoError(t, err)
+		maps.Copy(req.Header, header)
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		defer resp.Body.Close()
@@ -265,7 +328,7 @@ func TestServeProbeMatchesProbeServer(t *testing.T) {
 	compare := func(state string) {
 		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
 			for _, path := range []string{"/healthz", "/readyz", "/startup", "/live", "/ready", "/readyz/x", "/healthz?verbose", "/"} {
-				assert.Equal(t, answer(legacyPort, method, path), answer(qosPort, method, path), "%s: %s %s", state, method, path)
+				assert.Equal(t, answer(legacyPort, method, path, nil), answer(qosPort, method, path, nil), "%s: %s %s", state, method, path)
 			}
 		}
 	}
@@ -279,94 +342,175 @@ func TestServeProbeMatchesProbeServer(t *testing.T) {
 	failing.Store(true)
 	compare("liveness failing")
 	failing.Store(false)
+
+	// The listener keeps the probe server's HTTP limits: a probe with large
+	// headers is answered, not refused with 431.
+	for _, size := range []int{16 << 10, 100 << 10, 900 << 10} {
+		header := http.Header{"X-Probe-Padding": {strings.Repeat("x", size)}}
+		legacy := answer(legacyPort, http.MethodGet, "/healthz", header)
+		assert.True(t, strings.HasPrefix(legacy, "200 OK|"), "%d bytes of headers: %s", size, legacy)
+		assert.Equal(t, legacy, answer(qosPort, http.MethodGet, "/healthz", header), "%d bytes of headers", size)
+	}
+
 	probe.SetReady(false)
 	compare("shutting down")
 }
 
-type warnRecorder struct {
+type logRecorder struct {
 	logger.Logger
-	mu    sync.Mutex
-	warns []string
+	mu     sync.Mutex
+	warns  []string
+	errors []string
 }
 
-func (r *warnRecorder) Warnf(format string, args ...any) {
+func (r *logRecorder) Warnf(format string, args ...any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.warns = append(r.warns, fmt.Sprintf(format, args...))
 }
 
+func (r *logRecorder) Errorf(format string, args ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+
+type recordedLogs struct{ warns, errors []string }
+
+func (r *logRecorder) snapshot() recordedLogs {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return recordedLogs{warns: append([]string{}, r.warns...), errors: append([]string{}, r.errors...)}
+}
+
+func recordLogs(t *testing.T) *logRecorder {
+	t.Helper()
+	prev := logger.GetLogger()
+	rec := &logRecorder{Logger: prev}
+	logger.SetLogger(rec)
+	t.Cleanup(func() { logger.SetLogger(prev) })
+	return rec
+}
+
 func TestServeProbeWarnsDeprecationOnce(t *testing.T) {
 	resetStart(t)
 	probeDeprecation = sync.Once{}
-	prev := logger.GetLogger()
-	rec := &warnRecorder{Logger: prev}
-	logger.SetLogger(rec)
-	t.Cleanup(func() { logger.SetLogger(prev) })
+	rec := recordLogs(t)
 
+	ports := freePorts(t, 2)
 	require.NoError(t, ServeProbe(nil))
-	require.NoError(t, ServeProbe(probeConfig(freePort(t))))
-	require.NoError(t, ServeProbe(probeConfig(freePort(t))))
+	require.NoError(t, ServeProbe(probeConfig(ports[0])))
+	require.NoError(t, ServeProbe(probeConfig(ports[1])))
 
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	var deprecations int
-	for _, w := range rec.warns {
+	var deprecations []string
+	for _, w := range rec.snapshot().warns {
 		if strings.Contains(w, "metrics.probe is deprecated") {
-			deprecations++
+			deprecations = append(deprecations, w)
 		}
 	}
-	assert.Equal(t, 1, deprecations, "warnings: %q", rec.warns)
+	require.Len(t, deprecations, 1)
+	assert.True(t, strings.HasPrefix(deprecations[0], "[Metrics][Probe] "))
+	for _, hint := range []string{"dubbo.application.qos-enable", "dubbo.WithQos(qos.WithEnabled())", `"true" or "false"`, "custom paths"} {
+		assert.Contains(t, deprecations[0], hint)
+	}
 }
 
-// TestShutdownFlipsReadiness runs a real graceful shutdown, once per process,
-// in a child process: with QoS and metrics.probe on different ports, both
-// answer not ready while the shutdown drains, and both listeners stop at its
-// end.
+// TestUseServerState checks that the QoS commands report the server's state
+// whether QoS starts before or after a server asks for it.
+func TestUseServerState(t *testing.T) {
+	mode := inChildren(t, "qos first", "server first")
+	if mode == "" {
+		return
+	}
+	if mode == "server first" {
+		UseServerState()
+	}
+	require.NoError(t, Start(enabledApp("0"), false, nil))
+	if mode == "qos first" {
+		UseServerState()
+	}
+	base := "http://" + running.listener.Addr().String()
+	for _, path := range []string{"/ready", "/startup"} {
+		code, body := httpGet(t, base+path)
+		assert.Equal(t, http.StatusServiceUnavailable, code, "%s before the server serves", path)
+		assert.Equal(t, "false", body)
+	}
+	probe.SetStartupComplete(true)
+	probe.SetReady(true)
+	code, body := httpGet(t, base+"/ready")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "true", body)
+}
+
+// TestShutdownFlipsReadiness runs a real graceful shutdown in each mode that
+// serves the probe paths: both QoS and the probe paths answer not ready while
+// the shutdown drains, and every listener stops at its end.
 func TestShutdownFlipsReadiness(t *testing.T) {
-	if os.Getenv("QOS_TEST_PROBE_SHUTDOWN_CHILD") != "1" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestShutdownFlipsReadiness$", "-test.count=1")
-		cmd.Env = append(os.Environ(), "QOS_TEST_PROBE_SHUTDOWN_CHILD=1")
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "child process:\n%s", out)
+	mode := inChildren(t, "probe only", "shared port", "different ports")
+	if mode == "" {
 		return
 	}
 	graceful_shutdown.Init(graceful_shutdown.WithoutInternalSignal(), graceful_shutdown.SetShutdownConfig(&global.ShutdownConfig{
 		ConsumerUpdateWaitTime: "0s",
 		StepTimeout:            "1s",
 	}))
-	probePort := freePort(t)
-	qosBase, probeBase := "", "http://127.0.0.1:"+probePort
-	var draining []string
+	// probes are the paths to check while draining, with the expected status.
+	probes := map[string]int{}
+	draining := map[string]int{}
 	// Registered first, so it runs before the listeners stop.
 	extension.AddCustomShutdownCallback(func() {
-		for _, url := range []string{qosBase + "/ready", probeBase + "/ready", qosBase + "/startup"} {
+		for url := range probes {
 			resp, err := http.Get(url)
 			if err != nil {
-				draining = append(draining, err.Error())
+				draining[url] = -1
 				continue
 			}
 			_ = resp.Body.Close()
-			draining = append(draining, resp.Status)
+			draining[url] = resp.StatusCode
 		}
 	})
-	require.NoError(t, Start(enabledApp("0"), true, nil))
-	qosBase = "http://" + running.listener.Addr().String()
-	cfg := probeConfig(probePort)
-	cfg.UseInternalState = true
+
+	var addrs []string
+	cfg := &probe.Config{Enabled: true, LivenessPath: "/healthz", ReadinessPath: "/readyz", StartupPath: "/startupz", UseInternalState: true}
+	switch mode {
+	case "probe only":
+		cfg.Port = freePort(t)
+	case "shared port":
+		require.NoError(t, Start(enabledApp("0"), true, nil))
+		UseServerState()
+		cfg.Port = strconv.Itoa(running.port())
+	case "different ports":
+		require.NoError(t, Start(enabledApp("0"), true, nil))
+		UseServerState()
+		cfg.Port = freePort(t) // picked while QoS holds its port
+	}
 	require.NoError(t, ServeProbe(cfg))
+	probeBase := "http://127.0.0.1:" + cfg.Port
+	addrs = append(addrs, "127.0.0.1:"+cfg.Port)
+	probes[probeBase+"/readyz"] = http.StatusServiceUnavailable
+	probes[probeBase+"/healthz"] = http.StatusOK
+	probes[probeBase+"/startupz"] = http.StatusOK
+	if running != nil {
+		qosBase := "http://" + running.listener.Addr().String()
+		addrs = append(addrs, running.listener.Addr().String())
+		probes[qosBase+"/ready"] = http.StatusServiceUnavailable
+		probes[qosBase+"/live"] = http.StatusOK
+		probes[qosBase+"/startup"] = http.StatusOK
+	}
+	assert.Equal(t, mode == "probe only" || mode == "different ports", probeOnly != nil)
+
 	probe.SetStartupComplete(true)
 	probe.SetReady(true)
-	code, _ := httpGet(t, qosBase+"/ready")
-	require.Equal(t, http.StatusOK, code)
-	code, _ = httpGet(t, probeBase+"/ready")
-	require.Equal(t, http.StatusOK, code)
+	for url := range probes {
+		code, _ := httpGet(t, url)
+		require.Equal(t, http.StatusOK, code, "%s before the shutdown", url)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	require.NoError(t, graceful_shutdown.Shutdown(ctx))
-	assert.Equal(t, []string{"503 Service Unavailable", "503 Service Unavailable", "200 OK"}, draining,
-		"readiness turns false at the start of the shutdown, startup stays complete")
-	for _, addr := range []string{running.listener.Addr().String(), "127.0.0.1:" + probePort} {
+	assert.Equal(t, probes, draining, "readiness turns false at the start of the shutdown, liveness and startup stay")
+	for _, addr := range addrs {
 		_, err := net.DialTimeout("tcp", addr, time.Second)
 		require.Error(t, err, "%s stops with graceful shutdown", addr)
 	}
