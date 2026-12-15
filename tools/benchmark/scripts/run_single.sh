@@ -73,13 +73,13 @@ echo "[INFO] Compiling server..."
 case "$FRAMEWORK" in
     dubbo-go)
         cd "$BASE_DIR/server/dubbo-go"
-        go build -o benchmark-dubbo-go main.go
+        go build -o benchmark-dubbo-go .
         SERVER_BIN="$BASE_DIR/server/dubbo-go/benchmark-dubbo-go"
         SERVER_PORT=20000
         ;;
     grpc)
         cd "$BASE_DIR/server/grpc"
-        go build -o benchmark-grpc main.go
+        go build -o benchmark-grpc .
         SERVER_BIN="$BASE_DIR/server/grpc/benchmark-grpc"
         SERVER_PORT=50051
         ;;
@@ -97,7 +97,7 @@ esac
 
 echo "[INFO] Compiling client..."
 cd "$BASE_DIR/client"
-go build -o benchmark-client main.go
+go build -o benchmark-client .
 
 LOG_FILE="$LOG_DIR/${FRAMEWORK}_${PAYLOAD}_${SERIALIZATION}_${COMPRESSION}_${CONCURRENCY}_${CALL_MODE}.log"
 

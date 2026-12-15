@@ -69,11 +69,11 @@ wait_for_port() {
 echo ""
 echo "[INFO] Compiling Dubbo-Go server..."
 cd "$BASE_DIR/server/dubbo-go"
-go build -o benchmark-dubbo-go main.go
+go build -o benchmark-dubbo-go .
 
 echo "[INFO] Compiling gRPC server..."
 cd "$BASE_DIR/server/grpc"
-go build -o benchmark-grpc main.go
+go build -o benchmark-grpc .
 
 echo "[INFO] Compiling Dubbo-Java server..."
 cd "$BASE_DIR/server/dubbo-java"
@@ -82,7 +82,7 @@ mvn clean package -DskipTests -q
 echo ""
 echo "[INFO] Compiling benchmark client..."
 cd "$BASE_DIR/client"
-go build -o benchmark-client main.go
+go build -o benchmark-client .
 
 echo ""
 echo "[INFO] Starting full benchmark suite..."
