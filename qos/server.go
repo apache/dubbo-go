@@ -198,7 +198,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeEmpty(w, status)
 		return
 	}
-	result, err := runCommand(r.Context(), cmd, &Request{Args: args, RemoteAddr: r.RemoteAddr})
+	result, err := runCommand(r.Context(), cmd, &Request{
+		Args:        args,
+		RemoteAddr:  r.RemoteAddr,
+		Application: s.cfg.Application,
+	})
 	if err != nil {
 		logger.Errorf("[QoS] command %q from %s failed, err=%v", name, r.RemoteAddr, err)
 		writeText(w, http.StatusInternalServerError, err.Error())

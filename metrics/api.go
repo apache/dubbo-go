@@ -20,6 +20,7 @@ package metrics
 import (
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 )
 
 import (
@@ -90,8 +91,10 @@ func windowOf(opts []WindowOption) Window {
 var (
 	registries = make(map[string]func(*common.URL) MetricRegistry)
 	collectors = make([]CollectorFunc, 0)
-	registry   MetricRegistry
-	once       sync.Once
+	// started is the registry Init started, read by Scrape from other
+	// goroutines.
+	started atomic.Pointer[MetricRegistry]
+	once    sync.Once
 )
 
 // CollectorFunc used to extend more indicators
@@ -104,11 +107,12 @@ func Init(url *common.URL) {
 		// default protocol is already set in metricConfig
 		regFunc, ok := registries[url.Protocol]
 		if ok {
-			registry = regFunc(url)
+			registry := regFunc(url)
 			for _, co := range collectors {
 				co(registry, url)
 			}
 			registry.Export()
+			started.Store(&registry)
 		}
 	})
 }

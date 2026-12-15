@@ -227,6 +227,10 @@ func (p *promMetricRegistry) exportPushgateway() {
 	}()
 }
 
+var _ metrics.Scraper = (*promMetricRegistry)(nil)
+
+// Scrape renders every metric of the gatherer in the Prometheus text
+// exposition format.
 func (p *promMetricRegistry) Scrape() (string, error) {
 	gathering, err := p.gather.Gather()
 	if err != nil {

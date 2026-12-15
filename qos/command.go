@@ -52,6 +52,8 @@ type Request struct {
 	Args []string
 	// RemoteAddr is the caller's network address.
 	RemoteAddr string
+	// Application is the name of the application the server belongs to.
+	Application string
 }
 
 // Result is what a command answers.
