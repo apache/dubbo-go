@@ -182,9 +182,8 @@ func validateDubboJava() {
 // validateGenerate checks the flags of the generate call mode.
 func validateGenerate() {
 	if *load != LoadClosed {
-		// The open-loop window counts calls queued inside it that also
-		// end inside it, which leaves out the tail of every multi-second
-		// stream and would read as saturation.
+		// Streams are swept by how many run at once, which closed load
+		// fixes directly.
 		logger.Fatalf("generate runs with --load closed; raise --concurrency to load it further")
 	}
 	if *payloadDist != "" || *responseDist != "" {

@@ -378,99 +378,94 @@ java -jar target/benchmark-dubbo-java.jar
 
 ## Benchmark Report
 
-These numbers predate the change that makes the Dubbo-Go server honor
-`--compression none`: Dubbo-Go responses of 512 B or more were gzipped in them.
+A snapshot, measured on 2026-12-15 on a GitHub-hosted `ubuntu-latest` runner.
+The automated report of later runs supersedes it.
 
 ### Test Environment
 
-- **Go Version**: 1.25
-- **Java Version**: 8+
-- **Test Frameworks**: Dubbo-Go / Dubbo-Java / gRPC
-- **Test Date**: 2026-07-27
-- **Warmup Duration**: 10s
-- **Test Duration**: 60s per test case
+- **Machine**: AMD EPYC 9V74, 4 vCPUs; `scripts/common.sh` pins the server and the client to one physical core (two hyperthreads) each
+- **Frameworks**: Dubbo-Go / Dubbo-Java 3.2.0 / gRPC-Go, the three servers one after another on the same machine
+- **Go**: 1.25
+- **Java**: 17 (Temurin)
 
 ### Test Configuration
 
 | Parameter | Value |
 |-----------|-------|
+| Call Mode | unary |
+| Serialization | protobuf |
+| Compression | none |
+| Load | closed |
 | Payload Size | 128B / 1KiB / 16KiB / 1MiB |
-| Serialization | protobuf / hessian2 / msgpack |
-| Compression | none / default / fastest |
-| Concurrency | 50 / 100 / 500 / 1000 / 2000 |
-| Call Mode | unary / streaming |
+| Concurrency | 50 / 100 |
+| Warmup / Duration | 15s / 30s per case |
+
+Every call succeeded. A second run on an Intel Xeon Platinum 8573C runner stays
+within 15% of these numbers up to 16 KiB; at 1 MiB it differs by up to 30%
+and Dubbo-Go and Dubbo-Java swap places, so read that row as a rough
+comparison. The Dubbo-Go Triple client drives the Dubbo-Go and Dubbo-Java
+servers, and up to 16 KiB the bottleneck verdict leans to it (its CPU near 80%
+of its two threads, above the server's): those columns measure the client and
+the server together. The gRPC cases lean to the server.
 
 ### 128 bytes Payload
 
-#### QPS
-
-| Concurrency | dubbo-go | dubbo-java | grpc |
-|-------------|----------|------------|------|
-| 50 | 19,732 | 18,560 | 106,648 |
-| 100 | 19,231 | 18,120 | 118,044 |
-
-#### P99 Latency (ms)
-
-| Concurrency | dubbo-go | dubbo-java | grpc |
-|-------------|----------|------------|------|
-| 50 | 3.30 | 8.21 | 0.94 |
-| 100 | 6.37 | 12.50 | 1.61 |
+| Concurrency | QPS dubbo-go | QPS dubbo-java | QPS grpc | P99 ms dubbo-go | P99 ms dubbo-java | P99 ms grpc |
+| --- | --- | --- | --- | --- | --- | --- |
+| 50 | 15,167 | 19,989 | 59,258 | 8.34 | 5.56 | 2.30 |
+| 100 | 16,095 | 19,148 | 65,417 | 12.91 | 9.43 | 3.71 |
 
 ### 1024 bytes Payload
 
-#### QPS
-
-| Concurrency | dubbo-go | dubbo-java | grpc |
-|-------------|----------|------------|------|
-| 50 | 17,563 | 16,830 | 93,172 |
-| 100 | 16,075 | 15,240 | 103,253 |
-
-#### P99 Latency (ms)
-
-| Concurrency | dubbo-go | dubbo-java | grpc |
-|-------------|----------|------------|------|
-| 50 | 3.64 | 9.15 | 1.07 |
-| 100 | 7.27 | 14.80 | 1.72 |
+| Concurrency | QPS dubbo-go | QPS dubbo-java | QPS grpc | P99 ms dubbo-go | P99 ms dubbo-java | P99 ms grpc |
+| --- | --- | --- | --- | --- | --- | --- |
+| 50 | 14,353 | 17,594 | 54,644 | 7.88 | 6.02 | 2.56 |
+| 100 | 15,034 | 17,595 | 62,506 | 13.36 | 10.31 | 3.93 |
 
 ### 16384 bytes Payload
 
-#### QPS
-
-| Concurrency | dubbo-go | dubbo-java | grpc |
-|-------------|----------|------------|------|
-| 50 | 9,461 | 8,720 | 43,339 |
-| 100 | 7,944 | 7,350 | 41,723 |
-
-#### P99 Latency (ms)
-
-| Concurrency | dubbo-go | dubbo-java | grpc |
-|-------------|----------|------------|------|
-| 50 | 6.89 | 18.30 | 1.99 |
-| 100 | 21.32 | 35.60 | 3.67 |
+| Concurrency | QPS dubbo-go | QPS dubbo-java | QPS grpc | P99 ms dubbo-go | P99 ms dubbo-java | P99 ms grpc |
+| --- | --- | --- | --- | --- | --- | --- |
+| 50 | 8,621 | 10,493 | 33,147 | 11.53 | 10.86 | 3.58 |
+| 100 | 8,959 | 10,883 | 35,174 | 21.27 | 18.03 | 6.29 |
 
 ### 1048576 bytes Payload
 
-#### QPS
-
-| Concurrency | dubbo-go | dubbo-java | grpc |
-|-------------|----------|------------|------|
-| 50 | 347 | 486 | 1,431 |
-| 100 | 310 | 452 | 1,453 |
-
-#### P99 Latency (ms)
-
-| Concurrency | dubbo-go | dubbo-java | grpc |
-|-------------|----------|------------|------|
-| 50 | 347.29 | 285.40 | 59.81 |
-| 100 | 795.42 | 420.60 | 109.15 |
+| Concurrency | QPS dubbo-go | QPS dubbo-java | QPS grpc | P99 ms dubbo-go | P99 ms dubbo-java | P99 ms grpc |
+| --- | --- | --- | --- | --- | --- | --- |
+| 50 | 594 | 660 | 895 | 251.90 | 164.72 | 93.74 |
+| 100 | 595 | 651 | 896 | 515.17 | 423.95 | 176.23 |
 
 ### Resource Usage (128B Payload, 100 Concurrency)
 
-| Framework | CPU Avg (%) | Memory Peak (MB) |
-|-----------|-------------|------------------|
-| dubbo-go | 324.0 | 69.7 |
-| dubbo-java | 52.8 | 256.3 |
-| grpc | 415.7 | 34.3 |
+| Framework | Server CPU (cores) | Server RSS (MB) | Bottleneck |
+| --- | --- | --- | --- |
+| dubbo-go | 1.35 | 53 | client |
+| dubbo-java | 1.17 | 343 | client |
+| grpc | 1.60 | 33 | server |
+
+### AI Streaming
+
+`scripts/run_stream.sh` on the same kind of runner, Dubbo-Go and gRPC-Go in
+the same job, the mean of two jobs. Each stream sends 100 chunks of 64 B every
+20ms after a 100ms prefill.
+
+| Concurrent streams | Streams/s (dubbo-go / grpc) | Server CPU cores | First chunk minus prefill P50 / P99 ms (dubbo-go · grpc) | Chunk gap P99 ms (dubbo-go / grpc) |
+| --- | --- | --- | --- | --- |
+| 200 | 96 / 96 | 0.18 / 0.19 | 0.8 / 1.5 · 0.6 / 1.3 | 21.0 / 21.0 |
+| 800 | 384 / 384 | 0.59 / 0.37 | 0.9 / 3.9 · 0.5 / 1.5 | 21.6 / 21.1 |
+| 2000 | 961 / 962 | 1.45 / 0.80 | 1.2 / 25.9 · 0.6 / 11.8 | 40.0 / 30.4 |
+| 4000 | 1864 / 1923 | 2.00 / 1.42 | 47.7 / 182 · 1.1 / 39 | 87.2 / 52.8 |
+
+50 normal streams next to 200 slow streams held for 20s:
+
+| | dubbo-go, 0 slow | dubbo-go, 200 slow | dubbo-go, 200 slow, send timeout 5s | grpc, 200 slow |
+| --- | --- | --- | --- | --- |
+| Normal streams: first chunk minus prefill P99 | 1.5ms | 1.5ms | 1.6ms | 1.3ms |
+| Normal streams: chunk gap P99 | 21.0ms | 21.0ms | 20.9ms | 21.0ms |
+| Server goroutines (median) | 67 | 271 | 121 | 268 (62 alone) |
+| Server RSS | 78 MB | 86 MB | 83 MB | 147 MB (62 MB alone) |
+| Slow streams reset by the server | | 0 of 389 | 340 of 390 | 0 of 359 |
 
 ## Output Files
 
