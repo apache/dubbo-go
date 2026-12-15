@@ -177,8 +177,11 @@ Known limits:
   it returns a plain error. An error that carries its own classification, such
   as a Triple `ResourceExhausted` status or an `rpcerror` kind, keeps it.
 - Consumers see a provider's `tps` or `execute` rejection differently by
-  protocol: a Triple consumer as service_unavailable (`UNAVAILABLE`), a Dubbo
-  protocol consumer as business (status `OK` plus an exception payload).
+  protocol. A Triple consumer sees both as service_unavailable
+  (`UNAVAILABLE`). A Dubbo protocol consumer sees an `execute` rejection as
+  network (status `SERVICE_ERROR`, as Java's `ExecuteLimitFilter` throws it)
+  and a `tps` rejection as business (status `OK` plus an exception payload, as
+  Java's `TpsLimitFilter` returns it).
 - A Dubbo protocol consumer counts `BAD_REQUEST`/`BAD_RESPONSE` as codec,
   `SERVICE_NOT_FOUND` as service_unavailable and `SERVER_ERROR`/`CLIENT_ERROR`
   as unknown. Java counts all of them as network.

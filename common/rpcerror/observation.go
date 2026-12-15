@@ -244,7 +244,9 @@ func (o *Observation) RecordTraceID(id string) {
 
 // RebindObservation transfers the identity when a generic filter translates an
 // invocation. Unrelated, claimed and frozen observations cannot be rebound.
+// A service-error recorder bound to oldInvocation moves along with it.
 func RebindObservation(ctx context.Context, oldInvocation, newInvocation any) {
+	rebindServiceErrorRecorder(ctx, oldInvocation, newInvocation)
 	o := ObservationFromContext(ctx)
 	if o == nil || !validInvocationIdentity(oldInvocation) || !validInvocationIdentity(newInvocation) {
 		return

@@ -124,6 +124,9 @@ func (f *executeLimitFilter) Invoke(ctx context.Context, invoker base.Invoker, i
 		// the log line above keeps. It is a plain error, reported over Triple as
 		// Unknown like Java's NumberFormatException, so a configuration error stays
 		// apart from a rejection by the limit, which is Unavailable.
+		// Java's NumberFormatException leaves the filter chain, so the Dubbo
+		// protocol writes it as SERVICE_ERROR. It is not a limit rejection.
+		rpcerror.RecordServiceError(ctx, invocation)
 		return &result.RPCResult{
 			Err: fmt.Errorf("the configuration of execute.limit is invalid, target=%s", limitTarget),
 		}
@@ -151,7 +154,14 @@ func (f *executeLimitFilter) Invoke(ctx context.Context, invoker base.Invoker, i
 			logger.CtxWarnf(ctx, "[Filter][ExecLimit] get rejected execution handler failed, err=%v", err)
 		} else {
 			rpcerror.RecordKind(ctx, rpcerror.KindLimit)
-			return rejectedExecutionHandler.RejectedExecution(ivkURL, invocation)
+			res := rejectedExecutionHandler.RejectedExecution(ivkURL, invocation)
+			// Java's ExecuteLimitFilter throws the rejection out of the filter
+			// chain, so the Dubbo protocol writes it as SERVICE_ERROR. A handler
+			// that answers with a result instead keeps the normal response.
+			if res != nil && res.Error() != nil {
+				rpcerror.RecordServiceError(ctx, invocation)
+			}
+			return res
 		}
 	}
 
