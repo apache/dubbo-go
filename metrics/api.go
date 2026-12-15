@@ -20,7 +20,6 @@ package metrics
 import (
 	"encoding/json"
 	"sync"
-	"sync/atomic"
 )
 
 import (
@@ -91,10 +90,7 @@ func windowOf(opts []WindowOption) Window {
 var (
 	registries = make(map[string]func(*common.URL) MetricRegistry)
 	collectors = make([]CollectorFunc, 0)
-	// started is the registry Init started, read by Scrape from other
-	// goroutines.
-	started atomic.Pointer[MetricRegistry]
-	once    sync.Once
+	once       sync.Once
 )
 
 // CollectorFunc used to extend more indicators
@@ -102,19 +98,22 @@ type CollectorFunc func(MetricRegistry, *common.URL)
 
 // Init Metrics module
 func Init(url *common.URL) {
-	once.Do(func() {
-		InitAppInfo(url.GetParam(constant.ApplicationKey, ""), url.GetParam(constant.AppVersionKey, ""))
-		// default protocol is already set in metricConfig
-		regFunc, ok := registries[url.Protocol]
-		if ok {
-			registry := regFunc(url)
-			for _, co := range collectors {
-				co(registry, url)
-			}
-			registry.Export()
-			started.Store(&registry)
+	once.Do(func() { initRegistry(url) })
+}
+
+// initRegistry starts the registry of url's protocol, runs once per process.
+func initRegistry(url *common.URL) {
+	InitAppInfo(url.GetParam(constant.ApplicationKey, ""), url.GetParam(constant.AppVersionKey, ""))
+	// default protocol is already set in metricConfig
+	regFunc, ok := registries[url.Protocol]
+	if ok {
+		registry := regFunc(url)
+		for _, co := range collectors {
+			co(registry, url)
 		}
-	})
+		registry.Export()
+		publishScraper(registry)
+	}
 }
 
 // SetRegistry extend more MetricRegistry, default PrometheusRegistry
@@ -136,7 +135,6 @@ type MetricRegistry interface {
 	Rt(*MetricId, *RtOpts) ObservableMetric // add a metric num to a rt
 	Export()                                // expose metric data， such as Prometheus http exporter
 	// GetMetrics() []*MetricSample // get all metric data
-	// GetMetricsString() (string, error) // get text format metric data
 }
 
 // GaugeFuncRegistry is an optional MetricRegistry extension for gauges whose

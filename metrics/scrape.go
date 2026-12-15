@@ -19,28 +19,41 @@ package metrics
 
 import (
 	"errors"
+	"sync/atomic"
 )
 
-// ErrNotScrapable is returned by Scrape when Init has started no registry, or
-// the started registry cannot render text.
-var ErrNotScrapable = errors.New("no metrics registry renders the Prometheus text format")
+// ErrNotScrapable is returned by Scrape when Init has started no registry
+// that implements Scraper.
+var ErrNotScrapable = errors.New("no started metrics registry renders the Prometheus text format")
 
 // Scraper is an optional MetricRegistry extension that renders every metric in
-// the Prometheus text exposition format, as a Prometheus server scrapes it.
+// the Prometheus text exposition format, version 0.0.4, as a Prometheus server
+// scrapes it.
 type Scraper interface {
 	Scrape() (string, error)
 }
 
-// Scrape renders the metrics of the registry started by Init in the Prometheus
-// text exposition format. It returns ErrNotScrapable when there is no such
-// registry.
-func Scrape() (string, error) {
-	registry := started.Load()
-	if registry == nil {
-		return "", ErrNotScrapable
+// scraperOf holds the Scraper of the started registry.
+type scraperOf struct {
+	Scraper
+}
+
+// started is the Scraper of the registry Init started, read by Scrape from
+// other goroutines; nil when that registry is no Scraper.
+var started atomic.Pointer[scraperOf]
+
+func publishScraper(registry MetricRegistry) {
+	if scraper, ok := registry.(Scraper); ok {
+		started.Store(&scraperOf{scraper})
 	}
-	scraper, ok := (*registry).(Scraper)
-	if !ok {
+}
+
+// Scrape renders the metrics of the registry started by Init in the Prometheus
+// text exposition format, version 0.0.4. It returns ErrNotScrapable when
+// metrics are disabled or the registry is no Scraper.
+func Scrape() (string, error) {
+	scraper := started.Load()
+	if scraper == nil {
 		return "", ErrNotScrapable
 	}
 	return scraper.Scrape()

@@ -43,7 +43,7 @@ func (r *scrapingRegistry) Scrape() (string, error) {
 
 func useStarted(t *testing.T, registry MetricRegistry) {
 	t.Helper()
-	started.Store(&registry)
+	publishScraper(registry)
 	t.Cleanup(func() { started.Store(nil) })
 }
 
@@ -71,14 +71,20 @@ func TestScrape(t *testing.T) {
 	})
 }
 
-func TestInitStartsScrapableRegistry(t *testing.T) {
-	t.Cleanup(func() { started.Store(nil) })
+// TestInitRegistryPublishesScraper runs the body of Init without its Once, so
+// it repeats under -count and leaves Init to later tests.
+func TestInitRegistryPublishesScraper(t *testing.T) {
+	name, version := getAppInfo()
+	t.Cleanup(func() {
+		started.Store(nil)
+		InitAppInfo(name, version)
+	})
 	registry := &scrapingRegistry{mockMetricRegistry: newMockMetricRegistry(), text: "up 1\n"}
 	SetRegistry("scrape-test", func(*common.URL) MetricRegistry { return registry })
 	t.Cleanup(func() { delete(registries, "scrape-test") })
 	url, err := common.NewURL("localhost", common.WithProtocol("scrape-test"))
 	require.NoError(t, err)
-	Init(url)
+	initRegistry(url)
 	text, err := Scrape()
 	require.NoError(t, err)
 	assert.Equal(t, "up 1\n", text)
