@@ -77,6 +77,7 @@ source "$(dirname "$0")/common.sh"
 
 # cpu_count prints how many CPUs a list such as 0,2-3 names.
 cpu_count() {
+    local cpus=$1
     awk -F, '{
         n = 0
         for (i = 1; i <= NF; i++) {
@@ -84,7 +85,7 @@ cpu_count() {
             else n++
         }
         print n
-    }' <<< "$1"
+    }' <<< "$cpus"
 }
 
 # The client cannot ask the Dubbo-Java server for its GOMAXPROCS, so every
@@ -121,6 +122,10 @@ port_of() {
         dubbo-go) echo 20000 ;;
         grpc) echo 50051 ;;
         dubbo-java) echo 20001 ;;
+        *)
+            echo "[ERROR] Unsupported framework: $1 (dubbo-go, dubbo-java, grpc)" >&2
+            exit 1
+            ;;
     esac
 }
 
@@ -152,6 +157,10 @@ for size in $SIZES; do
                     ;;
                 dubbo-java)
                     server_cmd=(java -jar "$BASE_DIR/server/dubbo-java/target/benchmark-dubbo-java.jar")
+                    ;;
+                *)
+                    echo "[ERROR] Unsupported framework: $framework (dubbo-go, dubbo-java, grpc)" >&2
+                    exit 1
                     ;;
             esac
 
