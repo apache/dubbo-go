@@ -71,6 +71,13 @@ func init() {
 // qos-anonymous-access-permission-level PROTECTED, or metrics in
 // qos-anonymous-allow-commands; otherwise they get 403 with an empty body.
 //
+// The line rule follows Java, and as in Java it answers the sentinel only
+// without a started registry: a started registry holds dubbo metrics from
+// startup, such as dubbo_application_info_total, as Java's reporter holds its
+// application info, thread pool and initial request metrics before any call.
+// The default registry also holds the go and process collectors, which Java
+// adds only with enable-jvm.
+//
 // Gathering takes no context, so ctx is unused.
 func runMetrics(_ context.Context, req *Request) (Result, error) {
 	if len(req.Args) == 0 {

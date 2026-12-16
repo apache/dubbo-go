@@ -87,6 +87,8 @@ func useScrape(t *testing.T, text string, err error) {
 	t.Cleanup(func() { scrapeMetrics = saved })
 }
 
+// TestMetricsLineRule pins Java's line-terminator rule on fixed texts; the
+// answer of a real registry is in TestMetricsWithRegistry.
 func TestMetricsLineRule(t *testing.T) {
 	s := defaultTestServer(Config{Application: testApplication})
 	for text, want := range map[string]string{
@@ -165,18 +167,25 @@ func TestMetricsWithRegistry(t *testing.T) {
 	require.NoError(t, err)
 	metrics.Init(url)
 	require.NotNil(t, registry)
+	app := enabledApp("0")
+	app.Name = testApplication
+	resetStart(t)
+	require.NoError(t, Start(app, true, nil))
+	base := "http://" + running.listener.Addr().String()
+
+	// The private registry starts empty, so it answers the sentinel. A real
+	// metrics.Init holds dubbo metrics such as dubbo_application_info_total
+	// from startup, as Java's reporter holds its application info, so there
+	// the no-argument form answers metrics before any call, as in Java.
+	_, empty := httpGet(t, base+"/metrics")
+	assert.Equal(t, noApplicationWithData, empty)
+
 	key := metrics.NewMetricKey("dubbo_consumer_requests_total", "Requests <total> & retries")
 	registry.Counter(metrics.NewMetricIdByLabels(key, map[string]string{
 		"application_name": testApplication,
 		"interface":        "org.apache.dubbo.Greeter",
 	})).Add(3)
 	registry.Counter(metrics.NewMetricIdByLabels(metrics.NewMetricKey("my.metric_total", "dotted"), nil)).Inc()
-
-	app := enabledApp("0")
-	app.Name = testApplication
-	resetStart(t)
-	require.NoError(t, Start(app, true, nil))
-	base := "http://" + running.listener.Addr().String()
 
 	resp, err := http.Get(base + "/metrics")
 	require.NoError(t, err)
