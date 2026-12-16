@@ -63,7 +63,8 @@ tools/benchmark
 ├── scripts/                 # Automation scripts
 │   ├── common.sh            # CPU pinning and helpers shared by the runners
 │   ├── gen_code.sh          # Protobuf code generation
-│   ├── run_all.sh           # Run all benchmarks
+│   ├── run_all.sh           # Run all benchmarks (run_matrix.sh with its defaults)
+│   ├── run_matrix.sh        # Unary matrix of the benchmark report
 │   ├── run_ramp.sh          # Open-loop ramp with knee detection and profiles
 │   ├── run_stream.sh        # AI streaming with and without slow clients
 │   └── run_single.sh        # Run single benchmark
@@ -85,7 +86,9 @@ Test configuration is in `config.yaml`, including:
 
 The client reads the `benchmark` section when started with `--config config.yaml`;
 its values apply to `--warmup`, `--duration` and `--timeout` when those flags are
-not given. The matrix lists document the scenarios `run_all.sh` covers.
+not given. The matrix lists describe the scenarios the suite supports;
+`run_matrix.sh` and `run_all.sh` take their matrix from environment variables
+instead (see [Full Benchmark](#full-benchmark)).
 
 ## Code Generation
 
@@ -122,7 +125,29 @@ go run ./client \
 
 ```bash
 ./scripts/run_all.sh
+
+# The same matrix, narrowed through the environment
+FRAMEWORKS="dubbo-go grpc" SIZES="128 1024" CONCURRENCIES=100 WARMUP=5s DURATION=10s ./scripts/run_matrix.sh
 ```
+
+`run_matrix.sh` runs the unary matrix of the benchmark report, the frameworks
+taking turns within each payload size and concurrency, pinned like
+`run_ramp.sh`. `FRAMEWORKS`, `SIZES`, `CONCURRENCIES`, `SERIALIZATION`,
+`COMPRESSION`, `WARMUP` (15s) and `DURATION` (30s) narrow it. A case fails when
+its server or client fails, when the client writes no result, or when no call
+succeeded: it is logged, and the script exits non-zero after the matrix. A case
+where only some calls failed, or that a signal cut short, prints a warning and
+keeps its result. Extra arguments go to the client of every case; they must
+leave the matrix dimensions (framework, payload, concurrency, serialization,
+compression, load mode) alone, since the result names are built from the
+variables above.
+
+`run_all.sh` now runs `run_matrix.sh`. Compared with its earlier loop, each
+case warms up for 15s and measures for 30s (the client defaults are 10s and
+60s), the server and the client are pinned to halves of the physical cores on
+Linux, the frameworks take turns within each payload size, the script stops at
+the start when port 20000, 20001 or 50051 is in use, and a failed case no
+longer stops the matrix.
 
 ## Load Models
 

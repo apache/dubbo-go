@@ -63,7 +63,8 @@ tools/benchmark
 ├── scripts/                 # 自动化脚本
 │   ├── common.sh            # 各脚本共用的 CPU 绑定等函数
 │   ├── gen_code.sh          # Protobuf代码生成
-│   ├── run_all.sh           # 一键全量压测
+│   ├── run_all.sh           # 一键全量压测（即默认参数的 run_matrix.sh）
+│   ├── run_matrix.sh        # 基准测试报告的 unary 矩阵
 │   ├── run_ramp.sh          # 开环阶梯加压，定位拐点并采集 profile
 │   ├── run_stream.sh        # AI 流式场景，含慢客户端对照
 │   └── run_single.sh        # 单场景压测
@@ -84,7 +85,8 @@ tools/benchmark
 - `benchmark`: 压测参数（预热时间、测试时长、超时时间）
 
 客户端通过 `--config config.yaml` 读取 `benchmark` 段，作为 `--warmup`、`--duration`、
-`--timeout` 的默认值，命令行显式传入的参数优先。矩阵列表记录 `run_all.sh` 覆盖的场景。
+`--timeout` 的默认值，命令行显式传入的参数优先。矩阵列表描述套件支持的场景；
+`run_matrix.sh` 和 `run_all.sh` 的矩阵由环境变量决定（见[全量压测](#全量压测)）。
 
 ## 代码生成
 
@@ -121,7 +123,20 @@ go run ./client \
 
 ```bash
 ./scripts/run_all.sh
+
+# 通过环境变量缩小同一矩阵
+FRAMEWORKS="dubbo-go grpc" SIZES="128 1024" CONCURRENCIES=100 WARMUP=5s DURATION=10s ./scripts/run_matrix.sh
 ```
+
+`run_matrix.sh` 执行基准测试报告的 unary 矩阵，每个报文大小和并发数下各框架轮流运行，CPU 绑定方式与 `run_ramp.sh` 相同。
+`FRAMEWORKS`、`SIZES`、`CONCURRENCIES`、`SERIALIZATION`、`COMPRESSION`、`WARMUP`（15s）和 `DURATION`（30s）用于缩小矩阵；
+服务端或客户端出错、客户端缺少结果文件或用例零成功时，该用例记为失败并记入日志，矩阵跑完后脚本以非零状态退出；
+只有部分调用失败或窗口被信号提前中断的用例打印警告，结果照常保留。
+额外参数传给每个用例的客户端，矩阵维度（框架、报文、并发、序列化、压缩、负载模式）须保持由上述变量决定，因为结果文件名由这些变量拼成。
+
+`run_all.sh` 现在直接调用 `run_matrix.sh`。与之前的循环相比：每个用例预热 15s、测量 30s（客户端默认为 10s 和 60s）；
+Linux 上服务端和客户端各绑定一半物理核；各框架在每个报文大小内轮流运行；端口 20000、20001 或 50051 被占用时脚本一开始就退出；
+某个用例失败后矩阵继续跑完。
 
 ## 负载模型
 
