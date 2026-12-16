@@ -49,7 +49,8 @@ func NewRegistryDataListener() *dataListener {
 	}
 }
 
-// SubscribeURL is used to set a watch listener for url
+// SubscribeURL is used to set a watch listener for url.
+// Caller must hold l.mutex.
 func (l *dataListener) SubscribeURL(url *common.URL, listener config_center.ConfigurationListener) {
 	if l.closed {
 		return
@@ -57,7 +58,8 @@ func (l *dataListener) SubscribeURL(url *common.URL, listener config_center.Conf
 	l.subscribed[url.ServiceKey()] = listener
 }
 
-// UnSubscribeURL is used to unset a watch listener for url
+// UnSubscribeURL is used to unset a watch listener for url.
+// Caller must hold l.mutex.
 func (l *dataListener) UnSubscribeURL(url *common.URL) config_center.ConfigurationListener {
 	if l.closed {
 		return nil

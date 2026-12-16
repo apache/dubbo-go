@@ -270,11 +270,12 @@ func (r *etcdV3Registry) getCloseListener(conf *common.URL) (*configurationListe
 
 	var etcdListener *configurationListener
 	dataListener.mutex.Lock()
+	defer dataListener.mutex.Unlock()
+
 	configListener := dataListener.subscribed[conf.ServiceKey()]
 	if configListener != nil {
 		etcdListener, _ = configListener.(*configurationListener)
 		if etcdListener != nil && etcdListener.isClosed.Load() {
-			dataListener.mutex.Unlock()
 			return nil, fmt.Errorf("configListener for service %s has already been closed", conf.ServiceKey())
 		}
 	}
@@ -284,10 +285,7 @@ func (r *etcdV3Registry) getCloseListener(conf *common.URL) (*configurationListe
 			etcdListener = v
 		}
 	}
-	shouldStopWatch := !dataListener.hasService(conf.Service())
-	dataListener.mutex.Unlock()
-
-	if shouldStopWatch {
+	if !dataListener.hasService(conf.Service()) {
 		eventListener.StopListenServiceEvent(
 			fmt.Sprintf(providerPathTemplate, conf.Service()),
 		)

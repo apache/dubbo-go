@@ -18,6 +18,7 @@
 package etcdv3
 
 import (
+	"context"
 	"fmt"
 	"sync"
 )
@@ -57,15 +58,36 @@ func (l *EventListener) ListenServiceNodeEvent(key string, listener ...remoting.
 	return l.listenServiceNodeEvent(key, nil, listener...)
 }
 
+func (l *EventListener) watch(ctx context.Context, key string, opts ...clientv3.OpOption) (clientv3.WatchChan, error) {
+	if rawClient := l.client.GetRawClient(); rawClient != nil {
+		return rawClient.Watch(ctx, key, opts...), nil
+	}
+	if len(opts) > 0 {
+		return l.client.WatchWithPrefix(key)
+	}
+	return l.client.Watch(key)
+}
+
+func (l *EventListener) newWatchContext() (context.Context, context.CancelFunc) {
+	parentCtx := l.client.GetCtx()
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	return context.WithCancel(parentCtx)
+}
+
 func (l *EventListener) listenServiceNodeEvent(key string, stopCh <-chan struct{}, listener ...remoting.DataListener) bool {
 	defer l.wg.Done()
-	for {
-		wc, err := l.client.Watch(key)
-		if err != nil {
-			logger.Warnf("[Remoting][Etcdv3] WatchExist, key=%s err=%v", key, err)
-			return false
-		}
+	watchCtx, cancel := l.newWatchContext()
+	defer cancel()
 
+	wc, err := l.watch(watchCtx, key)
+	if err != nil {
+		logger.Warnf("[Remoting][Etcdv3] WatchExist, key=%s err=%v", key, err)
+		return false
+	}
+
+	for {
 		select {
 		case <-stopCh:
 			logger.Infof("[Remoting][Etcdv3] stop listening service node event, key=%s", key)
@@ -77,7 +99,7 @@ func (l *EventListener) listenServiceNodeEvent(key string, stopCh <-chan struct{
 			return false
 
 		// client ctx stop
-		case <-l.client.GetCtx().Done():
+		case <-watchCtx.Done():
 			logger.Warn("[Remoting][Etcdv3] etcd client ctx cancel")
 			return false
 
@@ -145,12 +167,16 @@ func (l *EventListener) ListenServiceNodeEventWithPrefix(prefix string, listener
 
 func (l *EventListener) listenServiceNodeEventWithPrefix(prefix string, stopCh <-chan struct{}, listener ...remoting.DataListener) {
 	defer l.wg.Done()
-	for {
-		wc, err := l.client.WatchWithPrefix(prefix)
-		if err != nil {
-			logger.Warnf("[Remoting][Etcdv3] listenDirEvent(key=%s) = err=%v", prefix, err)
-		}
+	watchCtx, cancel := l.newWatchContext()
+	defer cancel()
 
+	wc, err := l.watch(watchCtx, prefix, clientv3.WithPrefix())
+	if err != nil {
+		logger.Warnf("[Remoting][Etcdv3] listenDirEvent(key=%s) = err=%v", prefix, err)
+		return
+	}
+
+	for {
 		select {
 		case <-stopCh:
 			logger.Infof("[Remoting][Etcdv3] stop listening service node event with prefix, key=%s", prefix)
@@ -162,7 +188,7 @@ func (l *EventListener) listenServiceNodeEventWithPrefix(prefix string, stopCh <
 			return
 
 		// client ctx stop
-		case <-l.client.GetCtx().Done():
+		case <-watchCtx.Done():
 			logger.Warn("[Remoting][Etcdv3] etcd client ctx cancel")
 			return
 

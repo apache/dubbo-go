@@ -18,7 +18,6 @@
 package etcdv3
 
 import (
-	"net"
 	"path"
 	"testing"
 	"time"
@@ -36,19 +35,21 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/remoting/etcdv3"
 )
 
-func newTestEtcdV3Registry(t *testing.T) *etcdV3Registry {
+func newTestEtcdV3RegistryWithServer(t *testing.T) (*etcdV3Registry, *fakeEtcdServer) {
 	t.Helper()
-	conn, err := net.DialTimeout("tcp", "127.0.0.1:2379", 200*time.Millisecond)
-	if err != nil {
-		t.Skipf("etcd server is not available on 127.0.0.1:2379: %v", err)
-	}
-	_ = conn.Close()
+	srv := startFakeEtcdServer(t)
 
-	url, _ := common.NewURL("dubbo://127.0.0.1:2379")
+	url, _ := common.NewURL("dubbo://" + srv.addr)
 	reg, err := newETCDV3Registry(url)
 	require.NoError(t, err)
 	r := reg.(*etcdV3Registry)
 	t.Cleanup(func() { r.Destroy() })
+	return r, srv
+}
+
+func newTestEtcdV3Registry(t *testing.T) *etcdV3Registry {
+	t.Helper()
+	r, _ := newTestEtcdV3RegistryWithServer(t)
 	return r
 }
 
@@ -162,11 +163,17 @@ func TestDoSubscribeReusesExistingListener(t *testing.T) {
 
 	// Consume the initial GetChildren event
 	done := make(chan struct{})
+	var nextErr error
 	go func() {
-		listener1.Next()
+		_, nextErr = listener1.Next()
 		close(done)
 	}()
-	<-done
+	select {
+	case <-done:
+		require.NoError(t, nextErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for initial subscribe event")
+	}
 
 	// Second subscribe should return the same listener
 	listener2, err := r.DoSubscribe(conf)
@@ -229,6 +236,27 @@ func TestDoUnsubscribe(t *testing.T) {
 
 	// Verify removed from dataListener
 	assert.NotContains(t, r.dataListener.subscribed, conf.ServiceKey())
+}
+
+func TestDoUnsubscribeCancelsWatchers(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.WatchCancelService?interface=com.example.WatchCancelService")
+	for range 3 {
+		_, err := r.DoSubscribe(conf)
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			return srv.activeWatcherCount() == 2
+		}, 5*time.Second, 20*time.Millisecond)
+
+		_, err = r.DoUnsubscribe(conf)
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			return srv.activeWatcherCount() == 0
+		}, 5*time.Second, 20*time.Millisecond)
+	}
 }
 
 func TestDoUnsubscribeAndResubscribe(t *testing.T) {
