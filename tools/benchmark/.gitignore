@@ -4,3 +4,5 @@ report/
 client/benchmark-client
 server/dubbo-go/benchmark-dubbo-go
 server/grpc/benchmark-grpc
+slowclient/benchmark-slowclient
+proto/benchmark.triple.go.generated

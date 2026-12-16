@@ -37,6 +37,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	BenchmarkService_UnaryCall_FullMethodName  = "/benchmark.BenchmarkService/UnaryCall"
 	BenchmarkService_StreamCall_FullMethodName = "/benchmark.BenchmarkService/StreamCall"
+	BenchmarkService_Generate_FullMethodName   = "/benchmark.BenchmarkService/Generate"
 )
 
 // BenchmarkServiceClient is the client API for BenchmarkService service.
@@ -45,6 +46,7 @@ const (
 type BenchmarkServiceClient interface {
 	UnaryCall(ctx context.Context, in *BenchmarkRequest, opts ...grpc.CallOption) (*BenchmarkResponse, error)
 	StreamCall(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[BenchmarkRequest, BenchmarkResponse], error)
+	Generate(ctx context.Context, in *GenerateRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GenerateChunk], error)
 }
 
 type benchmarkServiceClient struct {
@@ -78,12 +80,32 @@ func (c *benchmarkServiceClient) StreamCall(ctx context.Context, opts ...grpc.Ca
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type BenchmarkService_StreamCallClient = grpc.BidiStreamingClient[BenchmarkRequest, BenchmarkResponse]
 
+func (c *benchmarkServiceClient) Generate(ctx context.Context, in *GenerateRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GenerateChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &BenchmarkService_ServiceDesc.Streams[1], BenchmarkService_Generate_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[GenerateRequest, GenerateChunk]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BenchmarkService_GenerateClient = grpc.ServerStreamingClient[GenerateChunk]
+
 // BenchmarkServiceServer is the server API for BenchmarkService service.
 // All implementations must embed UnimplementedBenchmarkServiceServer
 // for forward compatibility.
 type BenchmarkServiceServer interface {
 	UnaryCall(context.Context, *BenchmarkRequest) (*BenchmarkResponse, error)
 	StreamCall(grpc.BidiStreamingServer[BenchmarkRequest, BenchmarkResponse]) error
+	Generate(*GenerateRequest, grpc.ServerStreamingServer[GenerateChunk]) error
 	mustEmbedUnimplementedBenchmarkServiceServer()
 }
 
@@ -99,6 +121,9 @@ func (UnimplementedBenchmarkServiceServer) UnaryCall(context.Context, *Benchmark
 }
 func (UnimplementedBenchmarkServiceServer) StreamCall(grpc.BidiStreamingServer[BenchmarkRequest, BenchmarkResponse]) error {
 	return status.Error(codes.Unimplemented, "method StreamCall not implemented")
+}
+func (UnimplementedBenchmarkServiceServer) Generate(*GenerateRequest, grpc.ServerStreamingServer[GenerateChunk]) error {
+	return status.Error(codes.Unimplemented, "method Generate not implemented")
 }
 func (UnimplementedBenchmarkServiceServer) mustEmbedUnimplementedBenchmarkServiceServer() {}
 func (UnimplementedBenchmarkServiceServer) testEmbeddedByValue()                          {}
@@ -146,6 +171,17 @@ func _BenchmarkService_StreamCall_Handler(srv interface{}, stream grpc.ServerStr
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type BenchmarkService_StreamCallServer = grpc.BidiStreamingServer[BenchmarkRequest, BenchmarkResponse]
 
+func _BenchmarkService_Generate_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GenerateRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(BenchmarkServiceServer).Generate(m, &grpc.GenericServerStream[GenerateRequest, GenerateChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BenchmarkService_GenerateServer = grpc.ServerStreamingServer[GenerateChunk]
+
 // BenchmarkService_ServiceDesc is the grpc.ServiceDesc for BenchmarkService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -164,6 +200,11 @@ var BenchmarkService_ServiceDesc = grpc.ServiceDesc{
 			Handler:       _BenchmarkService_StreamCall_Handler,
 			ServerStreams: true,
 			ClientStreams: true,
+		},
+		{
+			StreamName:    "Generate",
+			Handler:       _BenchmarkService_Generate_Handler,
+			ServerStreams: true,
 		},
 	},
 	Metadata: "benchmark.proto",

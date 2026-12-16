@@ -33,7 +33,27 @@ message BenchmarkResponse {
   bytes payload = 1;
 }
 
+// GenerateRequest asks for a stream shaped like LLM inference: a first chunk
+// after a prefill delay, then chunk_count chunks of chunk_size bytes, one
+// every chunk_interval_us. The server follows an absolute schedule, so a late
+// chunk does not delay the ones after it.
+message GenerateRequest {
+  bytes prompt = 1;
+  int64 first_chunk_delay_us = 2;
+  int32 chunk_count = 3;
+  int32 chunk_size = 4;
+  int64 chunk_interval_us = 5;
+}
+
+message GenerateChunk {
+  int32 index = 1;
+  // Wall-clock time the server handed the chunk to Send, in Unix nanoseconds.
+  int64 sent_unix_nano = 2;
+  bytes data = 3;
+}
+
 service BenchmarkService {
   rpc UnaryCall(BenchmarkRequest) returns (BenchmarkResponse);
   rpc StreamCall(stream BenchmarkRequest) returns (stream BenchmarkResponse);
+  rpc Generate(GenerateRequest) returns (stream GenerateChunk);
 }

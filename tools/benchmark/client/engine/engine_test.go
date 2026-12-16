@@ -149,6 +149,44 @@ func TestRunOpenLoopCountsQPSInsideTheWindow(t *testing.T) {
 	assert.Equal(t, stats.Total, stats.Success+stats.Dropped)
 }
 
+func TestRunOpenLoopCountsWarmupCallsEndingInTheWindow(t *testing.T) {
+	// With a warmup longer than a call, the calls crossing the start of the
+	// window make up for those crossing its end, so QPS meets the offered
+	// rate. Counting only the calls scheduled in the window would lose the
+	// last 100ms of it, a quarter.
+	cfg := openConfig(1000, 400*time.Millisecond)
+	cfg.Warmup = 200 * time.Millisecond
+	stats, err := RunOpenLoop(context.Background(), cfg, func(context.Context) error {
+		time.Sleep(100 * time.Millisecond)
+		return nil
+	})
+	require.NoError(t, err)
+
+	assert.GreaterOrEqual(t, stats.QPS, stats.OfferedQPS*0.9)
+	// Latency and outcomes still cover the calls scheduled in the window.
+	assert.Equal(t, stats.Total, stats.Success+stats.Dropped)
+}
+
+func TestRunOpenLoopWaitsOutTheWindow(t *testing.T) {
+	// At 1/s the only arrival of a 300ms window comes at its start; the run
+	// still lasts the whole window.
+	start := time.Now()
+	stats, err := RunOpenLoop(context.Background(), openConfig(1, 300*time.Millisecond), func(context.Context) error { return nil })
+	require.NoError(t, err)
+
+	assert.GreaterOrEqual(t, time.Since(start), 300*time.Millisecond)
+	assert.Equal(t, int64(1), stats.Total)
+	assert.False(t, stats.Interrupted)
+
+	// A cancellation after the last arrival ends the window early.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	stats, err = RunOpenLoop(ctx, openConfig(1, 10*time.Second), func(context.Context) error { return nil })
+	require.NoError(t, err)
+	assert.True(t, stats.Interrupted)
+	assert.Less(t, stats.Window, time.Second)
+}
+
 func TestRunOpenLoopRejectsInvalidConfig(t *testing.T) {
 	ok := func(context.Context) error { return nil }
 	for name, mutate := range map[string]func(*OpenLoopConfig){
@@ -218,4 +256,40 @@ func TestPercentileIsNearestRank(t *testing.T) {
 	assert.Equal(t, time.Duration(100), percentile(values, 1))
 	assert.Equal(t, time.Duration(1), percentile(values, 0))
 	assert.Equal(t, time.Duration(7), percentile([]time.Duration{7}, 0.99))
+}
+
+func TestEngineStartJitterSitsOutsideTheCall(t *testing.T) {
+	// Each worker first waits up to 1s while the call timeout is 100ms: a
+	// delay inside the call would fail most first calls.
+	e := NewEngine(8, 0, 1200*time.Millisecond, 100*time.Millisecond)
+	e.SetStartJitter(time.Second)
+	stats := e.Run(func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+			return nil
+		}
+	})
+
+	assert.Positive(t, stats.Success)
+	assert.Zero(t, stats.Failure)
+}
+
+func TestEngineStopEndsTheStartJitter(t *testing.T) {
+	var calls atomic.Int64
+	e := NewEngine(4, 0, 10*time.Second, time.Second)
+	e.SetStartJitter(time.Hour)
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		e.Stop()
+	}()
+	start := time.Now()
+	e.Run(func(context.Context) error {
+		calls.Add(1)
+		return nil
+	})
+
+	assert.Less(t, time.Since(start), 2*time.Second)
+	assert.Zero(t, calls.Load())
 }

@@ -19,6 +19,7 @@ package engine
 
 import (
 	"context"
+	"math/rand/v2"
 	"sync"
 	"time"
 )
@@ -39,6 +40,7 @@ type Engine struct {
 	warmupDuration time.Duration
 	testDuration   time.Duration
 	requestTimeout time.Duration
+	startJitter    time.Duration
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -57,6 +59,13 @@ func NewEngine(concurrency int, warmupDuration, testDuration, requestTimeout tim
 		cancel:         cancel,
 		stopChan:       make(chan struct{}),
 	}
+}
+
+// SetStartJitter delays the first call of each worker by a random part of
+// jitter, so workers that start together do not run in lockstep. The delay
+// sits outside the call's timeout and latency. Call it before Run.
+func (e *Engine) SetStartJitter(jitter time.Duration) {
+	e.startJitter = jitter
 }
 
 // Run warms up, measures for the test duration and returns the statistics of
@@ -104,10 +113,14 @@ func (e *Engine) Run(benchmarkFunc BenchmarkFunc) *Statistics {
 	window := max(end.Sub(measureStart), 0)
 	stats := computeStatistics(shards, 0, nil, window, 0)
 	stats.Interrupted = end.Before(measureEnd)
+	stats.MeasureStart = measureStart
 	return stats
 }
 
 func (e *Engine) worker(benchmarkFunc BenchmarkFunc, sh *shard, measureStart, measureEnd time.Time) {
+	if e.startJitter > 0 && !e.wait(rand.N(e.startJitter)) {
+		return
+	}
 	for {
 		select {
 		case <-e.stopChan:
@@ -129,6 +142,18 @@ func (e *Engine) worker(benchmarkFunc BenchmarkFunc, sh *shard, measureStart, me
 		if !done.Before(measureStart) && done.Before(measureEnd) {
 			sh.record(done.Sub(begin), err, true)
 		}
+	}
+}
+
+// wait sleeps for d and reports false when Stop came first.
+func (e *Engine) wait(d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-e.stopChan:
+		return false
 	}
 }
 

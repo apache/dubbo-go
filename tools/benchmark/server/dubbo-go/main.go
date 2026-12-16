@@ -38,6 +38,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/protocol"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple"
 	"dubbo.apache.org/dubbo-go/v3/server"
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/generate"
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/response"
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/rtstats"
 	benchmark "dubbo.apache.org/dubbo-go/v3/tools/benchmark/proto"
@@ -52,6 +53,7 @@ var (
 	pprofAddr     = flag.String("pprof", "", "Expose pprof and runtime stats on this address, e.g. 127.0.0.1:6060")
 	mutexFraction = flag.Int("mutex-profile-fraction", 0, "Sample one in N mutex contention events for the pprof mutex profile (0: off)")
 	blockRate     = flag.Int("block-profile-rate", 0, "Sample one blocking event per N nanoseconds blocked for the pprof block profile (0: off)")
+	sendTimeout   = flag.Duration("stream-send-timeout", 0, "Bound one stream Send waiting for a peer that stopped reading (0: wait)")
 )
 
 type BenchmarkServiceImpl struct {
@@ -79,6 +81,10 @@ func (s *BenchmarkServiceImpl) StreamCall(ctx context.Context, stream benchmark.
 	}
 }
 
+func (s *BenchmarkServiceImpl) Generate(ctx context.Context, req *benchmark.GenerateRequest, stream benchmark.TripleBenchmarkService_GenerateServer) error {
+	return generate.Serve(ctx, req, stream.Send)
+}
+
 func main() {
 	flag.Parse()
 
@@ -88,6 +94,9 @@ func main() {
 	logger.Infof("[INFO] Serialization: %s", *serialization)
 	logger.Infof("[INFO] Compression:   %s", *compression)
 	logger.Infof("[INFO] Port:          %d", *port)
+	if *sendTimeout > 0 {
+		logger.Infof("[INFO] Stream send timeout: %s", *sendTimeout)
+	}
 	startPprof(*pprofAddr)
 
 	tripleOpts := []triple.Option{
@@ -99,6 +108,9 @@ func main() {
 		// gzip, which dubbo-go clients always do. A threshold above the send
 		// limit leaves every response uncompressed.
 		tripleOpts = append(tripleOpts, triple.WithServerCompressMinBytes(math.MaxInt32))
+	}
+	if *sendTimeout > 0 {
+		tripleOpts = append(tripleOpts, triple.WithStreamSendTimeout(*sendTimeout))
 	}
 
 	srv, err := server.NewServer(

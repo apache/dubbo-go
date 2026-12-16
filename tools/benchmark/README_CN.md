@@ -28,9 +28,11 @@ tools/benchmark
 │   ├── clients/             # 客户端实现
 │   │   ├── dubbo_client.go  # Dubbo-Go客户端
 │   │   └── grpc_client.go   # gRPC客户端
+│   ├── generate.go          # Generate 流及其指标
 │   ├── observe.go           # 窗口内 CPU 读数和瓶颈判定
 │   ├── profile.go           # CPU profile 采集
 │   ├── result.go            # 结果 JSON
+│   ├── timeline.go          # 运行全程的服务端 goroutine 与 RSS
 │   ├── engine/              # 压测引擎
 │   │   ├── engine.go        # 闭环引擎
 │   │   ├── openloop.go      # 开环（固定速率）引擎
@@ -42,6 +44,7 @@ tools/benchmark
 │       ├── dist.go          # 报文大小分布
 │       └── payload.go       # 随机报文生成器
 ├── internal/
+│   ├── generate/            # 服务端 Generate 流的发块时间表
 │   ├── response/            # 服务端响应报文
 │   └── rtstats/             # pprof 和运行时指标接口
 ├── server/                  # 服务端Demo
@@ -51,15 +54,18 @@ tools/benchmark
 │   │   └── pom.xml
 │   └── grpc/                # gRPC服务端
 │       └── main.go
+├── slowclient/              # 停止读取的慢客户端
 ├── proto/                   # 协议定义和生成的代码
 │   ├── benchmark.proto      # Protobuf定义文件
 │   ├── benchmark.pb.go      # 生成的Go代码
 │   ├── benchmark.triple.go  # 生成的Triple代码
 │   └── benchmark_grpc.pb.go # 生成的gRPC代码
 ├── scripts/                 # 自动化脚本
+│   ├── common.sh            # 各脚本共用的 CPU 绑定等函数
 │   ├── gen_code.sh          # Protobuf代码生成
 │   ├── run_all.sh           # 一键全量压测
 │   ├── run_ramp.sh          # 开环阶梯加压，定位拐点并采集 profile
+│   ├── run_stream.sh        # AI 流式场景，含慢客户端对照
 │   └── run_single.sh        # 单场景压测
 ├── config.yaml              # 压测配置
 ├── README.md                # 英文文档
@@ -212,6 +218,58 @@ Dubbo-Java 服务端始终回显。
 论文的中位数按方法统计，尾部分位按全部 RPC 统计，预设把它们合并为一个分布，
 请求和响应大小独立抽样。
 
+## AI 流式推理
+
+`--mode generate` 发起形似大模型推理的服务端流。客户端发送 `--payload` 字节的 prompt；
+服务端等待 `--first-chunk-delay`（prefill），之后每隔 `--chunk-interval`（decode 步长）
+发送一块 `--chunk-size` 字节的数据，共 `--chunks` 块。服务端从流开始按绝对时间表发块，
+某一块迟到时后续块照常按原定时间发出；每块带上服务端交给 `Send` 的时间戳。
+Dubbo-Go 和 gRPC 服务端都实现了该接口。
+
+```bash
+go run ./client --mode generate --concurrency 50 \
+  --chunks 100 --chunk-size 64 --chunk-interval 20ms --first-chunk-delay 100ms
+```
+
+该模式使用 `--load closed`：流式场景按同时在途的流数扫描，闭环直接固定这个数。`--concurrency` 设定并发流数，`qps` 即每秒完成的流数。
+每个 worker 的第一条流随机推迟一段（小于单条流时长，在调用超时和延迟的计时之外），避免所有流同步开始、同步结束；`--warmup` 应长于单条流。
+`latency_ms` 统计整条流的时长，收到最后一块之前结束的流记为失败。每档结果增加 `stream` 字段：
+
+| 字段 | 含义 |
+|------|------|
+| `streams`、`streams_per_sec` | 收齐全部数据块且在测量窗口内结束的流 |
+| `chunks` | 这些流收到的数据块数 |
+| `ttft_ms` | 首块到达时间 |
+| `ttft_overhead_ms` | `ttft_ms` 减去 `--first-chunk-delay`，即框架和网络增加的时间 |
+| `chunk_gap_ms` | 同一条流相邻两块的到达间隔，对照 `--chunk-interval` |
+| `chunk_lag_ms` | 到达时间减去服务端发送时间戳（同一台机器的时钟） |
+| `stretch` | 流时长与理想时长之比，理想时长为 `--first-chunk-delay` + (`--chunks` − 1) × `--chunk-interval` |
+
+### 慢客户端
+
+`slowclient` 保持流打开但停止读取，模拟卡住的消费方。它使用 gRPC 协议，两个服务端都能连接。
+`--streams` 条流（分布在 `--conns` 个连接上）同时打开，读到首块后停止读取 `--hold` 时长；
+流控窗口（`--window`，64 KiB）填满后，服务端的 `Send` 进入阻塞。
+保持期结束后，每条流最多读取两个窗口的数据块：期间出错说明已被服务端重置，读满说明流仍然打开，随后取消该流并由新流接替。
+各条流的首个保持期错开，之后的重建时间随之分散。每条流请求 `--chunks` 块、每块 `--chunk-size` 字节、间隔 `--chunk-interval`
+（默认每 1ms 一块 1 KiB，足以立刻填满窗口）；`--duration` 和 `--report` 控制运行时长和汇总输出。
+
+`scripts/run_stream.sh` 分别在有、无慢客户端时运行正常流；Dubbo-Go 再分别开启、关闭服务端的
+流发送超时（`--stream-send-timeout`）：
+
+```bash
+./scripts/run_stream.sh dubbo-go   # 慢流 0 和 200 条，超时关闭和 5s
+./scripts/run_stream.sh grpc       # 慢流 0 和 200 条
+SLOW_STREAMS="0 50 200" SEND_TIMEOUTS="0 2s" ./scripts/run_stream.sh dubbo-go
+```
+
+每次运行写出 `data/<name>.json`，其中 `server_timeline` 按 `--timeline` 间隔记录服务端 goroutine 和 RSS
+（`t` 为距 `timeline_start` 的秒数，测量窗口起点见各档的 `window_start`）；
+有慢流时另写 `data/<name>.slowclient.json`（`opened`、`reset_by_server`、`held_to_end`、`stalled`）。
+Dubbo-Go 服务端用 RST_STREAM 重置超时的流，gRPC 客户端在 `reset_codes` 中记为 `Internal`。
+对比不同慢流数量下正常流的 `ttft_ms` 和 `chunk_gap_ms` P99，以及服务端 goroutine：
+卡住的流会一直占用 handler，直到发送超时将其重置，或客户端主动放弃。
+
 ## 命令行参数
 
 | 参数 | 说明 | 默认值 |
@@ -223,6 +281,10 @@ Dubbo-Java 服务端始终回显。
 | `--serialization` | 序列化协议 | protobuf |
 | `--compression` | 压缩策略 | none |
 | `--mode` | 调用模式 | unary |
+| `--chunks` | 每条 Generate 流的块数 | 100 |
+| `--chunk-size` | 每块字节数 | 64 |
+| `--chunk-interval` | 块间隔 | 20ms |
+| `--first-chunk-delay` | 首块前的等待时间 | 100ms |
 | `--load` | 负载模型：closed / open / ramp | closed |
 | `--concurrency` | 并发数（closed） | 100 |
 | `--rate` | 目标 QPS（open） | 1000 |
@@ -238,6 +300,7 @@ Dubbo-Java 服务端始终回显。
 | `--server-pprof` | 服务端 pprof 地址，用于运行时指标和 profile | - |
 | `--server-cpus` | 缺少 `--server-pprof` 时服务端可用的 CPU 数 | 0 |
 | `--pprof` | 在该地址暴露客户端 pprof | - |
+| `--timeline` | 按该间隔采样服务端 goroutine 和 RSS | 0（关闭） |
 | `--profile-dir` | CPU profile 输出目录 | - |
 | `--profile-seconds` | 每份 CPU profile 的时长 | 10s |
 | `--output` | 结果目录 | ./data |
@@ -252,7 +315,7 @@ Dubbo-Java 服务端始终回显。
 | `--framework` | dubbo-go / dubbo-java / grpc |
 | `--serialization` | hessian2 / protobuf / msgpack |
 | `--compression` | none / default / fastest |
-| `--mode` | unary / streaming |
+| `--mode` | unary / streaming / generate |
 
 只要客户端声明接受 gzip（dubbo-go 客户端始终声明），Triple 就会对 512 B 及以上的响应做 gzip 压缩。
 gRPC 和 Dubbo Java 服务端默认原样返回响应，业务显式开启后才压缩。
@@ -270,7 +333,8 @@ go run main.go --serialization protobuf --compression none --port 20000 --pprof 
 cd server/grpc
 go run main.go --port 50051 --pprof 127.0.0.1:6061
 
-# 两个服务端都支持 --mutex-profile-fraction 和 --block-profile-rate
+# 两个服务端都支持 --mutex-profile-fraction 和 --block-profile-rate；
+# Dubbo-Go 服务端另支持 --stream-send-timeout
 
 # Dubbo-Java 服务端
 cd server/dubbo-java
@@ -280,98 +344,86 @@ java -jar target/benchmark-dubbo-java.jar
 
 ## 基准测试报告
 
-以下数据测于 Dubbo-Go 服务端支持 `--compression none` 之前，当时 Dubbo-Go 对 512 B 及以上的响应做了 gzip 压缩。
+以下为 2026-12-15 在 GitHub 托管的 `ubuntu-latest` runner 上测得的快照，之后以自动报告为准。
 
 ### 测试环境
 
-- **Go 版本**: 1.25
-- **Java 版本**: 8+
-- **测试框架**: Dubbo-Go / Dubbo-Java / gRPC
-- **测试日期**: 2026-07-27
-- **预热时间**: 10s
-- **测试时长**: 每个用例 60s
+- **机器**: AMD EPYC 9V74，4 vCPU，`scripts/common.sh` 将服务端和客户端各绑定到一个物理核（两个超线程）
+- **框架**: Dubbo-Go / Dubbo-Java 3.2.0 / gRPC-Go，三个服务端在同一台机器上依次运行
+- **Go**: 1.25
+- **Java**: 17（Temurin）
 
 ### 测试配置
 
 | 参数 | 值 |
 |------|-----|
+| 调用模式 | unary |
+| 序列化 | protobuf |
+| 压缩 | none |
+| 负载 | closed |
 | 报文大小 | 128B / 1KiB / 16KiB / 1MiB |
-| 序列化 | protobuf / hessian2 / msgpack |
-| 压缩 | none / default / fastest |
-| 并发数 | 50 / 100 / 500 / 1000 / 2000 |
-| 调用模式 | unary / streaming |
+| 并发数 | 50 / 100 |
+| 预热 / 测量 | 每个用例 15s / 30s |
+
+全部调用成功。在 Intel Xeon Platinum 8573C runner 上的第二轮结果，16 KiB 及以下与本表相差在 15% 以内，1 MiB 相差可达 30%，且 Dubbo-Go 与 Dubbo-Java 的先后对调，这一档只作粗略对比。
+Dubbo-Go 和 Dubbo-Java 服务端都由 Dubbo-Go Triple 客户端驱动，16 KiB 及以下瓶颈判定偏向客户端（其 CPU 接近两个线程的 80%，高于服务端），这两列衡量的是客户端与服务端的整体。gRPC 的用例偏向服务端。
 
 ### 128 bytes 报文
 
-#### QPS（每秒请求数）
-
-| 并发数 | dubbo-go | dubbo-java | grpc |
-|--------|----------|------------|------|
-| 50 | 19,732 | 18,560 | 106,648 |
-| 100 | 19,231 | 18,120 | 118,044 |
-
-#### P99 延迟 (ms)
-
-| 并发数 | dubbo-go | dubbo-java | grpc |
-|--------|----------|------------|------|
-| 50 | 3.30 | 8.21 | 0.94 |
-| 100 | 6.37 | 12.50 | 1.61 |
+| 并发数 | QPS dubbo-go | QPS dubbo-java | QPS grpc | P99 ms dubbo-go | P99 ms dubbo-java | P99 ms grpc |
+| --- | --- | --- | --- | --- | --- | --- |
+| 50 | 15,167 | 19,989 | 59,258 | 8.34 | 5.56 | 2.30 |
+| 100 | 16,095 | 19,148 | 65,417 | 12.91 | 9.43 | 3.71 |
 
 ### 1024 bytes 报文
 
-#### QPS（每秒请求数）
-
-| 并发数 | dubbo-go | dubbo-java | grpc |
-|--------|----------|------------|------|
-| 50 | 17,563 | 16,830 | 93,172 |
-| 100 | 16,075 | 15,240 | 103,253 |
-
-#### P99 延迟 (ms)
-
-| 并发数 | dubbo-go | dubbo-java | grpc |
-|--------|----------|------------|------|
-| 50 | 3.64 | 9.15 | 1.07 |
-| 100 | 7.27 | 14.80 | 1.72 |
+| 并发数 | QPS dubbo-go | QPS dubbo-java | QPS grpc | P99 ms dubbo-go | P99 ms dubbo-java | P99 ms grpc |
+| --- | --- | --- | --- | --- | --- | --- |
+| 50 | 14,353 | 17,594 | 54,644 | 7.88 | 6.02 | 2.56 |
+| 100 | 15,034 | 17,595 | 62,506 | 13.36 | 10.31 | 3.93 |
 
 ### 16384 bytes 报文
 
-#### QPS（每秒请求数）
-
-| 并发数 | dubbo-go | dubbo-java | grpc |
-|--------|----------|------------|------|
-| 50 | 9,461 | 8,720 | 43,339 |
-| 100 | 7,944 | 7,350 | 41,723 |
-
-#### P99 延迟 (ms)
-
-| 并发数 | dubbo-go | dubbo-java | grpc |
-|--------|----------|------------|------|
-| 50 | 6.89 | 18.30 | 1.99 |
-| 100 | 21.32 | 35.60 | 3.67 |
+| 并发数 | QPS dubbo-go | QPS dubbo-java | QPS grpc | P99 ms dubbo-go | P99 ms dubbo-java | P99 ms grpc |
+| --- | --- | --- | --- | --- | --- | --- |
+| 50 | 8,621 | 10,493 | 33,147 | 11.53 | 10.86 | 3.58 |
+| 100 | 8,959 | 10,883 | 35,174 | 21.27 | 18.03 | 6.29 |
 
 ### 1048576 bytes 报文
 
-#### QPS（每秒请求数）
-
-| 并发数 | dubbo-go | dubbo-java | grpc |
-|--------|----------|------------|------|
-| 50 | 347 | 486 | 1,431 |
-| 100 | 310 | 452 | 1,453 |
-
-#### P99 延迟 (ms)
-
-| 并发数 | dubbo-go | dubbo-java | grpc |
-|--------|----------|------------|------|
-| 50 | 347.29 | 285.40 | 59.81 |
-| 100 | 795.42 | 420.60 | 109.15 |
+| 并发数 | QPS dubbo-go | QPS dubbo-java | QPS grpc | P99 ms dubbo-go | P99 ms dubbo-java | P99 ms grpc |
+| --- | --- | --- | --- | --- | --- | --- |
+| 50 | 594 | 660 | 895 | 251.90 | 164.72 | 93.74 |
+| 100 | 595 | 651 | 896 | 515.17 | 423.95 | 176.23 |
 
 ### 资源占用（128B 报文，100 并发）
 
-| 框架 | 平均CPU (%) | 内存峰值 (MB) |
-|------|-------------|---------------|
-| dubbo-go | 324.0 | 69.7 |
-| dubbo-java | 52.8 | 256.3 |
-| grpc | 415.7 | 34.3 |
+| 框架 | 服务端 CPU（核） | 服务端 RSS（MB） | 瓶颈判定 |
+| --- | --- | --- | --- |
+| dubbo-go | 1.35 | 53 | client |
+| dubbo-java | 1.17 | 343 | client |
+| grpc | 1.60 | 33 | server |
+
+### AI 流式推理
+
+同类 runner 上运行 `scripts/run_stream.sh`，Dubbo-Go 和 gRPC-Go 在同一个 job 里，取两个 job 的平均。每条流在 100ms prefill 之后每 20ms 发一块，共 100 块，每块 64 B。
+
+| 并发流数 | 流/秒 dubbo-go / grpc | 服务端 CPU 核数 | 首块减 prefill P50 / P99 ms（dubbo-go · grpc） | 块间隔 P99 ms（dubbo-go / grpc） |
+| --- | --- | --- | --- | --- |
+| 200 | 96 / 96 | 0.18 / 0.19 | 0.8 / 1.5 · 0.6 / 1.3 | 21.0 / 21.0 |
+| 800 | 384 / 384 | 0.59 / 0.37 | 0.9 / 3.9 · 0.5 / 1.5 | 21.6 / 21.1 |
+| 2000 | 961 / 962 | 1.45 / 0.80 | 1.2 / 25.9 · 0.6 / 11.8 | 40.0 / 30.4 |
+| 4000 | 1864 / 1923 | 2.00 / 1.42 | 47.7 / 182 · 1.1 / 39 | 87.2 / 52.8 |
+
+50 条正常流与 200 条保持 20s 的慢流并行：
+
+| | dubbo-go，0 条慢流 | dubbo-go，200 条慢流 | dubbo-go，200 条慢流，send timeout 5s | grpc，200 条慢流 |
+| --- | --- | --- | --- | --- |
+| 正常流首块减 prefill P99 | 1.5ms | 1.5ms | 1.6ms | 1.3ms |
+| 正常流块间隔 P99 | 21.0ms | 21.0ms | 20.9ms | 21.0ms |
+| 服务端 goroutine 中位数 | 67 | 271 | 121 | 268，单独运行时 62 |
+| 服务端 RSS | 78 MB | 86 MB | 83 MB | 147 MB，单独运行时 62 MB |
+| 被服务端重置的慢流 | | 0 / 389 | 340 / 390 | 0 / 359 |
 
 ## 输出文件
 

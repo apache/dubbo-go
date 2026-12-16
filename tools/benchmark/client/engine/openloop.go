@@ -85,8 +85,10 @@ type job struct {
 // the schedule, and a long tail is timer jitter or a client stall.
 //
 // Calls scheduled inside the measurement window are counted, including those
-// that complete after it ends; QPS counts the successes completed inside the
-// window. Canceling ctx ends the run early and sets Statistics.Interrupted.
+// that complete after it ends; QPS counts every success completed inside the
+// window, warmup calls included, so calls crossing either edge of the window
+// balance out. Canceling ctx ends the run early and sets
+// Statistics.Interrupted.
 func RunOpenLoop(ctx context.Context, cfg OpenLoopConfig, fn BenchmarkFunc) (*Statistics, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -100,7 +102,7 @@ func RunOpenLoop(ctx context.Context, cfg OpenLoopConfig, fn BenchmarkFunc) (*St
 	measureEnd := measureStart.Add(cfg.Duration)
 
 	jobs := make(chan job, cfg.MaxInFlight)
-	shards, wg := startWorkers(runCtx, cfg, fn, jobs, measureEnd)
+	shards, wg := startWorkers(runCtx, cfg, fn, jobs, measureStart, measureEnd)
 
 	seed := cfg.Seed
 	if seed == 0 {
@@ -130,12 +132,13 @@ func RunOpenLoop(ctx context.Context, cfg OpenLoopConfig, fn BenchmarkFunc) (*St
 	window := max(end.Sub(measureStart), 0)
 	stats := computeStatistics(shards, dropped, lags, window, cfg.Rate)
 	stats.Interrupted = ctx.Err() != nil
+	stats.MeasureStart = measureStart
 	return stats, nil
 }
 
 // startWorkers starts MaxInFlight workers that take calls from jobs until it
 // is closed, each recording into its own shard.
-func startWorkers(runCtx context.Context, cfg OpenLoopConfig, fn BenchmarkFunc, jobs <-chan job, measureEnd time.Time) ([]*shard, *sync.WaitGroup) {
+func startWorkers(runCtx context.Context, cfg OpenLoopConfig, fn BenchmarkFunc, jobs <-chan job, measureStart, measureEnd time.Time) ([]*shard, *sync.WaitGroup) {
 	shards := make([]*shard, cfg.MaxInFlight)
 	wg := &sync.WaitGroup{}
 	for i := range shards {
@@ -147,8 +150,15 @@ func startWorkers(runCtx context.Context, cfg OpenLoopConfig, fn BenchmarkFunc, 
 				err := fn(callCtx)
 				done := time.Now()
 				callCancel()
-				if j.measured && runCtx.Err() == nil {
-					sh.record(done.Sub(j.queued), err, done.Before(measureEnd))
+				inWindow := !done.Before(measureStart) && done.Before(measureEnd)
+				switch {
+				case runCtx.Err() != nil:
+				case j.measured:
+					sh.record(done.Sub(j.queued), err, inWindow)
+				case inWindow && err == nil:
+					// A warmup call that ends inside the window adds to QPS
+					// only: its latency and outcome belong to the warmup.
+					sh.windowSuccess++
 				}
 			}
 		})
@@ -168,8 +178,8 @@ type dispatcher struct {
 	dropped int64
 }
 
-// run queues calls until the schedule leaves the window or ctx is canceled,
-// and returns when the window ended.
+// run queues calls until the schedule leaves the window, then waits for the
+// window to end; it returns when the window ended, or when ctx was canceled.
 func (d *dispatcher) run(ctx context.Context) time.Time {
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
@@ -177,11 +187,14 @@ func (d *dispatcher) run(ctx context.Context) time.Time {
 	for {
 		next, ok := d.enqueueDue(time.Now())
 		if !ok {
-			return d.measureEnd
+			next = d.measureEnd
 		}
 		timer.Reset(time.Until(next))
 		select {
 		case <-timer.C:
+			if !ok {
+				return d.measureEnd
+			}
 		case <-ctx.Done():
 			if now := time.Now(); now.Before(d.measureEnd) {
 				return now
