@@ -61,6 +61,8 @@ type options struct {
 	runURL        string
 	commit        string
 	out           string
+	// actions prints the warnings as GitHub Actions annotations.
+	actions bool
 }
 
 func main() {
@@ -72,6 +74,7 @@ func main() {
 	flag.StringVar(&o.commit, "commit", "", "commit measured (default: from the results)")
 	flag.StringVar(&o.out, "out", ".", "directory for report.md and summary.json")
 	flag.Parse()
+	o.actions = os.Getenv("GITHUB_ACTIONS") == "true"
 	if err := generate(o, os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "report:", err)
 		os.Exit(1)
@@ -151,7 +154,7 @@ func generate(o options, stdout, stderr io.Writer) error {
 	if err = os.WriteFile(filepath.Join(o.out, "summary.json"), append(data, '\n'), 0o644); err != nil {
 		return err
 	}
-	printAnnotations(stdout, append(inputs, rep.Annotations...), os.Getenv("GITHUB_ACTIONS") == "true")
+	printAnnotations(stdout, append(inputs, rep.Annotations...), o.actions)
 	return nil
 }
 

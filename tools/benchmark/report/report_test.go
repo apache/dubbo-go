@@ -760,7 +760,7 @@ func TestGenerate(t *testing.T) {
 	writeJSON(t, filepath.Join(prevDir, "1", "summary.json"), older)
 
 	var stdout, stderr bytes.Buffer
-	err := generate(options{
+	opts := options{
 		unary: dirs{unaryJob(t, "1", amd, unaryCase{fw: "grpc", size: 128, conc: 50, qps: 50, p99: 1})},
 		previous: dirs{
 			filepath.Join(prevDir, "4", "summary.json"),
@@ -770,7 +770,8 @@ func TestGenerate(t *testing.T) {
 		},
 		runURL: "https://example.invalid/runs/8",
 		out:    out,
-	}, &stdout, &stderr)
+	}
+	err := generate(opts, &stdout, &stderr)
 	require.NoError(t, err)
 	assert.Contains(t, stderr.String(), "previous summary "+filepath.Join(prevDir, "3", "summary.json")+" skipped")
 
@@ -791,6 +792,12 @@ func TestGenerate(t *testing.T) {
 	require.Len(t, s.Unary, 1)
 	assert.Equal(t, []summaryRun{{Run: "unary 1", CPUModel: amd, QPS: 50, P99Ms: 1, SuccessRate: 100}}, s.Unary[0].Runs)
 	assert.Contains(t, stdout.String(), "Benchmark regression: grpc 128B c50 QPS -50.0% vs fedcba9")
+
+	// In GitHub Actions the same warning is an annotation with % escaped.
+	opts.actions = true
+	stdout.Reset()
+	require.NoError(t, generate(opts, &stdout, &stderr))
+	assert.Contains(t, stdout.String(), "::warning title=Benchmark regression::grpc 128B c50 QPS -50.0%25 vs fedcba9")
 
 	err = generate(options{unary: dirs{t.TempDir()}, out: out}, &stdout, &stderr)
 	require.EqualError(t, err, "no results found")
