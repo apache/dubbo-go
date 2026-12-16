@@ -118,12 +118,13 @@ done
 (cd "$BASE_DIR/client" && go build -o benchmark-client .)
 
 port_of() {
-    case "$1" in
+    local framework=$1
+    case "$framework" in
         dubbo-go) echo 20000 ;;
         grpc) echo 50051 ;;
         dubbo-java) echo 20001 ;;
         *)
-            echo "[ERROR] Unsupported framework: $1 (dubbo-go, dubbo-java, grpc)" >&2
+            echo "[ERROR] Unsupported framework: $framework (dubbo-go, dubbo-java, grpc)" >&2
             exit 1
             ;;
     esac

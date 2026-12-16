@@ -410,13 +410,7 @@ func slowCases(s *streams) ([]streamCase, string) {
 		if !slices.Contains(normal, c.Concurrency) {
 			normal = append(normal, c.Concurrency)
 		}
-		for i, run := range s.runs {
-			if res := s.idx[i][c]; res != nil {
-				if sr := run.Slow[res.Name]; sr != nil {
-					holds = append(holds, sr.Hold)
-				}
-			}
-		}
+		holds = append(holds, s.holds(c)...)
 	}
 	lead := "Normal streams next to slow streams"
 	if len(normal) == 1 {
@@ -426,6 +420,20 @@ func slowCases(s *streams) ([]streamCase, string) {
 		lead += " held for " + mdText(h[0])
 	}
 	return cases, lead
+}
+
+// holds returns how long the slow client of each run held its streams in
+// case c.
+func (s *streams) holds(c streamCase) []string {
+	var holds []string
+	for i, run := range s.runs {
+		if res := s.idx[i][c]; res != nil {
+			if sr := run.Slow[res.Name]; sr != nil {
+				holds = append(holds, sr.Hold)
+			}
+		}
+	}
+	return holds
 }
 
 // resetCell formats the slow streams the server reset out of the holds that
