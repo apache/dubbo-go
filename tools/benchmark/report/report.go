@@ -579,7 +579,62 @@ func (r *report) changeCell(b *baseline, changes map[unaryKey]float64, k unaryKe
 	return s
 }
 
+// unaryCases holds the unary results of every run by case.
+type unaryCases []map[unaryKey]*result
+
+// measure collects one value of case k from every run that has it.
+func (u unaryCases) measure(k unaryKey, get func(*step) (float64, bool)) value {
+	var v value
+	for _, runs := range u {
+		if res := runs[k]; res != nil {
+			if x, ok := get(res.Result); ok {
+				v.add(x)
+			}
+		}
+	}
+	return v
+}
+
+// QPS counts successful calls, so a case where every call failed shows 0.
+func stepQPS(s *step) (float64, bool) { return s.QPS, true }
+
+func stepP99(s *step) (float64, bool) {
+	if s.LatencyMs == nil {
+		return 0, false
+	}
+	return s.LatencyMs.P99, true
+}
+
+func stepServerCPU(s *step) (float64, bool) {
+	if s.Server == nil {
+		return 0, false
+	}
+	return s.Server.CPUCores, true
+}
+
+func stepServerRSS(s *step) (float64, bool) {
+	if s.Server == nil || s.Server.RSSMB == 0 {
+		return 0, false
+	}
+	return s.Server.RSSMB, true
+}
+
+func qpsWorse(x float64) bool { return x < -regressionLimit }
+
+func p99Worse(x float64) bool { return x > regressionLimit }
+
 func (r *report) unaryTables(idx []map[unaryKey]*result, keys []unaryKey, sizes, concs []int) {
+	for _, size := range sizes {
+		r.payloadTable(idx, keys, size, concs)
+	}
+	// Resource usage of the smallest payload at the highest concurrency, as
+	// in the snapshot of the README.
+	r.resourceTable(idx, keys, sizes[0], concs[len(concs)-1])
+}
+
+// payloadTable writes the QPS and P99 of one payload size, with a change
+// column per baseline next to each.
+func (r *report) payloadTable(idx unaryCases, keys []unaryKey, size int, concs []int) {
 	var baselines []*baseline
 	if r.Compare != nil {
 		baselines = r.Compare.Baselines
@@ -588,78 +643,46 @@ func (r *report) unaryTables(idx []map[unaryKey]*result, keys []unaryKey, sizes,
 	for _, b := range baselines {
 		heads = append(heads, changeHead(b))
 	}
-	measure := func(k unaryKey, get func(*step) (float64, bool)) value {
-		var v value
-		for i := range r.Unary {
-			if res := idx[i][k]; res != nil {
-				if x, ok := get(res.Result); ok {
-					v.add(x)
-				}
+	r.printf("### %d bytes Payload\n\n", size)
+	head := append([]string{"Concurrency", "Framework", "QPS"}, heads...)
+	head = append(append(head, "P99 ms"), heads...)
+	r.header(head...)
+	for _, c := range concs {
+		for _, k := range keys {
+			if k.Size != size || k.Concurrency != c {
+				continue
 			}
-		}
-		return v
-	}
-	// QPS counts successful calls, so a case where every call failed shows 0.
-	qps := func(s *step) (float64, bool) { return s.QPS, true }
-	p99 := func(s *step) (float64, bool) {
-		if s.LatencyMs == nil {
-			return 0, false
-		}
-		return s.LatencyMs.P99, true
-	}
-
-	for _, size := range sizes {
-		r.printf("### %d bytes Payload\n\n", size)
-		head := append([]string{"Concurrency", "Framework", "QPS"}, heads...)
-		head = append(append(head, "P99 ms"), heads...)
-		r.header(head...)
-		for _, c := range concs {
-			for _, k := range keys {
-				if k.Size != size || k.Concurrency != c {
-					continue
-				}
-				row := []string{strconv.Itoa(c), k.Framework, r.cell(measure(k, qps), thousands)}
-				for _, b := range baselines {
-					row = append(row, r.changeCell(b, b.QPS, k, "QPS", func(x float64) bool { return x < -regressionLimit }))
-				}
-				row = append(row, r.cell(measure(k, p99), fixed(2)))
-				for _, b := range baselines {
-					row = append(row, r.changeCell(b, b.P99, k, "P99", func(x float64) bool { return x > regressionLimit }))
-				}
-				r.row(row...)
+			row := []string{strconv.Itoa(c), k.Framework, r.cell(idx.measure(k, stepQPS), thousands)}
+			for _, b := range baselines {
+				row = append(row, r.changeCell(b, b.QPS, k, "QPS", qpsWorse))
 			}
+			row = append(row, r.cell(idx.measure(k, stepP99), fixed(2)))
+			for _, b := range baselines {
+				row = append(row, r.changeCell(b, b.P99, k, "P99", p99Worse))
+			}
+			r.row(row...)
 		}
-		r.printf("\n")
 	}
+	r.printf("\n")
+}
 
-	// Resource usage of the smallest payload at the highest concurrency, as
-	// in the snapshot of the README.
-	size, conc := sizes[0], concs[len(concs)-1]
+// resourceTable writes the server resources and the bottleneck of one
+// payload size at one concurrency.
+func (r *report) resourceTable(idx unaryCases, keys []unaryKey, size, conc int) {
 	r.printf("### Resource Usage (%s Payload, %d Concurrency)\n\n", sizeLabel(size), conc)
 	r.header("Framework", "Server CPU (cores)", "Server RSS (MB)", "Bottleneck")
 	for _, k := range keys {
 		if k.Size != size || k.Concurrency != conc {
 			continue
 		}
-		cpu := measure(k, func(s *step) (float64, bool) {
-			if s.Server == nil {
-				return 0, false
-			}
-			return s.Server.CPUCores, true
-		})
-		rss := measure(k, func(s *step) (float64, bool) {
-			if s.Server == nil || s.Server.RSSMB == 0 {
-				return 0, false
-			}
-			return s.Server.RSSMB, true
-		})
 		var verdicts []string
-		for i := range r.Unary {
-			if res := idx[i][k]; res != nil && res.Result.Bottleneck != nil {
+		for _, runs := range idx {
+			if res := runs[k]; res != nil && res.Result.Bottleneck != nil {
 				verdicts = append(verdicts, res.Result.Bottleneck.Bottleneck)
 			}
 		}
-		r.row(k.Framework, r.cell(cpu, fixed(2)), r.cell(rss, fixed(0)), cmp.Or(strings.Join(distinct(verdicts), " / "), missing))
+		r.row(k.Framework, r.cell(idx.measure(k, stepServerCPU), fixed(2)), r.cell(idx.measure(k, stepServerRSS), fixed(0)),
+			cmp.Or(strings.Join(distinct(verdicts), " / "), missing))
 	}
 	r.printf("\n")
 }

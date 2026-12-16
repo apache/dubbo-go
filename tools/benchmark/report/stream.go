@@ -280,40 +280,9 @@ func (r *report) streamNotes(s *streams) []string {
 		if len(run.Results) > 0 {
 			models = append(models, run.CPUModel())
 		}
-		var absent []string
-		for _, c := range s.cases {
-			res := s.idx[i][c]
-			if res == nil {
-				absent = append(absent, c.String())
-				continue
-			}
-			if res.Result.degraded() {
-				failed = append(failed, fmt.Sprintf("%s in %s (%s)", c, run.Label, res.Result.outcome()))
-				r.annotate(failureTitle, "%s in %s: %s", c, run.Label, res.Result.outcome())
-			}
-			if c.Slow > 0 {
-				sr := run.Slow[res.Name]
-				switch {
-				case sr == nil:
-					notes = append(notes, fmt.Sprintf("- %s has no slow client report for %s.", mdText(run.Label), mdText(c.String())))
-					r.annotate(failureTitle, "%s has no slow client report for %s", run.Label, c)
-				case sr.OpenFailures > 0:
-					notes = append(notes, fmt.Sprintf("- In %s, %d slow streams of %s failed to open (%d opened).",
-						mdText(run.Label), sr.OpenFailures, mdText(c.String()), sr.Opened))
-					r.annotate(failureTitle, "%s in %s: %d slow streams failed to open", c, run.Label, sr.OpenFailures)
-				}
-			}
-		}
-		switch {
-		case len(absent) == len(s.cases):
-			notes = append(notes, fmt.Sprintf("- %s produced no streaming results.", mdText(run.Label)))
-			r.annotate(failureTitle, "%s produced no streaming results", run.Label)
-		case len(absent) > 0:
-			notes = append(notes, fmt.Sprintf("- %s has no result for %s.", mdText(run.Label), mdText(strings.Join(absent, "; "))))
-			for _, a := range absent {
-				r.annotate(failureTitle, "%s has no result for %s", run.Label, a)
-			}
-		}
+		n, f := r.streamRunNotes(s, i)
+		notes = append(notes, n...)
+		failed = append(failed, f...)
 	}
 	if len(failed) == 0 {
 		notes = append([]string{"- Every stream completed."}, notes...)
@@ -327,6 +296,56 @@ func (r *report) streamNotes(s *streams) []string {
 		notes = append(notes, fmt.Sprintf("- The jobs ran on different CPU models (%s); the means mix them.", mdText(strings.Join(mixed, ", "))))
 	}
 	return notes
+}
+
+// streamRunNotes checks the cases of run i: it returns the notes on slow
+// streams and missing cases, and the failed or cut short cases.
+func (r *report) streamRunNotes(s *streams, i int) (notes, failed []string) {
+	run := s.runs[i]
+	var absent []string
+	for _, c := range s.cases {
+		res := s.idx[i][c]
+		if res == nil {
+			absent = append(absent, c.String())
+			continue
+		}
+		if res.Result.degraded() {
+			failed = append(failed, fmt.Sprintf("%s in %s (%s)", c, run.Label, res.Result.outcome()))
+			r.annotate(failureTitle, "%s in %s: %s", c, run.Label, res.Result.outcome())
+		}
+		if c.Slow > 0 {
+			if n := r.slowNote(run, c, res); n != "" {
+				notes = append(notes, n)
+			}
+		}
+	}
+	switch {
+	case len(absent) == len(s.cases):
+		notes = append(notes, fmt.Sprintf("- %s produced no streaming results.", mdText(run.Label)))
+		r.annotate(failureTitle, "%s produced no streaming results", run.Label)
+	case len(absent) > 0:
+		notes = append(notes, fmt.Sprintf("- %s has no result for %s.", mdText(run.Label), mdText(strings.Join(absent, "; "))))
+		for _, a := range absent {
+			r.annotate(failureTitle, "%s has no result for %s", run.Label, a)
+		}
+	}
+	return notes, failed
+}
+
+// slowNote returns the note on a slow-stream case whose slow client report
+// is missing or shows streams that failed to open, and "" otherwise.
+func (r *report) slowNote(run *run, c streamCase, res *result) string {
+	sr := run.Slow[res.Name]
+	switch {
+	case sr == nil:
+		r.annotate(failureTitle, "%s has no slow client report for %s", run.Label, c)
+		return fmt.Sprintf("- %s has no slow client report for %s.", mdText(run.Label), mdText(c.String()))
+	case sr.OpenFailures > 0:
+		r.annotate(failureTitle, "%s in %s: %d slow streams failed to open", c, run.Label, sr.OpenFailures)
+		return fmt.Sprintf("- In %s, %d slow streams of %s failed to open (%d opened).",
+			mdText(run.Label), sr.OpenFailures, mdText(c.String()), sr.Opened)
+	}
+	return ""
 }
 
 func (r *report) sweepTable(s *streams, frameworks []string) {
@@ -358,6 +377,28 @@ func (r *report) sweepTable(s *streams, frameworks []string) {
 }
 
 func (r *report) slowTable(s *streams) {
+	cases, lead := slowCases(s)
+	if len(cases) == 0 {
+		return
+	}
+	r.printf("%s:\n\n", lead)
+	r.header("Server", "Slow streams", "Send timeout", "First chunk minus prefill P99 ms", "Chunk gap P99 ms",
+		"Server goroutines (median)", "Server RSS peak (MB)", "Slow streams reset by the server (of the holds that ended)")
+	for _, c := range cases {
+		timeout := c.Timeout
+		if timeout == "0" {
+			timeout = "none"
+		}
+		r.row(mdText(c.Framework), strconv.Itoa(c.Slow), mdText(timeout),
+			r.cell(s.measure(c, ttftP99), ms), r.cell(s.measure(c, gapP99), ms),
+			r.cell(s.measure(c, goroutinesMedian), fixed(0)), r.cell(s.measure(c, rssPeak), fixed(0)), r.resetCell(s, c))
+	}
+	r.printf("\n")
+}
+
+// slowCases returns the cases with slow streams beside them and the line
+// that leads their table.
+func slowCases(s *streams) ([]streamCase, string) {
 	var cases []streamCase
 	var normal []int
 	var holds []string
@@ -377,9 +418,6 @@ func (r *report) slowTable(s *streams) {
 			}
 		}
 	}
-	if len(cases) == 0 {
-		return
-	}
 	lead := "Normal streams next to slow streams"
 	if len(normal) == 1 {
 		lead = fmt.Sprintf("%d normal streams next to slow streams", normal[0])
@@ -387,26 +425,19 @@ func (r *report) slowTable(s *streams) {
 	if h := distinct(holds); len(h) == 1 {
 		lead += " held for " + mdText(h[0])
 	}
-	r.printf("%s:\n\n", lead)
-	r.header("Server", "Slow streams", "Send timeout", "First chunk minus prefill P99 ms", "Chunk gap P99 ms",
-		"Server goroutines (median)", "Server RSS peak (MB)", "Slow streams reset by the server (of the holds that ended)")
-	for _, c := range cases {
-		reset := ""
-		if c.Slow > 0 {
-			reset = missing
-			ended := s.measure(c, slowStat((*slowReport).holdsEnded))
-			if len(ended.vals) > 0 {
-				resets := s.measure(c, slowStat(func(sr *slowReport) int64 { return sr.ResetByServer }))
-				reset = r.cell(resets, fixed(0)) + " of " + r.cell(ended, fixed(0))
-			}
-		}
-		timeout := c.Timeout
-		if timeout == "0" {
-			timeout = "none"
-		}
-		r.row(mdText(c.Framework), strconv.Itoa(c.Slow), mdText(timeout),
-			r.cell(s.measure(c, ttftP99), ms), r.cell(s.measure(c, gapP99), ms),
-			r.cell(s.measure(c, goroutinesMedian), fixed(0)), r.cell(s.measure(c, rssPeak), fixed(0)), reset)
+	return cases, lead
+}
+
+// resetCell formats the slow streams the server reset out of the holds that
+// ended; it is empty for a case without slow streams.
+func (r *report) resetCell(s *streams, c streamCase) string {
+	if c.Slow <= 0 {
+		return ""
 	}
-	r.printf("\n")
+	ended := s.measure(c, slowStat((*slowReport).holdsEnded))
+	if len(ended.vals) == 0 {
+		return missing
+	}
+	resets := s.measure(c, slowStat(func(sr *slowReport) int64 { return sr.ResetByServer }))
+	return r.cell(resets, fixed(0)) + " of " + r.cell(ended, fixed(0))
 }
