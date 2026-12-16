@@ -1,0 +1,1 @@
+{"job":"unary","run":"2","cpu_model":"AMD EPYC 7763 64-Core Processor","nproc":4,"go_version":"go1.25.0","commit":"0123456789abcdef0123456789abcdef01234567","java_version":"openjdk version \"17.0.13\" 2024-10-15","dubbo_java_version":"3.2.0","pinned":true}

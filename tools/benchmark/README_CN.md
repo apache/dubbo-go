@@ -55,6 +55,7 @@ tools/benchmark
 │   └── grpc/                # gRPC服务端
 │       └── main.go
 ├── slowclient/              # 停止读取的慢客户端
+├── report/                  # Benchmark 工作流的 markdown 报告
 ├── proto/                   # 协议定义和生成的代码
 │   ├── benchmark.proto      # Protobuf定义文件
 │   ├── benchmark.pb.go      # 生成的Go代码

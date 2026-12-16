@@ -55,6 +55,7 @@ tools/benchmark
 │   └── grpc/                # gRPC server
 │       └── main.go
 ├── slowclient/              # Holds streams unread, like a stalled consumer
+├── report/                  # Markdown report of the Benchmark workflow
 ├── proto/                   # Protocol definitions and generated code
 │   ├── benchmark.proto      # Protobuf definition
 │   ├── benchmark.pb.go      # Generated Go code
