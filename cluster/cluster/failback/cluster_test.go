@@ -511,3 +511,30 @@ func TestFailbackOutOfLimit(t *testing.T) {
 	invoker.EXPECT().Destroy().Return()
 	clusterInvoker.Destroy()
 }
+
+// An unusable retries attachment must not replace the configured retries.
+// The client API always sends the attachment, as an empty string when no call option is set.
+func TestNewRetryTimerTaskMaxRetries(t *testing.T) {
+	const configured = 3
+
+	tests := []struct {
+		name        string
+		attachments map[string]any
+		want        int64
+	}{
+		{name: "not set", attachments: nil, want: configured},
+		{name: "empty", attachments: map[string]any{constant.RetriesKey: ""}, want: configured},
+		{name: "not a number", attachments: map[string]any{constant.RetriesKey: "abc"}, want: configured},
+		{name: "negative", attachments: map[string]any{constant.RetriesKey: "-1"}, want: configured},
+		{name: "valid", attachments: map[string]any{constant.RetriesKey: "5"}, want: 5},
+		{name: "zero", attachments: map[string]any{constant.RetriesKey: "0"}, want: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := invocation.NewRPCInvocationWithOptions(invocation.WithAttachments(tt.attachments))
+			task := newRetryTimerTask(nil, inv, nil, nil, &failbackClusterInvoker{maxRetries: configured})
+			assert.Equal(t, tt.want, task.maxRetries)
+		})
+	}
+}
