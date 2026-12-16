@@ -19,6 +19,7 @@ package probe
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
@@ -33,6 +34,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/global"
+	"dubbo.apache.org/dubbo-go/v3/internal/probestart"
 )
 
 // Config is the resolved metrics.probe configuration. A server serves it
@@ -46,10 +48,7 @@ type Config struct {
 	UseInternalState bool
 }
 
-var (
-	startOnce         sync.Once
-	internalStateOnce sync.Once
-)
+var internalStateOnce sync.Once
 
 // UseInternalState registers the readiness and startup checks backed by the
 // internal state flags, which the server sets once its services are exported
@@ -77,27 +76,38 @@ func UseInternalState() {
 }
 
 // Handlers returns the probe handlers keyed by their configured paths, for a
-// server that serves them in place of the probe server. A path configured
-// twice keeps its first handler and is logged.
-func Handlers(cfg *Config) map[string]http.HandlerFunc {
+// server that serves them in place of the probe server. It returns an error
+// when two probes are configured on the same path, a configuration the probe
+// server could not serve either.
+func Handlers(cfg *Config) (map[string]http.HandlerFunc, error) {
 	handlers := make(map[string]http.HandlerFunc, 3)
-	add := func(path string, handler http.HandlerFunc) {
-		if path == "" {
-			return
-		}
-		if _, dup := handlers[path]; dup {
-			logger.Errorf("[Metrics][Probe] probe path %s is configured more than once, only its first probe is served", path)
-			return
-		}
-		handlers[path] = handler
+	owners := make(map[string]string, 3)
+	probes := []struct {
+		key, path string
+		handler   http.HandlerFunc
+	}{
+		{"liveness-path", cfg.LivenessPath, livenessHandler},
+		{"readiness-path", cfg.ReadinessPath, readinessHandler},
+		{"startup-path", cfg.StartupPath, startupHandler},
 	}
-	add(cfg.LivenessPath, livenessHandler)
-	add(cfg.ReadinessPath, readinessHandler)
-	add(cfg.StartupPath, startupHandler)
-	return handlers
+	for _, p := range probes {
+		if p.path == "" {
+			continue
+		}
+		if owner, dup := owners[p.path]; dup {
+			return nil, fmt.Errorf("metrics.probe.%s and metrics.probe.%s are both %s; each probe needs a path of its own",
+				owner, p.key, p.path)
+		}
+		owners[p.path] = p.key
+		handlers[p.path] = p.handler
+	}
+	return handlers, nil
 }
 
-// Init starts a standalone probe server for cfg.
+// Init starts a standalone probe server for cfg. It shares one start per
+// process with the metrics.probe paths a server serves: whichever comes
+// first decides the port, the paths and use-internal-state, and a later one
+// does nothing. It logs the deprecation of metrics.probe once per process.
 //
 // Deprecated: a server serves metrics.probe through the QoS server. Init
 // starts a listener of its own and is kept for callers that start it
@@ -106,7 +116,8 @@ func Init(cfg *Config) {
 	if cfg == nil || !cfg.Enabled {
 		return
 	}
-	startOnce.Do(func() {
+	probestart.WarnDeprecated()
+	probestart.Do(func() {
 		if cfg.UseInternalState {
 			UseInternalState()
 		}

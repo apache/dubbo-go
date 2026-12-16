@@ -387,7 +387,8 @@ var (
 // tries again.
 //
 // A server passes its probe configuration, so metrics.probe paths that could
-// not be served on the QoS port fail the start before the port is bound. A
+// not be served, on the QoS port or at all, fail the start before the port is
+// bound. A
 // QoS server that starts after UseServerState reports the server's state.
 func Start(app *global.ApplicationConfig, isServer bool, probeCfg *probe.Config) error {
 	cfg := BuildConfig(app)
@@ -396,6 +397,11 @@ func Start(app *global.ApplicationConfig, isServer bool, probeCfg *probe.Config)
 	}
 	if port, err := strconv.Atoi(cfg.Port); err == nil {
 		if err := probeConflict(probeCfg, port, cfg.Host); err != nil {
+			return err
+		}
+	}
+	if isServer && probeCfg != nil {
+		if _, err := probe.Handlers(probeCfg); err != nil {
 			return err
 		}
 	}

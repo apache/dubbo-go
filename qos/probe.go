@@ -21,7 +21,6 @@ import (
 	"context"
 	"net/http"
 	"strconv"
-	"sync"
 )
 
 import (
@@ -32,21 +31,17 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/graceful_shutdown"
+	"dubbo.apache.org/dubbo-go/v3/internal/probestart"
 	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 )
 
 var (
-	// probeAttempted is set once a probe-only listener was tried, so it
-	// starts at most once per process, as the probe server did.
-	probeAttempted bool
 	// probeOnly is the probe-only listener, recorded so tests can reach and
 	// stop it.
 	probeOnly *server
 	// serverState is set once a server lets the QoS probe commands report
 	// its state.
 	serverState bool
-
-	probeDeprecation sync.Once
 )
 
 // UseServerState makes the QoS commands ready and startup report the
@@ -66,7 +61,8 @@ func UseServerState() {
 
 // ServeProbe serves the probe paths of metrics.probe. The probe paths answer
 // exactly as on the probe server: same paths, methods, status codes, bodies
-// and HTTP server limits, open to every caller.
+// and HTTP server limits, open to every caller. Two probes configured on one
+// path are rejected with an error.
 //
 // Call it after Start, so a QoS server configured on the probe port is
 // already running: that server then serves the probe paths next to its
@@ -74,10 +70,13 @@ func UseServerState() {
 // there, since the probe server listens on all interfaces. On any other port,
 // a listener starts that serves only the probe paths and answers every other
 // path with the probe server's 404, without the QoS commands, so enabling
-// metrics.probe exposes nothing new. That listener starts once per process,
-// and a port that cannot be bound is logged, as the probe server did.
+// metrics.probe exposes nothing new. A port that cannot be bound is logged,
+// as the probe server did.
 //
-// ServeProbe logs the deprecation of metrics.probe once per process.
+// ServeProbe shares one start per process with probe.Init, as the server's
+// call of probe.Init did: whichever comes first decides the port, the paths
+// and use-internal-state, and a later one does nothing. It logs the
+// deprecation of metrics.probe once per process.
 //
 // Deprecated: ServeProbe serves only the deprecated metrics.probe listener
 // configuration and will be removed with it in the next major version.
@@ -85,35 +84,60 @@ func ServeProbe(cfg *probe.Config) error {
 	if cfg == nil || !cfg.Enabled {
 		return nil
 	}
-	probeDeprecation.Do(func() {
-		logger.Warnf("[Metrics][Probe] metrics.probe is deprecated and its listener will be removed in the next " +
-			"major version; enable QoS with dubbo.application.qos-enable or dubbo.WithQos(qos.WithEnabled()) and " +
-			"point the Kubernetes probes at /live, /ready and /startup on the QoS port, 22222 by default. The QoS " +
-			"commands answer \"true\" or \"false\" instead of \"ok\" and take no custom paths, so update exec " +
-			"probes that check the body and probes that use custom paths")
-	})
+	probestart.WarnDeprecated()
+	handlers, err := probe.Handlers(cfg)
+	if err != nil {
+		return err
+	}
+	if err := conflictWithRunning(cfg); err != nil {
+		return err
+	}
+	if graceful_shutdown.IsDone() {
+		return nil
+	}
+	probestart.Do(func() { serveProbe(cfg, handlers) })
+	return nil
+}
+
+// sharedServer returns the running QoS server when it listens on the probe
+// port of cfg. The caller holds startMu.
+func sharedServer(cfg *probe.Config) *server {
+	if running == nil {
+		return nil
+	}
+	if port, err := strconv.Atoi(cfg.Port); err != nil || port != running.port() {
+		return nil
+	}
+	return running
+}
+
+// conflictWithRunning rejects cfg when the running QoS server listens on its
+// probe port bound to one address.
+func conflictWithRunning(cfg *probe.Config) error {
+	startMu.Lock()
+	defer startMu.Unlock()
+	if s := sharedServer(cfg); s != nil {
+		return probeConflict(cfg, s.port(), s.cfg.Host)
+	}
+	return nil
+}
+
+// serveProbe serves handlers for cfg, the first probe start of the process.
+func serveProbe(cfg *probe.Config, handlers map[string]http.HandlerFunc) {
+	startMu.Lock()
+	defer startMu.Unlock()
+	shared := sharedServer(cfg)
 	if cfg.UseInternalState {
 		probe.UseInternalState()
 	}
-	startMu.Lock()
-	defer startMu.Unlock()
-	if s := running; s != nil {
-		if port, err := strconv.Atoi(cfg.Port); err == nil && port == s.port() {
-			if err := probeConflict(cfg, port, s.cfg.Host); err != nil {
-				return err
-			}
-			s.serveProbes(probe.Handlers(cfg))
-			return nil
-		}
+	if shared != nil {
+		shared.serveProbes(handlers)
+		return
 	}
-	if probeAttempted || graceful_shutdown.IsDone() {
-		return nil
-	}
-	probeAttempted = true
-	s := newProbeOnlyServer(cfg)
+	s := newProbeOnlyServer(cfg.Port, handlers)
 	if err := s.start(); err != nil {
 		logger.Errorf("[Metrics][Probe] probe server stopped with err=%v", err)
-		return nil
+		return
 	}
 	probeOnly = s
 	logger.Infof("[Metrics][Probe] probe server listening on :%s", cfg.Port)
@@ -125,7 +149,6 @@ func ServeProbe(cfg *probe.Config) error {
 			logger.Errorf("[Metrics][Probe] probe server shutdown failed, err=%v", err)
 		}
 	})
-	return nil
 }
 
 // newProbeOnlyServer returns the listener for a probe port no QoS server
@@ -133,13 +156,13 @@ func ServeProbe(cfg *probe.Config) error {
 // mux of the probe server, and its HTTP server has the probe server's
 // timeouts and the net/http defaults for everything else, so requests are
 // bounded exactly as before.
-func newProbeOnlyServer(cfg *probe.Config) *server {
+func newProbeOnlyServer(port string, handlers map[string]http.HandlerFunc) *server {
 	mux := http.NewServeMux()
-	for path, handler := range probe.Handlers(cfg) {
+	for path, handler := range handlers {
 		mux.HandleFunc(path, handler)
 	}
 	return &server{
-		cfg: &Config{Port: cfg.Port},
+		cfg: &Config{Port: port},
 		http: &http.Server{
 			Handler:           mux,
 			ReadHeaderTimeout: constant.ProbeReadHeaderTimeout,

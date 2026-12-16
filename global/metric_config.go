@@ -83,11 +83,12 @@ type PrometheusConfig struct {
 // dubbo.application.qos-enable instead, whose live, ready and startup
 // commands run the same checks and answer 200 "true" or 503 "false". The
 // probe paths keep working: on the QoS port, the QoS server serves them; on
-// any other port, a listener serves only them. Only the listener fields,
-// Enabled, Port, LivenessPath, ReadinessPath and StartupPath, will be removed
-// in the next major version. UseInternalState is not deprecated and stays
-// after it, as the switch for both the probe paths and the QoS commands ready
-// and startup.
+// any other port, a listener serves only them. A process that also calls
+// probe.Init starts only the first of the two. Each probe needs a path of its
+// own. Only the listener fields, Enabled, Port, LivenessPath, ReadinessPath
+// and StartupPath, will be removed in the next major version.
+// UseInternalState is not deprecated and stays after it, as the switch for
+// both the probe paths and the QoS commands ready and startup.
 type ProbeConfig struct {
 	// Deprecated: enable QoS with dubbo.application.qos-enable instead. It
 	// will be removed in the next major version.

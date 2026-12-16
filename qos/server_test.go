@@ -42,6 +42,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/graceful_shutdown"
+	"dubbo.apache.org/dubbo-go/v3/internal/probestart"
 	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 )
 
@@ -267,7 +268,8 @@ func resetStart(t *testing.T) {
 			}
 		}
 		attempted, running = false, nil
-		probeAttempted, probeOnly, serverState = false, nil, false
+		probeOnly, serverState = nil, false
+		probestart.Reset()
 	}
 	stop()
 	t.Cleanup(stop)

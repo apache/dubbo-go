@@ -47,6 +47,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/graceful_shutdown"
+	"dubbo.apache.org/dubbo-go/v3/internal/probestart"
 	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 )
 
@@ -122,7 +123,7 @@ func TestServeProbeIgnoresDisabledProbe(t *testing.T) {
 	resetStart(t)
 	require.NoError(t, ServeProbe(nil))
 	require.NoError(t, ServeProbe(&probe.Config{Port: freePort(t)}))
-	assert.False(t, probeAttempted, "a disabled probe starts nothing")
+	assert.True(t, probestart.Do(func() {}), "a disabled probe starts nothing")
 }
 
 func TestServeProbeSharesQosPort(t *testing.T) {
@@ -303,6 +304,7 @@ func TestServeProbeMatchesProbeServer(t *testing.T) {
 	ports := freePorts(t, 2)
 	legacyPort, qosPort := ports[0], ports[1]
 	probe.Init(cfg(legacyPort))
+	probestart.Reset() // the listener replacing the probe server starts too
 	require.NoError(t, ServeProbe(cfg(qosPort)))
 	require.Eventually(t, func() bool {
 		conn, err := net.Dial("tcp", "127.0.0.1:"+legacyPort)
@@ -394,7 +396,6 @@ func recordLogs(t *testing.T) *logRecorder {
 
 func TestServeProbeWarnsDeprecationOnce(t *testing.T) {
 	resetStart(t)
-	probeDeprecation = sync.Once{}
 	rec := recordLogs(t)
 
 	ports := freePorts(t, 2)
@@ -515,10 +516,96 @@ func TestShutdownFlipsReadiness(t *testing.T) {
 		require.Error(t, err, "%s stops with graceful shutdown", addr)
 	}
 
-	probeAttempted, probeOnly = false, nil
+	probeOnly = nil
+	probestart.Reset()
 	port := freePort(t)
 	require.NoError(t, ServeProbe(probeConfig(port)))
 	assert.Nil(t, probeOnly, "a probe listener started after shutdown would never stop, so none starts")
 	_, err := net.DialTimeout("tcp", "127.0.0.1:"+port, time.Second)
 	assert.Error(t, err)
+}
+
+// TestServeProbeRejectsSamePathForTwoProbes covers two probes on one path,
+// which the probe server could not serve either: the server fails with an
+// error, on the probe-only listener and on the QoS port, and nothing starts.
+func TestServeProbeRejectsSamePathForTwoProbes(t *testing.T) {
+	samePath := func(port string) *probe.Config {
+		return &probe.Config{Enabled: true, Port: port, LivenessPath: "/health", ReadinessPath: "/health", StartupPath: "/startup"}
+	}
+	const want = "metrics.probe.liveness-path and metrics.probe.readiness-path are both /health"
+
+	resetStart(t)
+	err := ServeProbe(samePath(freePort(t)))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), want)
+	assert.Nil(t, probeOnly, "no probe-only listener starts")
+
+	require.NoError(t, Start(enabledApp("0"), true, nil))
+	port := strconv.Itoa(running.port())
+	err = ServeProbe(samePath(port))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), want)
+	code, body := httpGet(t, "http://127.0.0.1:"+port+"/health")
+	assert.Equal(t, http.StatusNotFound, code, "the QoS port serves no probe path")
+	assert.Empty(t, body)
+
+	resetStart(t)
+	port = freePort(t)
+	err = Start(enabledApp(port), true, samePath(port))
+	require.Error(t, err, "a server fails before the QoS port is bound")
+	assert.Contains(t, err.Error(), want)
+	assert.Nil(t, running)
+	require.NoError(t, Start(enabledApp(port), false, samePath(port)), "a client does not serve the probe paths")
+	assert.NotNil(t, running)
+}
+
+// TestServeProbeSharesStartWithInit covers a user who calls probe.Init and
+// also enables metrics.probe: the first decides, the later one does nothing,
+// and the deprecation is logged once.
+func TestServeProbeSharesStartWithInit(t *testing.T) {
+	mode := inChildren(t, "init first", "serve first")
+	if mode == "" {
+		return
+	}
+	rec := recordLogs(t)
+	ports := freePorts(t, 2)
+	initPort, servePort := ports[0], ports[1]
+	userCfg := probeConfig(initPort)
+	userCfg.LivenessPath = "/user-live"
+	listening := func(port string) bool {
+		conn, err := net.DialTimeout("tcp", "127.0.0.1:"+port, 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+		}
+		return err == nil
+	}
+
+	if mode == "init first" {
+		probe.Init(userCfg)
+		require.Eventually(t, func() bool { return listening(initPort) }, 5*time.Second, 10*time.Millisecond)
+		require.NoError(t, ServeProbe(probeConfig(servePort)))
+		assert.Nil(t, probeOnly, "metrics.probe starts nothing after probe.Init")
+		assert.False(t, listening(servePort))
+		code, body := httpGet(t, "http://127.0.0.1:"+initPort+"/user-live")
+		assert.Equal(t, http.StatusOK, code, "probe.Init's paths are served")
+		assert.Equal(t, "ok", body)
+	} else {
+		require.NoError(t, ServeProbe(probeConfig(servePort)))
+		require.NotNil(t, probeOnly)
+		probe.Init(userCfg)
+		time.Sleep(100 * time.Millisecond)
+		assert.False(t, listening(initPort), "probe.Init starts nothing after metrics.probe")
+		code, _ := httpGet(t, "http://127.0.0.1:"+servePort+"/live")
+		assert.Equal(t, http.StatusOK, code)
+	}
+
+	logs := rec.snapshot()
+	assert.Empty(t, logs.errors, "no listener fails to bind")
+	var deprecations int
+	for _, w := range logs.warns {
+		if strings.Contains(w, "metrics.probe is deprecated") {
+			deprecations++
+		}
+	}
+	assert.Equal(t, 1, deprecations, "the deprecation is logged once for both")
 }

@@ -26,11 +26,15 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 import (
+	gostlogger "github.com/dubbogo/gost/log/logger"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,6 +44,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/graceful_shutdown"
+	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 	"dubbo.apache.org/dubbo-go/v3/qos"
 )
 
@@ -80,6 +85,68 @@ func probeMetrics(probeCfg *global.ProbeConfig) *global.MetricsConfig {
 	metrics := global.DefaultMetricsConfig()
 	metrics.Probe = probeCfg
 	return metrics
+}
+
+// captureErrorLogger records the errors logged during a test.
+type captureErrorLogger struct {
+	gostlogger.Logger
+	mu     sync.Mutex
+	errors []string
+}
+
+func (l *captureErrorLogger) Errorf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.errors = append(l.errors, format)
+}
+
+func (l *captureErrorLogger) bindErrors() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var found []string
+	for _, e := range l.errors {
+		if strings.Contains(e, "probe server stopped") {
+			found = append(found, e)
+		}
+	}
+	return found
+}
+
+func captureErrors(t *testing.T) *captureErrorLogger {
+	t.Helper()
+	prev := gostlogger.GetLogger()
+	capture := &captureErrorLogger{Logger: prev}
+	gostlogger.SetLogger(capture)
+	t.Cleanup(func() { gostlogger.SetLogger(prev) })
+	return capture
+}
+
+func listening(port string) bool {
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:"+port, 200*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+	}
+	return err == nil
+}
+
+// userProbeInit starts the probe server as a user calling probe.Init does,
+// and waits for it when it starts.
+func userProbeInit(t *testing.T, port string, useInternalState bool, wantListening bool) {
+	t.Helper()
+	probe.Init(&probe.Config{
+		Enabled:          true,
+		Port:             port,
+		LivenessPath:     "/live",
+		ReadinessPath:    "/ready",
+		StartupPath:      "/startup",
+		UseInternalState: useInternalState,
+	})
+	if wantListening {
+		require.Eventually(t, func() bool { return listening(port) }, 5*time.Second, 10*time.Millisecond)
+	} else {
+		time.Sleep(100 * time.Millisecond)
+		require.False(t, listening(port), "probe.Init starts nothing after metrics.probe")
+	}
 }
 
 // TestNewServerQosAndProbeCombinations checks what a server serves for each
@@ -192,6 +259,88 @@ func TestNewServerQosAndProbeCombinations(t *testing.T) {
 			code, body := getTestPath(t, port, "/ready")
 			assert.Equal(t, http.StatusOK, code, "use-internal-state false leaves only the registered checks")
 			assert.Equal(t, "true", body)
+		},
+		// A user who calls probe.Init and also enables metrics.probe: the
+		// first decides the port, the paths and use-internal-state, as in
+		// the release, with no second listener and no bind error.
+		"user probe.Init before NewServer on the same port": func(t *testing.T) {
+			capture := captureErrors(t)
+			port := freeTestPorts(t, 1)[0]
+			userProbeInit(t, port, true, true)
+			_, err := NewServer(SetServerMetrics(probeMetrics(&global.ProbeConfig{Port: port, LivenessPath: "/healthz"})))
+			require.NoError(t, err)
+			code, body := getTestPath(t, port, "/live")
+			assert.Equal(t, http.StatusOK, code, "the user's paths are served")
+			assert.Equal(t, "ok", body)
+			code, _ = getTestPath(t, port, "/healthz")
+			assert.Equal(t, http.StatusNotFound, code, "metrics.probe's paths are not")
+			assert.Empty(t, capture.bindErrors())
+		},
+		"user probe.Init before NewServer on another port": func(t *testing.T) {
+			capture := captureErrors(t)
+			ports := freeTestPorts(t, 2)
+			userProbeInit(t, ports[0], true, true)
+			_, err := NewServer(SetServerMetrics(probeMetrics(&global.ProbeConfig{Port: ports[1]})))
+			require.NoError(t, err)
+			assert.False(t, listening(ports[1]), "metrics.probe opens no second port")
+			code, _ := getTestPath(t, ports[0], "/live")
+			assert.Equal(t, http.StatusOK, code)
+			assert.Empty(t, capture.bindErrors())
+		},
+		"user probe.Init after NewServer on another port": func(t *testing.T) {
+			capture := captureErrors(t)
+			ports := freeTestPorts(t, 2)
+			_, err := NewServer(SetServerMetrics(probeMetrics(&global.ProbeConfig{Port: ports[1]})))
+			require.NoError(t, err)
+			userProbeInit(t, ports[0], true, false)
+			code, body := getTestPath(t, ports[1], "/live")
+			assert.Equal(t, http.StatusOK, code)
+			assert.Equal(t, "ok", body)
+			assert.Empty(t, capture.bindErrors())
+		},
+		"user probe.Init without internal state, metrics.probe with it": func(t *testing.T) {
+			capture := captureErrors(t)
+			port := freeTestPorts(t, 1)[0]
+			userProbeInit(t, port, false, true)
+			_, err := NewServer(SetServerMetrics(probeMetrics(&global.ProbeConfig{Port: port})))
+			require.NoError(t, err)
+			for _, path := range []string{"/ready", "/startup"} {
+				code, body := getTestPath(t, port, path)
+				assert.Equal(t, http.StatusOK, code, "%s follows the user's use-internal-state false", path)
+				assert.Equal(t, "ok", body)
+			}
+			assert.Empty(t, capture.bindErrors())
+		},
+		"user probe.Init with internal state, metrics.probe without it": func(t *testing.T) {
+			capture := captureErrors(t)
+			port := freeTestPorts(t, 1)[0]
+			userProbeInit(t, port, true, true)
+			internal := false
+			_, err := NewServer(SetServerMetrics(probeMetrics(&global.ProbeConfig{Port: port, UseInternalState: &internal})))
+			require.NoError(t, err)
+			for _, path := range []string{"/ready", "/startup"} {
+				code, _ := getTestPath(t, port, path)
+				assert.Equal(t, http.StatusServiceUnavailable, code, "%s follows the user's use-internal-state true", path)
+			}
+			assert.Empty(t, capture.bindErrors())
+		},
+		"same path for two probes": func(t *testing.T) {
+			port := freeTestPorts(t, 1)[0]
+			_, err := NewServer(SetServerMetrics(probeMetrics(&global.ProbeConfig{
+				Port: port, LivenessPath: "/health", ReadinessPath: "/health",
+			})))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "metrics.probe.liveness-path and metrics.probe.readiness-path are both /health")
+			assert.False(t, listening(port), "nothing listens")
+		},
+		"same path for two probes on the qos port": func(t *testing.T) {
+			port := freeTestPorts(t, 1)[0]
+			_, err := NewServer(SetServerApplication(qosApp(port)), SetServerMetrics(probeMetrics(&global.ProbeConfig{
+				Port: port, ReadinessPath: "/health", StartupPath: "/health",
+			})))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "metrics.probe.readiness-path and metrics.probe.startup-path are both /health")
+			assert.False(t, listening(port), "the QoS server is not started")
 		},
 		// ServeContext turns ready on after export; canceling its context runs
 		// graceful shutdown, which turns readiness off while it drains.
