@@ -147,6 +147,8 @@ for framework in "${FRAMEWORKS[@]}"; do
                         esac
                         SERVER_PID=$!
 
+                        # Capture this server PID when registering the trap.
+                        # shellcheck disable=SC2064
                         trap "cleanup_server $SERVER_PID" EXIT INT TERM
 
                         echo "[INFO] Waiting for server to be ready on port $SERVER_PORT..."
