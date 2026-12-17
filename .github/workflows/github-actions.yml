@@ -45,6 +45,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Check shell scripts
+        run: git ls-files -z '*.sh' | xargs -0 -r shellcheck -x -S warning
+
       - name: Setup Go
         uses: ./.github/actions/setup-go
 
