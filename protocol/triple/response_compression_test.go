@@ -81,6 +81,45 @@ func TestResolveHandlerCompressMinBytesValidation(t *testing.T) {
 	}
 }
 
+func TestResolveServerCompressOnAccept(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		config   *global.TripleConfig
+		override string
+		want     bool
+		wantErr  bool
+	}{
+		{"nil configuration", nil, "", false, false},
+		{"default configuration", global.DefaultTripleConfig(), "", false, false},
+		{"protocol on", NewOptions(WithServerCompressOnAccept()).Triple, "", true, false},
+		{"service on", nil, "true", true, false},
+		{"service off", NewOptions(WithServerCompressOnAccept()).Triple, "false", false, false},
+		{"service numeric", nil, "1", true, false},
+		{"service malformed", NewOptions(WithServerCompressOnAccept()).Triple, "yes", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url := common.NewURLWithOptions()
+			if tc.override != "" {
+				url.SetParam(ServerCompressOnAcceptParam, tc.override)
+			}
+			got, err := resolveServerCompressOnAccept(url, tc.config)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "expected true or false")
+				url.SetAttribute(constant.TripleConfigKey, tc.config)
+				_, err = resolveHandlerOptions(url)
+				require.ErrorContains(t, err, "expected true or false")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+	config := NewOptions(WithServerCompressOnAccept()).Triple
+	clone := config.Clone()
+	*clone.ServerCompressOnAccept = false
+	require.True(t, *config.ServerCompressOnAccept, "clone must not alias the on-accept pointer")
+}
+
 func safetyPayload(t *testing.T, size int) []byte {
 	t.Helper()
 	for n := size - 6; n < size; n++ {
@@ -200,27 +239,43 @@ func safetyThresholds(explicit ...int) []safetyThreshold {
 	return thresholds
 }
 
+// expectCompressed reports whether a response of the given serialized size
+// is compressed: on both wires, when the request was compressed or the server
+// compresses accepted responses, and only at or above the threshold.
+func expectCompressed(requestGzip, onAccept bool, size, minimum int) bool {
+	return size >= minimum && (requestGzip || onAccept)
+}
+
 // TestServerDefaultCompressionWire verifies that responses below the configured
-// threshold are sent uncompressed and responses at or above it stay compressed,
-// across both wires, gzip request variants and configuration sources.
+// threshold are sent uncompressed and responses at or above it are compressed
+// when negotiated, across both wires, gzip request variants and configuration
+// sources.
 func TestServerDefaultCompressionWire(t *testing.T) {
 	const path = "/test.DefaultCompression/Echo"
 	for _, tc := range []struct {
-		name     string
-		config   *global.TripleConfig
-		attach   bool
-		override string
-		minimum  int
+		name             string
+		config           *global.TripleConfig
+		attach           bool
+		override         string
+		onAcceptOverride string
+		minimum          int
+		onAccept         bool
 	}{
-		{"no configuration", nil, false, "", 512},
-		{"nil configuration", nil, true, "", 512},
-		{"empty configuration", &global.TripleConfig{}, true, "", 512},
-		{"default instance", global.DefaultTripleConfig(), true, "", 512},
-		{"protocol zero", NewOptions(WithServerCompressMinBytes(0)).Triple, true, "", 0},
-		{"protocol 1024", NewOptions(WithServerCompressMinBytes(1024)).Triple, true, "", 1024},
-		{"service zero", NewOptions(WithServerCompressMinBytes(1024)).Triple, true, "0", 0},
-		{"service 256", NewOptions(WithServerCompressMinBytes(1024)).Triple, true, "256", 256},
-		{"service 512", NewOptions(WithServerCompressMinBytes(0)).Triple, true, "512", 512},
+		{"no configuration", nil, false, "", "", 512, false},
+		{"nil configuration", nil, true, "", "", 512, false},
+		{"empty configuration", &global.TripleConfig{}, true, "", "", 512, false},
+		{"default instance", global.DefaultTripleConfig(), true, "", "", 512, false},
+		{"protocol zero", NewOptions(WithServerCompressMinBytes(0)).Triple, true, "", "", 0, false},
+		{"protocol 1024", NewOptions(WithServerCompressMinBytes(1024)).Triple, true, "", "", 1024, false},
+		{"service zero", NewOptions(WithServerCompressMinBytes(1024)).Triple, true, "0", "", 0, false},
+		{"service 256", NewOptions(WithServerCompressMinBytes(1024)).Triple, true, "256", "", 256, false},
+		{"service 512", NewOptions(WithServerCompressMinBytes(0)).Triple, true, "512", "", 512, false},
+		{"protocol on accept", NewOptions(WithServerCompressOnAccept()).Triple, true, "", "", 512, true},
+		{"protocol on accept, zero", NewOptions(WithServerCompressOnAccept(), WithServerCompressMinBytes(0)).Triple, true, "", "", 0, true},
+		{"service on accept", global.DefaultTripleConfig(), true, "", "true", 512, true},
+		{"service on accept without configuration", nil, false, "", "true", 512, true},
+		{"service off overrides protocol", NewOptions(WithServerCompressOnAccept()).Triple, true, "", "false", 512, false},
+		{"service on accept, service 256", NewOptions(WithServerCompressMinBytes(1024)).Triple, true, "256", "true", 256, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			url := common.NewURLWithOptions()
@@ -229,6 +284,9 @@ func TestServerDefaultCompressionWire(t *testing.T) {
 			}
 			if tc.override != "" {
 				url.SetParam(ServerCompressMinBytesParam, tc.override)
+			}
+			if tc.onAcceptOverride != "" {
+				url.SetParam(ServerCompressOnAcceptParam, tc.onAcceptOverride)
 			}
 			options, err := resolveHandlerOptions(url)
 			require.NoError(t, err)
@@ -244,7 +302,7 @@ func TestServerDefaultCompressionWire(t *testing.T) {
 								payload = safetyPayload(t, size)
 							}
 							response, body := safetyWireCall(t, server, path, wire, payload, requestGzip, true)
-							safetyAssertEcho(t, response, body, wire, payload, size >= tc.minimum)
+							safetyAssertEcho(t, response, body, wire, payload, expectCompressed(requestGzip, tc.onAccept, size, tc.minimum))
 						})
 					}
 				}
@@ -257,7 +315,7 @@ func TestServerDefaultCompressionWire(t *testing.T) {
 // override to zero leaves sibling services unaffected and that resolving
 // handler options does not modify the shared configuration.
 func TestServerDefaultCompressionServiceIsolation(t *testing.T) {
-	config := global.DefaultTripleConfig()
+	config := NewOptions(WithServerCompressOnAccept()).Triple
 	mux := http.NewServeMux()
 	mux.Handle("/test.Default/Echo", safetyHandler(t, "/test.Default/Echo", config, ""))
 	mux.Handle("/test.Rollback/Echo", safetyHandler(t, "/test.Rollback/Echo", config, "0"))
@@ -320,7 +378,7 @@ func TestServerCompressionSendLimitSafetyWire(t *testing.T) {
 	const path = "/test.CompressionSafety/Echo"
 	for _, threshold := range safetyThresholds(0, 256, 2048) {
 		t.Run(threshold.name, func(t *testing.T) {
-			config := NewOptions(append(threshold.options, WithMaxServerSendMsgSize(safetySendLimit))...).Triple
+			config := NewOptions(append(threshold.options, WithMaxServerSendMsgSize(safetySendLimit), WithServerCompressOnAccept())...).Triple
 			server := safetyServer(t, safetyHandler(t, path, config, ""))
 			cappedMin := safetyCappedMin(threshold.minimum)
 			sizes := []int{1024, 2048}
@@ -357,7 +415,7 @@ func TestServerCompressionSendLimitStillEnforced(t *testing.T) {
 		for _, mode := range []string{"random", "no-accept"} {
 			for _, threshold := range safetyThresholds(0, 256, 2048) {
 				t.Run(fmt.Sprintf("%s/%s/%s", wire, mode, threshold.name), func(t *testing.T) {
-					config := NewOptions(append(threshold.options, WithMaxServerSendMsgSize(safetySendLimit))...).Triple
+					config := NewOptions(append(threshold.options, WithMaxServerSendMsgSize(safetySendLimit), WithServerCompressOnAccept())...).Triple
 					server := safetyServer(t, safetyHandler(t, path, config, ""))
 					payload := safetyPayload(t, 1024)
 					if mode == "random" {
@@ -385,7 +443,7 @@ func TestServerCompressionSendLimitStillEnforced(t *testing.T) {
 }
 
 func TestServerCompressionThresholdServiceIsolation(t *testing.T) {
-	config := NewOptions(WithServerCompressMinBytes(256), WithMaxServerSendMsgSize("4KiB")).Triple
+	config := NewOptions(WithServerCompressMinBytes(256), WithMaxServerSendMsgSize("4KiB"), WithServerCompressOnAccept()).Triple
 	mux := http.NewServeMux()
 	mux.Handle("/test.Safety/Threshold", safetyHandler(t, "/test.Safety/Threshold", config, ""))
 	mux.Handle("/test.Safety/Rollback", safetyHandler(t, "/test.Safety/Rollback", config, "0"))
@@ -424,7 +482,7 @@ func testServerCompressionSendLimitSafetyStream(t *testing.T, thresholdOptions [
 	for _, size := range sizes {
 		payloads[size] = safetyPayload(t, size)
 	}
-	config := NewOptions(append(thresholdOptions, WithMaxServerSendMsgSize(safetySendLimit))...).Triple
+	config := NewOptions(append(thresholdOptions, WithMaxServerSendMsgSize(safetySendLimit), WithServerCompressOnAccept())...).Triple
 	url := common.NewURLWithOptions(common.WithAttribute(constant.TripleConfigKey, config))
 	options, err := resolveHandlerOptions(url)
 	require.NoError(t, err)

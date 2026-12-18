@@ -195,6 +195,8 @@
       "properties": {
         "max-server-send-msg-size": { "type": "string" },
         "max-server-recv-msg-size": { "type": "string" },
+        "server-compress-on-accept": { "type": "boolean", "default": false },
+        "request-compression": { "type": "string", "enum": ["identity", "gzip"], "default": "identity" },
         "keep-alive-interval": { "$ref": "#/definitions/duration" },
         "keep-alive-timeout": { "$ref": "#/definitions/duration" },
         "http3": { "$ref": "#/definitions/http3" },

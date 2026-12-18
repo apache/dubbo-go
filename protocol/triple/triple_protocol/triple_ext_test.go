@@ -1008,9 +1008,12 @@ func TestCompressMinBytesClient(t *testing.T) {
 func TestCompressMinBytes(t *testing.T) {
 	t.Parallel()
 	mux := http.NewServeMux()
+	// The requests are uncompressed, so responses are compressed only when
+	// the handler compresses accepted responses.
 	mux.Handle(pingv1connect.NewPingServiceHandler(
 		pingServer{},
 		triple.WithCompressMinBytes(8),
+		triple.WithCompressAcceptedResponses(),
 	))
 	server := httptest.NewServer(mux)
 	t.Cleanup(func() {
@@ -1334,13 +1337,13 @@ func TestClientWithReadMaxBytes(t *testing.T) {
 	createServer := func(tb testing.TB, enableCompression bool) *httptest.Server {
 		tb.Helper()
 		mux := http.NewServeMux()
-		var compressionOption triple.HandlerOption
+		// The clients send uncompressed requests, so responses are compressed
+		// only when the handler compresses accepted responses.
+		compressionOptions := []triple.HandlerOption{triple.WithCompressMinBytes(maxInt)}
 		if enableCompression {
-			compressionOption = triple.WithCompressMinBytes(1)
-		} else {
-			compressionOption = triple.WithCompressMinBytes(maxInt)
+			compressionOptions = []triple.HandlerOption{triple.WithCompressMinBytes(1), triple.WithCompressAcceptedResponses()}
 		}
-		mux.Handle(pingv1connect.NewPingServiceHandler(pingServer{}, compressionOption))
+		mux.Handle(pingv1connect.NewPingServiceHandler(pingServer{}, compressionOptions...))
 		server := httptest.NewUnstartedServer(mux)
 		server.EnableHTTP2 = true
 		server.StartTLS()
@@ -1471,7 +1474,9 @@ func TestHandlerWithSendMaxBytes(t *testing.T) {
 		mux := http.NewServeMux()
 		options := []triple.HandlerOption{triple.WithSendMaxBytes(sendMaxBytes)}
 		if compressed {
-			options = append(options, triple.WithCompressMinBytes(1))
+			// The clients send uncompressed requests, so responses are
+			// compressed only when the handler compresses accepted responses.
+			options = append(options, triple.WithCompressMinBytes(1), triple.WithCompressAcceptedResponses())
 		} else {
 			options = append(options, triple.WithCompressMinBytes(maxInt))
 		}

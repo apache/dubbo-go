@@ -375,12 +375,11 @@ the send timeout resets it or the client lets go.
 | `--compression` | none / default / fastest |
 | `--mode` | unary / streaming / generate |
 
-Triple gzips responses of 512 B or more whenever the client accepts gzip, which
-dubbo-go clients always do. gRPC and Dubbo Java servers answer uncompressed
-requests uncompressed unless the application asks for compression. To compare
-like with like, the Dubbo-Go server turns response compression off for
-`--compression none`; `default` and `fastest` keep the Triple default. Requests
-are sent uncompressed.
+Requests are sent uncompressed. Triple, gRPC and Dubbo Java servers answer an
+uncompressed request uncompressed by default, so `--compression none` compares
+like with like. With `default` and `fastest` the Dubbo-Go server turns on
+`server-compress-on-accept` and gzips responses of 512 B or more, since
+dubbo-go clients always accept gzip.
 
 ## Start Server Separately
 
