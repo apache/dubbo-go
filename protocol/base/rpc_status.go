@@ -37,7 +37,10 @@ var (
 	serviceStatistic    sync.Map     // url -> RPCStatus
 	invokerBlackList    sync.Map     // store unhealthy url blackList
 	blackListCacheDirty atomic.Bool  // store if the cache in chain is not refreshed by blacklist
-	blackListRefreshing atomic.Int32 // store if the refresing method is processing
+	blackListRefreshing atomic.Int32 // guards both synchronous and asynchronous refreshes
+
+	blackListMu   sync.Mutex // keeps blacklist mutations and size updates in sync
+	blackListSize atomic.Int64
 )
 
 // RPCStatus is URL statistics.
@@ -192,11 +195,10 @@ func CleanAllStatus() {
 		return true
 	}
 	serviceStatistic.Range(delete2)
-	delete3 := func(key, _ any) bool {
-		invokerBlackList.Delete(key)
-		return true
-	}
-	invokerBlackList.Range(delete3)
+	blackListMu.Lock()
+	invokerBlackList.Clear()
+	blackListSize.Store(0)
+	blackListMu.Unlock()
 }
 
 // GetInvokerHealthyStatus get invoker's conn healthy status
@@ -207,14 +209,19 @@ func GetInvokerHealthyStatus(invoker Invoker) bool {
 
 // SetInvokerUnhealthyStatus add target invoker to black list
 func SetInvokerUnhealthyStatus(invoker Invoker) {
-	invokerBlackList.Store(invoker.GetURL().GetCacheInvokerMapKey(), invoker)
+	key := invoker.GetURL().GetCacheInvokerMapKey()
+	blackListMu.Lock()
+	if _, loaded := invokerBlackList.Swap(key, invoker); !loaded {
+		blackListSize.Add(1)
+	}
+	blackListMu.Unlock()
 	logger.Infof("[Protocol] add invoker to black list, ip=%s", invoker.GetURL().Location)
 	blackListCacheDirty.Store(true)
 }
 
 // RemoveInvokerUnhealthyStatus remove unhealthy status of target invoker from blacklist
 func RemoveInvokerUnhealthyStatus(invoker Invoker) {
-	invokerBlackList.Delete(invoker.GetURL().GetCacheInvokerMapKey())
+	deleteBlackListInvoker(invoker.GetURL().GetCacheInvokerMapKey())
 	logger.Infof("[Protocol] remove invoker from black list, ip=%s", invoker.GetURL().Location)
 	blackListCacheDirty.Store(true)
 }
@@ -234,9 +241,17 @@ func GetBlackListInvokers(blockSize int) []Invoker {
 
 // RemoveUrlKeyUnhealthyStatus called when event of provider unregister, delete from black list
 func RemoveUrlKeyUnhealthyStatus(key string) {
-	invokerBlackList.Delete(key)
+	deleteBlackListInvoker(key)
 	logger.Infof("[Protocol] remove invoker from black list, key=%s", key)
 	blackListCacheDirty.Store(true)
+}
+
+func deleteBlackListInvoker(key string) {
+	blackListMu.Lock()
+	if _, loaded := invokerBlackList.LoadAndDelete(key); loaded {
+		blackListSize.Add(-1)
+	}
+	blackListMu.Unlock()
 }
 
 func GetAndRefreshState() bool {
@@ -245,29 +260,41 @@ func GetAndRefreshState() bool {
 	return state
 }
 
-// TryRefreshBlackList start 3 gr to check at most block=16 invokers in black list
-// if target invoker is available, then remove it from black list
+// TryRefreshBlackList refreshes the blacklist synchronously if no refresh is running.
 func TryRefreshBlackList() {
 	if blackListRefreshing.CompareAndSwap(0, 1) {
-		wg := sync.WaitGroup{}
-		defer func() {
-			blackListRefreshing.CompareAndSwap(1, 0)
-		}()
-
-		ivks := GetBlackListInvokers(constant.DefaultBlackListRecoverBlock)
-		logger.Debugf("[Protocol] blackList len=%d", len(ivks))
-
-		for i := range 3 {
-			wg.Add(1)
-			go func(ivks []Invoker, i int) {
-				defer wg.Done()
-				for j := range ivks {
-					if j%3-i == 0 && ivks[j].IsAvailable() {
-						RemoveInvokerUnhealthyStatus(ivks[j])
-					}
-				}
-			}(ivks, i)
-		}
-		wg.Wait()
+		refreshBlackList()
 	}
+}
+
+// TryRefreshBlackListAsync starts a refresh if the blacklist is nonempty and no refresh is running.
+func TryRefreshBlackListAsync() {
+	if blackListSize.Load() == 0 {
+		return
+	}
+	if blackListRefreshing.CompareAndSwap(0, 1) {
+		go refreshBlackList()
+	}
+}
+
+func refreshBlackList() {
+	defer blackListRefreshing.Store(0)
+
+	ivks := GetBlackListInvokers(constant.DefaultBlackListRecoverBlock)
+	if len(ivks) == 0 {
+		return
+	}
+	logger.Debugf("[Protocol] blackList len=%d", len(ivks))
+
+	var wg sync.WaitGroup
+	for i := range 3 {
+		wg.Go(func() {
+			for j := i; j < len(ivks); j += 3 {
+				if ivks[j].IsAvailable() {
+					RemoveInvokerUnhealthyStatus(ivks[j])
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

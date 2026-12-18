@@ -158,7 +158,7 @@ func (invoker *BaseClusterInvoker) doSelectInvoker(lb loadbalance.LoadBalance, i
 	if len(invokers) == 0 {
 		return nil
 	}
-	go base.TryRefreshBlackList()
+	base.TryRefreshBlackListAsync()
 	if len(invokers) == 1 {
 		if invokers[0].IsAvailable() {
 			return invokers[0]
@@ -170,9 +170,11 @@ func (invoker *BaseClusterInvoker) doSelectInvoker(lb loadbalance.LoadBalance, i
 
 	selectedInvoker := lb.Select(invokers, invocation)
 
-	// judge if the selected Invoker is invoked and available
-	if (!selectedInvoker.IsAvailable() && invoker.AvailableCheck) || isInvoked(selectedInvoker, invoked) {
+	unavailable := !selectedInvoker.IsAvailable() && invoker.AvailableCheck
+	if unavailable {
 		base.SetInvokerUnhealthyStatus(selectedInvoker)
+	}
+	if unavailable || isInvoked(selectedInvoker, invoked) {
 		otherInvokers := getOtherInvokers(invokers, selectedInvoker)
 		// do reselect
 		for range 3 {
