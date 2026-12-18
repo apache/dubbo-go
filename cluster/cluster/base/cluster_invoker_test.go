@@ -25,10 +25,12 @@ import (
 
 import (
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 import (
 	clusterpkg "dubbo.apache.org/dubbo-go/v3/cluster/cluster"
+	"dubbo.apache.org/dubbo-go/v3/cluster/directory/static"
 	"dubbo.apache.org/dubbo-go/v3/cluster/loadbalance/random"
 	"dubbo.apache.org/dubbo-go/v3/common"
 	protocolbase "dubbo.apache.org/dubbo-go/v3/protocol/base"
@@ -160,3 +162,60 @@ func (d *mockDirectory) IsAvailable() bool                                   { r
 func (d *mockDirectory) Destroy()                                            {}
 func (d *mockDirectory) List(protocolbase.Invocation) []protocolbase.Invoker { return d.invokers }
 func (d *mockDirectory) Subscribe(*common.URL) error                         { return nil }
+
+func TestCheckInvokers_EmptyInvokers_NoPanic(t *testing.T) {
+	inv := invocation.NewRPCInvocation(baseClusterInvokerMethodName, nil, nil)
+
+	t.Run("StaticDirectory_DirectURL_NilSubURL", func(t *testing.T) {
+		u, err := common.NewURL("dubbo://127.0.0.1:20000/com.ikurento.user.UserProvider")
+		require.NoError(t, err)
+		require.Nil(t, u.SubURL)
+
+		dir := static.NewDirectory([]protocolbase.Invoker{clusterpkg.NewMockInvoker(u, 1)})
+		clusterInv := NewBaseClusterInvoker(dir)
+
+		err = clusterInv.CheckInvokers(nil, inv)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), baseClusterInvokerMethodName)
+		assert.Contains(t, err.Error(), u.ServiceKey())
+		assert.Contains(t, err.Error(), u.Location)
+	})
+
+	t.Run("StaticDirectory_Empty_NilURL", func(t *testing.T) {
+		dir := static.NewDirectory(nil)
+		clusterInv := NewBaseClusterInvoker(dir)
+
+		err := clusterInv.CheckInvokers(nil, inv)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), baseClusterInvokerMethodName)
+
+		clusterInv.Destroy()
+		err = clusterInv.CheckWhetherDestroyed()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "destroyed")
+	})
+
+	t.Run("DirectoryWithSubURL", func(t *testing.T) {
+		regURL, err := common.NewURL("registry://127.0.0.1:2181")
+		require.NoError(t, err)
+		subURL, err := common.NewURL("dubbo://127.0.0.1:20000/com.ikurento.user.UserProvider")
+		require.NoError(t, err)
+		regURL.SubURL = subURL
+
+		dir := &mockDirectory{url: regURL}
+		clusterInv := NewBaseClusterInvoker(dir)
+
+		err = clusterInv.CheckInvokers(nil, inv)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), subURL.ServiceKey())
+		assert.Contains(t, err.Error(), regURL.Location)
+	})
+
+	t.Run("NilDirectory", func(t *testing.T) {
+		clusterInv := NewBaseClusterInvoker(nil)
+
+		err := clusterInv.CheckInvokers(nil, inv)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), baseClusterInvokerMethodName)
+	})
+}
