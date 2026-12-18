@@ -61,9 +61,9 @@ const (
 	foreignIPNotPermitted = "Foreign Ip Not Permitted, Consider Config It In Whitelist."
 )
 
-// server is a QoS server. When the probe server shares its port, it also
-// serves the probe paths, through the probe server's own handlers and outside
-// the permission model, so they answer exactly as on the probe server.
+// server is a QoS server. When metrics.probe is configured on its port, it
+// also serves the probe paths, through the probe handlers and outside the
+// permission model, so they answer exactly as on the probe server.
 type server struct {
 	cfg      *Config
 	policy   *accessPolicy
@@ -116,8 +116,8 @@ func (s *server) port() int {
 	return s.listener.Addr().(*net.TCPAddr).Port
 }
 
-// listensOnAllInterfaces reports whether host listens where the probe server
-// would, on every interface.
+// listensOnAllInterfaces reports whether host listens where the metrics.probe
+// paths are served, on every interface.
 func listensOnAllInterfaces(host string) bool {
 	if host == "" {
 		return true
@@ -126,9 +126,10 @@ func listensOnAllInterfaces(host string) bool {
 	return ip != nil && ip.IsUnspecified()
 }
 
-// probeConflict returns an error when the probe server is configured on the
-// QoS port while QoS listens on one address only: the probe server could not
-// bind the port next to it.
+// probeConflict returns an error when metrics.probe is configured on the QoS
+// port while QoS listens on one address only: the QoS server would hide the
+// probe paths from the other addresses, and no listener could bind the port
+// next to it.
 func probeConflict(probeCfg *probe.Config, qosPort int, qosHost string) error {
 	if probeCfg == nil || listensOnAllInterfaces(qosHost) {
 		return nil
@@ -137,7 +138,7 @@ func probeConflict(probeCfg *probe.Config, qosPort int, qosHost string) error {
 		return nil
 	}
 	return fmt.Errorf("metrics.probe.port %s is also the QoS port, and qos-host %s binds the QoS server "+
-		"to one address, so the probe server cannot share the port; leave qos-host empty or use another probe port",
+		"to one address, so the metrics.probe paths cannot be served on it; leave qos-host empty or use another probe port",
 		probeCfg.Port, qosHost)
 }
 
@@ -385,8 +386,10 @@ var (
 // as in Java. After a failure with qos-check set, the next call of either kind
 // tries again.
 //
-// A server passes its probe configuration, so a probe server that could not
-// share the QoS port fails the start before the port is bound.
+// A server passes its probe configuration, so metrics.probe paths that could
+// not be served, on the QoS port or at all, fail the start before the port is
+// bound. A
+// QoS server that starts after UseServerState reports the server's state.
 func Start(app *global.ApplicationConfig, isServer bool, probeCfg *probe.Config) error {
 	cfg := BuildConfig(app)
 	if cfg == nil || graceful_shutdown.IsDone() {
@@ -394,6 +397,11 @@ func Start(app *global.ApplicationConfig, isServer bool, probeCfg *probe.Config)
 	}
 	if port, err := strconv.Atoi(cfg.Port); err == nil {
 		if err := probeConflict(probeCfg, port, cfg.Host); err != nil {
+			return err
+		}
+	}
+	if isServer && probeCfg != nil {
+		if _, err := probe.Handlers(probeCfg); err != nil {
 			return err
 		}
 	}
@@ -415,6 +423,9 @@ func Start(app *global.ApplicationConfig, isServer bool, probeCfg *probe.Config)
 		return nil
 	}
 	running = s
+	if serverState {
+		probe.UseInternalState()
+	}
 	logger.Infof("[QoS] server listening on %s", s.listener.Addr())
 	// Custom callbacks run at the end of graceful shutdown, so the probe
 	// commands keep answering, with ready already false, while it drains.
@@ -436,32 +447,4 @@ func Running() bool {
 	startMu.Lock()
 	defer startMu.Unlock()
 	return running != nil
-}
-
-// ShareProbe serves the probe paths on the QoS server when the probe server
-// is configured on the port QoS listens on, and reports whether it did; the
-// probe server must then not bind. The probe paths are served by the probe
-// server's handlers, so they answer as before: same paths, methods, status
-// codes and bodies, open to every caller. The QoS commands of the same names
-// stay reachable on paths that are not probe paths.
-//
-// The QoS server takes the probe paths over only when it listens on all
-// interfaces, as the probe server does. Bound to one address, the probe
-// server could not bind the port next to it, so the configuration is rejected
-// with an error.
-func ShareProbe(cfg *probe.Config) (bool, error) {
-	startMu.Lock()
-	s := running
-	startMu.Unlock()
-	if s == nil || cfg == nil {
-		return false, nil
-	}
-	if port, err := strconv.Atoi(cfg.Port); err != nil || port != s.port() {
-		return false, nil
-	}
-	if err := probeConflict(cfg, s.port(), s.cfg.Host); err != nil {
-		return false, err
-	}
-	s.serveProbes(probe.Handlers(cfg))
-	return true, nil
 }

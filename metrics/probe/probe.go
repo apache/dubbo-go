@@ -15,6 +15,10 @@
  * limitations under the License.
  */
 
+// Package probe holds the Kubernetes liveness, readiness and startup checks.
+// The QoS commands live, ready and startup run them, and so do the probe
+// paths of the deprecated metrics.probe configuration, which the QoS server
+// serves. Checks registered here drive both.
 package probe
 
 import (
