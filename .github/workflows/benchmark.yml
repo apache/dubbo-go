@@ -1,0 +1,262 @@
+name: Benchmark
+
+# Runs tools/benchmark when main moves and writes the report to the run
+# summary and the benchmark-report artifact. Two runs of each job on separate
+# runners show how far the numbers move between machines. The benchmark jobs
+# run on apache/dubbo-go only; on a fork, dispatch the workflow by hand.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '**/*.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'tools/benchmark/**'
+      - '.github/workflows/benchmark.yml'
+      - '.github/actions/setup-go/action.yml'
+  workflow_dispatch:
+    inputs:
+      streaming:
+        description: 'Run the AI streaming scenario too'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  unary:
+    name: Unary (run ${{ matrix.run }})
+    if: github.repository == 'apache/dubbo-go' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Record machine
+        working-directory: tools/benchmark
+        env:
+          RUN: ${{ matrix.run }}
+        run: |
+          lscpu > machine.txt
+          # pinned: scripts/common.sh can pin the server and the client apart.
+          # shellcheck disable=SC1091
+          pinned=$({ source scripts/common.sh; } >/dev/null 2>&1; [[ "${SERVER_PIN[0]:-}" == taskset ]] && echo true || echo false)
+          jq -n \
+            --arg job unary \
+            --arg run "$RUN" \
+            --arg cpu "$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -n 1)" \
+            --argjson nproc "$(nproc)" \
+            --arg go "$(go env GOVERSION)" \
+            --arg java "$(java -version 2>&1 | head -n 1)" \
+            --arg dubbo_java "$(sed -n 's:.*<dubbo.version>\(.*\)</dubbo.version>.*:\1:p' server/dubbo-java/pom.xml | head -n 1)" \
+            --argjson pinned "$pinned" \
+            --arg commit "$GITHUB_SHA" \
+            '{job: $job, run: $run, cpu_model: $cpu, nproc: $nproc, go_version: $go, java_version: $java,
+              dubbo_java_version: $dubbo_java, pinned: $pinned, commit: $commit}' \
+            | tee machine.json
+
+      - name: Run unary matrix
+        working-directory: tools/benchmark
+        run: ./scripts/run_matrix.sh
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-unary-${{ matrix.run }}
+          path: |
+            tools/benchmark/machine.json
+            tools/benchmark/machine.txt
+            tools/benchmark/data/
+            tools/benchmark/logs/
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
+
+  streaming:
+    name: Streaming (run ${{ matrix.run }})
+    if: >-
+      (github.repository == 'apache/dubbo-go' && github.event_name != 'workflow_dispatch')
+      || (github.event_name == 'workflow_dispatch' && inputs.streaming)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Record machine
+        working-directory: tools/benchmark
+        env:
+          RUN: ${{ matrix.run }}
+        run: |
+          lscpu > machine.txt
+          # shellcheck disable=SC1091
+          pinned=$({ source scripts/common.sh; } >/dev/null 2>&1; [[ "${SERVER_PIN[0]:-}" == taskset ]] && echo true || echo false)
+          jq -n \
+            --arg job streaming \
+            --arg run "$RUN" \
+            --arg cpu "$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -n 1)" \
+            --argjson nproc "$(nproc)" \
+            --arg go "$(go env GOVERSION)" \
+            --argjson pinned "$pinned" \
+            --arg commit "$GITHUB_SHA" \
+            '{job: $job, run: $run, cpu_model: $cpu, nproc: $nproc, go_version: $go, pinned: $pinned, commit: $commit}' \
+            | tee machine.json
+
+      - name: Run streaming scenario
+        working-directory: tools/benchmark
+        env:
+          SWEEP: '200 800 2000 4000'
+          CONCURRENCY: '50'
+          SLOW_STREAMS: '0 200'
+          SEND_TIMEOUTS: '0 5s'
+        run: |
+          status=0
+          ./scripts/run_stream.sh dubbo-go || status=1
+          ./scripts/run_stream.sh grpc || status=1
+          exit "$status"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-streaming-${{ matrix.run }}
+          path: |
+            tools/benchmark/machine.json
+            tools/benchmark/machine.txt
+            tools/benchmark/data/
+            tools/benchmark/logs/
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
+
+  report:
+    name: Report
+    needs: [unary, streaming]
+    # A failed leg fails its whole matrix; the report still covers the legs
+    # that uploaded results.
+    if: ${{ !cancelled() && (needs.unary.result != 'skipped' || needs.streaming.result != 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Download results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: bench-*
+          path: results
+
+      - name: Download previous reports
+        # The comparison is optional: a failure here leaves it out of the
+        # report and never fails the job.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          # The last 10 earlier runs on this branch that uploaded a report,
+          # newest first. Only push and workflow_dispatch runs of this
+          # repository count; a failed run counts when its report job ran.
+          # The report compares each CPU model with the newest of them that
+          # has it, complete runs first.
+          mkdir -p previous
+          : > previous/list
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/workflows/benchmark.yml/runs?branch=$BRANCH&status=completed&per_page=50" \
+            --jq ".workflow_runs[]
+              | select((.event == \"push\" or .event == \"workflow_dispatch\")
+                and .head_repository.full_name == \"$GITHUB_REPOSITORY\" and .id < $GITHUB_RUN_ID)
+              | .id" > previous/candidates; then
+            echo "::notice title=Benchmark report::Could not list earlier runs; the report has no comparison"
+            exit 0
+          fi
+          found=0
+          skipped=0
+          while read -r id && [[ $found -lt 10 ]]; do
+            if gh run download "$id" --repo "$GITHUB_REPOSITORY" --name benchmark-report --dir "previous/$id" >/dev/null 2>&1 \
+              && [[ -f "previous/$id/summary.json" ]]; then
+              echo "previous/$id/summary.json" >> previous/list
+              found=$((found + 1))
+            else
+              echo "Run $id: no benchmark-report artifact could be downloaded"
+              skipped=$((skipped + 1))
+            fi
+          done < previous/candidates
+          echo "Comparing with $found earlier runs"
+          if [[ $skipped -gt 0 ]]; then
+            echo "::notice title=Benchmark report::$skipped earlier runs had no report to download (expired, never uploaded or a failed download); the comparison skips them"
+          fi
+
+      - name: Build report
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          args=()
+          for d in results/bench-unary-*; do [[ -d "$d" ]] && args+=(-unary "$d"); done
+          for d in results/bench-streaming-*; do [[ -d "$d" ]] && args+=(-stream "$d"); done
+          if [[ -f previous/list ]]; then
+            while read -r f; do args+=(-previous "$f"); done < previous/list
+          fi
+          go run ./tools/benchmark/report "${args[@]}" -run-url "$RUN_URL" -out report
+          cat report/report.md >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p report/raw
+          for d in results/bench-*; do
+            [[ -d "$d" ]] || continue
+            mkdir -p "report/raw/${d#results/}"
+            cp -r "$d/data" "report/raw/${d#results/}/" 2>/dev/null || true
+            cp "$d/machine.json" "report/raw/${d#results/}/" 2>/dev/null || true
+          done
+
+      - name: Upload report
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-report
+          path: report/
+          retention-days: 90
+          overwrite: true

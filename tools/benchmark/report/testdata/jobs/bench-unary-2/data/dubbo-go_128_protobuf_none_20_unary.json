@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "name": "dubbo-go_128_protobuf_none_20_unary",
+  "timestamp": "2026-12-16T05:21:34Z",
+  "params": {
+    "framework": "dubbo-go",
+    "call_mode": "unary",
+    "load": "closed",
+    "serialization": "protobuf",
+    "compression": "none",
+    "payload_size": 128,
+    "concurrency": 20,
+    "warmup": "1s",
+    "duration": "3s",
+    "timeout": "30s"
+  },
+  "env": {
+    "go_version": "go1.26.1",
+    "goos": "darwin",
+    "goarch": "arm64",
+    "cpu_model": "Apple M4",
+    "host_cpus": 10,
+    "num_cpu": 10,
+    "gomaxprocs": 10
+  },
+  "result": {
+    "qps": 15937.666666666666,
+    "window_start": "2026-12-16T05:21:35.608802Z",
+    "window_seconds": 3,
+    "success": 95626,
+    "failure": 0,
+    "dropped": 0,
+    "total": 95626,
+    "success_rate": 100,
+    "latency_ms": {
+      "min": 0.070417,
+      "avg": 0.625616,
+      "p50": 0.582417,
+      "p90": 0.956667,
+      "p95": 1.108625,
+      "p99": 2.852332,
+      "p999": 1.952042,
+      "max": 2.504167
+    },
+    "client": {
+      "cpu_cores": 2.5752712831520395,
+      "cpu_util": 0.25752712831520397,
+      "gomaxprocs": 10,
+      "sched_latency_p99_ms": 0.098304,
+      "goroutines": 71,
+      "rss_mb": 50.921875
+    },
+    "server": {
+      "cpu_cores": 2.537821012132439,
+      "rss_mb": 47
+    },
+    "bottleneck": {
+      "bottleneck": "neither",
+      "reason": "server CPU allotment unknown; pass --pid with --server-pprof or --server-cpus"
+    }
+  }
+}

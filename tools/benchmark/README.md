@@ -55,6 +55,7 @@ tools/benchmark
 │   └── grpc/                # gRPC server
 │       └── main.go
 ├── slowclient/              # Holds streams unread, like a stalled consumer
+├── report/                  # Markdown report of the Benchmark workflow
 ├── proto/                   # Protocol definitions and generated code
 │   ├── benchmark.proto      # Protobuf definition
 │   ├── benchmark.pb.go      # Generated Go code
@@ -63,7 +64,8 @@ tools/benchmark
 ├── scripts/                 # Automation scripts
 │   ├── common.sh            # CPU pinning and helpers shared by the runners
 │   ├── gen_code.sh          # Protobuf code generation
-│   ├── run_all.sh           # Run all benchmarks
+│   ├── run_all.sh           # Run all benchmarks (run_matrix.sh with its defaults)
+│   ├── run_matrix.sh        # Unary matrix of the benchmark report
 │   ├── run_ramp.sh          # Open-loop ramp with knee detection and profiles
 │   ├── run_stream.sh        # AI streaming with and without slow clients
 │   └── run_single.sh        # Run single benchmark
@@ -85,7 +87,9 @@ Test configuration is in `config.yaml`, including:
 
 The client reads the `benchmark` section when started with `--config config.yaml`;
 its values apply to `--warmup`, `--duration` and `--timeout` when those flags are
-not given. The matrix lists document the scenarios `run_all.sh` covers.
+not given. The matrix lists describe the scenarios the suite supports;
+`run_matrix.sh` and `run_all.sh` take their matrix from environment variables
+instead (see [Full Benchmark](#full-benchmark)).
 
 ## Code Generation
 
@@ -122,7 +126,29 @@ go run ./client \
 
 ```bash
 ./scripts/run_all.sh
+
+# The same matrix, narrowed through the environment
+FRAMEWORKS="dubbo-go grpc" SIZES="128 1024" CONCURRENCIES=100 WARMUP=5s DURATION=10s ./scripts/run_matrix.sh
 ```
+
+`run_matrix.sh` runs the unary matrix of the benchmark report, the frameworks
+taking turns within each payload size and concurrency, pinned like
+`run_ramp.sh`. `FRAMEWORKS`, `SIZES`, `CONCURRENCIES`, `SERIALIZATION`,
+`COMPRESSION`, `WARMUP` (15s) and `DURATION` (30s) narrow it. A case fails when
+its server or client fails, when the client writes no result, or when no call
+succeeded: it is logged, and the script exits non-zero after the matrix. A case
+where only some calls failed, or that a signal cut short, prints a warning and
+keeps its result. Extra arguments go to the client of every case; they must
+leave the matrix dimensions (framework, payload, concurrency, serialization,
+compression, load mode) alone, since the result names are built from the
+variables above.
+
+`run_all.sh` now runs `run_matrix.sh`. Compared with its earlier loop, each
+case warms up for 15s and measures for 30s (the client defaults are 10s and
+60s), the server and the client are pinned to halves of the physical cores on
+Linux, the frameworks take turns within each payload size, the script stops at
+the start when port 20000, 20001 or 50051 is in use, and a failed case no
+longer stops the matrix.
 
 ## Load Models
 
@@ -376,10 +402,61 @@ mvn clean package
 java -jar target/benchmark-dubbo-java.jar
 ```
 
+## CI
+
+The `Benchmark` workflow (`.github/workflows/benchmark.yml`) runs on every push
+to `main` of apache/dubbo-go that changes Go code, `go.mod`, `go.sum`, this
+directory, the workflow itself or `.github/actions/setup-go`. On a fork it runs
+only when dispatched by hand. Each scenario runs twice, on two GitHub-hosted
+`ubuntu-latest` runners: the unary matrix of `scripts/run_matrix.sh` (the
+configuration of the [Benchmark Report](#benchmark-report)), and
+`scripts/run_stream.sh` for Dubbo-Go and gRPC-Go (200 / 800 / 2000 / 4000
+concurrent streams, then 50 streams next to 0 and 200 slow streams). The
+`report` job builds the report with `go run ./tools/benchmark/report`: the
+same tables as the Benchmark Report, one row per framework. It writes the
+report to the run summary. The `benchmark-report` artifact keeps it for 90 days
+with `summary.json` and the raw result JSON; each benchmark job keeps its data
+and logs in a `bench-*` artifact. To run it by hand, start it from the Actions
+tab or with `gh workflow run benchmark.yml --ref main -f streaming=false`
+(`streaming` defaults to true). Runs of one branch queue one after another,
+and GitHub keeps one waiting run per branch: a run started while another one
+waits replaces the waiting one.
+
+A unary case where no call succeeded, or that wrote no result, fails its job;
+the report still covers what the jobs uploaded. The report adds a warning to
+the run for every case where some calls or streams failed or a signal cut the
+window short, every case missing from a job, slow streams that failed to open,
+and every case an earlier run measured that this run lacks.
+
+`ubuntu-latest` hands out machines with different CPUs, and the CPU moves the
+numbers more than most code changes. Six models have shown up so far: AMD EPYC
+7763, 9V45 and 9V74, and Intel Xeon Platinum 8573C, 6973P-C and 6975P-C. The
+two jobs of a scenario often land on different models. The report handles it
+this way:
+
+- It lists the CPU model of each job and shows the mean of the two jobs. It
+  marks a value whose jobs differ by more than 15% and notes when the jobs ran
+  on different CPU models.
+- It compares each CPU model only with runs on the same model. It looks back
+  over the last 10 push or dispatched runs of this repository on the same
+  branch that uploaded a report. For each model it takes the newest of them
+  with a clean job on that model (every call succeeded in a full window),
+  complete runs first (both unary jobs there, every call of every case
+  succeeded). Each such model gets its own "Change vs <commit> on <model>"
+  column next to QPS and P99, and a note names the run it compares with
+  (commit, date and link). A cell measured with another configuration, or with
+  failed calls in the earlier run, has no change. A model none of those runs
+  had gets no column, and the report says so. An earlier run whose report it
+  cannot read (another `summary.json` schema) is named with the reason.
+- When the earlier runs cannot be listed or downloaded, the report leaves the
+  comparison out with a notice; the report job still succeeds.
+- A QPS drop or a P99 rise of more than 20% against the same CPU model adds a
+  warning to the run and leaves the run green.
+
 ## Benchmark Report
 
 A snapshot, measured on 2026-12-15 on a GitHub-hosted `ubuntu-latest` runner.
-The automated report of later runs supersedes it.
+The automated report of later runs ([CI](#ci)) supersedes it.
 
 ### Test Environment
 
