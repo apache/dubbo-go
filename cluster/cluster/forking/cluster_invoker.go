@@ -97,7 +97,7 @@ func (invoker *forkingClusterInvoker) Invoke(ctx context.Context, invocation pro
 		defer timer.Stop()
 		timeoutCh = timer.C
 	}
-	var lastErr error
+	var providerErrs []error
 	for range selected {
 		select {
 		case res := <-resCh:
@@ -106,13 +106,14 @@ func (invoker *forkingClusterInvoker) Invoke(ctx context.Context, invocation pro
 				return &result.RPCResult{Err: err}
 			}
 			if res == nil {
-				lastErr = errors.New("forking provider returned a nil result")
+				providerErrs = append(providerErrs, errors.New("forking provider returned a nil result"))
 				continue
 			}
-			lastErr = res.Error()
-			if lastErr == nil {
+			err := res.Error()
+			if err == nil {
 				return res
 			}
+			providerErrs = append(providerErrs, err)
 		case <-ctx.Done():
 			return &result.RPCResult{Err: ctx.Err()}
 		case <-timeoutCh:
@@ -122,7 +123,7 @@ func (invoker *forkingClusterInvoker) Invoke(ctx context.Context, invocation pro
 			return &result.RPCResult{Err: fmt.Errorf("forking invocation timed out after %s", timeout)}
 		}
 	}
-	return &result.RPCResult{Err: fmt.Errorf("all forked providers failed: %w", lastErr)}
+	return &result.RPCResult{Err: fmt.Errorf("all forked providers failed: %w", errors.Join(providerErrs...))}
 }
 
 // getTimeout returns how long to wait for a successful forked result.

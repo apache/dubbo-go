@@ -176,35 +176,26 @@ func TestForkingInvokeAllFailed(t *testing.T) {
 	u := common.NewURLWithOptions(common.WithProtocol("dubbo"))
 	u.AddParam(constant.ForksKey, "-1")
 	u.AddParam(constant.TimeoutKey, "5s")
-	fastFailed := make(chan struct{})
-	lastErr := errors.New("second provider failed")
-	providers := []base.Invoker{
-		&contextTestInvoker{
+	providerErrs := []error{
+		errors.New("first provider failed"),
+		errors.New("second provider failed"),
+	}
+	providers := make([]base.Invoker, 0, len(providerErrs))
+	for _, err := range providerErrs {
+		providers = append(providers, &contextTestInvoker{
 			BaseInvoker: base.NewBaseInvoker(u),
 			invoke: func(context.Context) result.Result {
-				close(fastFailed)
-				return &result.RPCResult{Err: errors.New("first provider failed")}
+				return &result.RPCResult{Err: err}
 			},
-		},
-		&contextTestInvoker{
-			BaseInvoker: base.NewBaseInvoker(u),
-			invoke: func(ctx context.Context) result.Result {
-				<-fastFailed
-				select {
-				case <-time.After(30 * time.Millisecond):
-					return &result.RPCResult{Err: lastErr}
-				case <-ctx.Done():
-					return &result.RPCResult{Err: ctx.Err()}
-				}
-			},
-		},
+		})
 	}
 	clusterInvoker := newForkingClusterInvoker(static.NewDirectory(providers))
 	start := time.Now()
 	got := clusterInvoker.Invoke(t.Context(), &invocation.RPCInvocation{})
 	require.Less(t, time.Since(start), time.Second)
-	require.ErrorIs(t, got.Error(), lastErr)
-	require.NotEqual(t, lastErr, got.Error(), "the cluster error should wrap the provider error")
+	for _, err := range providerErrs {
+		require.ErrorIs(t, got.Error(), err)
+	}
 }
 
 func TestForkingInvokeHonorsContextCancellation(t *testing.T) {
