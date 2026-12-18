@@ -52,6 +52,9 @@ type Request struct {
 	Args []string
 	// RemoteAddr is the caller's network address.
 	RemoteAddr string
+	// Application is the name of the application of the server or client
+	// that started QoS; one process serves one application.
+	Application string
 }
 
 // Result is what a command answers.

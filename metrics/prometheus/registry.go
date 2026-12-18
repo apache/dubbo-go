@@ -227,14 +227,25 @@ func (p *promMetricRegistry) exportPushgateway() {
 	}()
 }
 
+var _ metrics.Scraper = (*promMetricRegistry)(nil)
+
+// Scrape renders every metric of the gatherer in the Prometheus text
+// exposition format, version 0.0.4, with names outside the legacy character
+// set escaped to underscores, as promhttp answers a request without an Accept
+// header. Like promhttp with ContinueOnError, a gather error is logged and the
+// families gathered are rendered; it fails only when nothing was gathered.
 func (p *promMetricRegistry) Scrape() (string, error) {
 	gathering, err := p.gather.Gather()
 	if err != nil {
-		return "", err
+		if len(gathering) == 0 {
+			return "", err
+		}
+		logger.Warnf("[Metrics][Prometheus] gathered metrics partially, err=%v", err)
 	}
 	out := &bytes.Buffer{}
+	encoder := expfmt.NewEncoder(out, expfmt.NewFormat(expfmt.TypeTextPlain))
 	for _, mf := range gathering {
-		if _, err := expfmt.MetricFamilyToText(out, mf); err != nil {
+		if err := encoder.Encode(mf); err != nil {
 			return "", err
 		}
 	}
