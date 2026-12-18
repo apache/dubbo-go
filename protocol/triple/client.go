@@ -212,6 +212,14 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		cliOpts = append(cliOpts, tri.WithoutWriteBuffering())
 	}
 
+	requestCompression, err := resolveRequestCompression(tripleConf)
+	if err != nil {
+		return nil, err
+	}
+	if requestCompression != "" {
+		cliOpts = append(cliOpts, tri.WithSendCompression(requestCompression))
+	}
+
 	// Without a stream send timeout, Send waits under backpressure.
 	sendTimeout, err := resolveStreamSendTimeout(tripleConf)
 	if err != nil {
@@ -405,6 +413,24 @@ func resolveClientKeepAliveOptions(url *common.URL, tripleConf *global.TripleCon
 	}
 
 	return clientKeepAliveOpts, keepAliveInterval, keepAliveTimeout, nil
+}
+
+// resolveRequestCompression returns the algorithm that compresses request
+// messages, or "" to send them uncompressed. Only the algorithms every Triple
+// client registers are accepted, so a typo fails when the client is created
+// rather than on the first call.
+func resolveRequestCompression(tripleConf *global.TripleConfig) (string, error) {
+	if tripleConf == nil {
+		return "", nil
+	}
+	switch name := tripleConf.RequestCompression; name {
+	case "", "identity":
+		return "", nil
+	case "gzip":
+		return name, nil
+	default:
+		return "", fmt.Errorf("unsupported triple request-compression %q: expected gzip or identity", name)
+	}
 }
 
 // countedDialContext dials a TCP connection counted as an open consumer

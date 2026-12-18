@@ -333,10 +333,8 @@ Dubbo-Go 服务端用 RST_STREAM 重置超时的流，gRPC 客户端在 `reset_c
 | `--compression` | none / default / fastest |
 | `--mode` | unary / streaming / generate |
 
-只要客户端声明接受 gzip（dubbo-go 客户端始终声明），Triple 就会对 512 B 及以上的响应做 gzip 压缩。
-gRPC 和 Dubbo Java 服务端默认原样返回响应，业务显式开启后才压缩。
-为了同口径对比，Dubbo-Go 服务端在 `--compression none` 时关闭响应压缩；`default` 和 `fastest` 保持 Triple 默认行为。
-请求始终原样发送。
+请求始终原样发送。Triple、gRPC 和 Dubbo Java 服务端默认对原样请求原样返回响应，`--compression none` 即为同口径对比。
+`default` 和 `fastest` 下，Dubbo-Go 服务端开启 `server-compress-on-accept`，对 512 B 及以上的响应做 gzip 压缩（dubbo-go 客户端始终声明接受 gzip）。
 
 ## 单独启动服务端
 
