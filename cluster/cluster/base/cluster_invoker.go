@@ -98,14 +98,15 @@ func (invoker *BaseClusterInvoker) setStickyInvoker(v base.Invoker) {
 func (invoker *BaseClusterInvoker) CheckInvokers(invokers []base.Invoker, invocation base.Invocation) error {
 	if len(invokers) == 0 {
 		ip := common.GetLocalIp()
-		url := invoker.Directory.GetURL()
 		var service, registry string
-		if url != nil {
-			serviceURL := url
-			if url.SubURL != nil {
-				serviceURL = url.SubURL
+		if invoker.Directory != nil {
+			if url := invoker.Directory.GetURL(); url != nil {
+				serviceURL := url
+				if url.SubURL != nil {
+					serviceURL = url.SubURL
+				}
+				service, registry = serviceURL.ServiceKey(), url.Location
 			}
-			service, registry = serviceURL.ServiceKey(), url.Location
 		}
 		return fmt.Errorf("failed to invoke the method %v. No provider available for the service %v from "+
 			"registry %v on the consumer %v using the dubbo version %v .Please check if the providers have been started and registered",
@@ -118,8 +119,14 @@ func (invoker *BaseClusterInvoker) CheckInvokers(invokers []base.Invoker, invoca
 func (invoker *BaseClusterInvoker) CheckWhetherDestroyed() error {
 	if invoker.Destroyed.Load() {
 		ip := common.GetLocalIp()
+		var service string
+		if invoker.Directory != nil {
+			if dirURL := invoker.Directory.GetURL(); dirURL != nil {
+				service = dirURL.Service()
+			}
+		}
 		return fmt.Errorf("rpc cluster invoker for %v on consumer %v use dubbo version %v is now destroyed! can not invoke any more",
-			invoker.Directory.GetURL().Service(), ip, constant.Version)
+			service, ip, constant.Version)
 	}
 	return nil
 }
