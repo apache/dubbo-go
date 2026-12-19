@@ -65,7 +65,8 @@ func WithClientOptions(options ...ClientOption) ClientOption {
 	return &clientOptionsOption{options}
 }
 
-// WithTriple configures clients to use the Triple protocol.
+// WithTriple selects the Triple wire protocol, which supports only unary RPCs.
+// For streaming RPCs, use the default gRPC wire protocol.
 func WithTriple() ClientOption {
 	return &tripleOption{}
 }
