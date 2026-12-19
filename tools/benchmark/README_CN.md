@@ -55,6 +55,7 @@ tools/benchmark
 │   └── grpc/                # gRPC服务端
 │       └── main.go
 ├── slowclient/              # 停止读取的慢客户端
+├── report/                  # Benchmark 工作流的 markdown 报告
 ├── proto/                   # 协议定义和生成的代码
 │   ├── benchmark.proto      # Protobuf定义文件
 │   ├── benchmark.pb.go      # 生成的Go代码
@@ -63,7 +64,8 @@ tools/benchmark
 ├── scripts/                 # 自动化脚本
 │   ├── common.sh            # 各脚本共用的 CPU 绑定等函数
 │   ├── gen_code.sh          # Protobuf代码生成
-│   ├── run_all.sh           # 一键全量压测
+│   ├── run_all.sh           # 一键全量压测（即默认参数的 run_matrix.sh）
+│   ├── run_matrix.sh        # 基准测试报告的 unary 矩阵
 │   ├── run_ramp.sh          # 开环阶梯加压，定位拐点并采集 profile
 │   ├── run_stream.sh        # AI 流式场景，含慢客户端对照
 │   └── run_single.sh        # 单场景压测
@@ -84,7 +86,8 @@ tools/benchmark
 - `benchmark`: 压测参数（预热时间、测试时长、超时时间）
 
 客户端通过 `--config config.yaml` 读取 `benchmark` 段，作为 `--warmup`、`--duration`、
-`--timeout` 的默认值，命令行显式传入的参数优先。矩阵列表记录 `run_all.sh` 覆盖的场景。
+`--timeout` 的默认值，命令行显式传入的参数优先。矩阵列表描述套件支持的场景；
+`run_matrix.sh` 和 `run_all.sh` 的矩阵由环境变量决定（见[全量压测](#全量压测)）。
 
 ## 代码生成
 
@@ -121,7 +124,20 @@ go run ./client \
 
 ```bash
 ./scripts/run_all.sh
+
+# 通过环境变量缩小同一矩阵
+FRAMEWORKS="dubbo-go grpc" SIZES="128 1024" CONCURRENCIES=100 WARMUP=5s DURATION=10s ./scripts/run_matrix.sh
 ```
+
+`run_matrix.sh` 执行基准测试报告的 unary 矩阵，每个报文大小和并发数下各框架轮流运行，CPU 绑定方式与 `run_ramp.sh` 相同。
+`FRAMEWORKS`、`SIZES`、`CONCURRENCIES`、`SERIALIZATION`、`COMPRESSION`、`WARMUP`（15s）和 `DURATION`（30s）用于缩小矩阵；
+服务端或客户端出错、客户端缺少结果文件或用例零成功时，该用例记为失败并记入日志，矩阵跑完后脚本以非零状态退出；
+只有部分调用失败或窗口被信号提前中断的用例打印警告，结果照常保留。
+额外参数传给每个用例的客户端，矩阵维度（框架、报文、并发、序列化、压缩、负载模式）须保持由上述变量决定，因为结果文件名由这些变量拼成。
+
+`run_all.sh` 现在直接调用 `run_matrix.sh`。与之前的循环相比：每个用例预热 15s、测量 30s（客户端默认为 10s 和 60s）；
+Linux 上服务端和客户端各绑定一半物理核；各框架在每个报文大小内轮流运行；端口 20000、20001 或 50051 被占用时脚本一开始就退出；
+某个用例失败后矩阵继续跑完。
 
 ## 负载模型
 
@@ -342,9 +358,35 @@ mvn clean package
 java -jar target/benchmark-dubbo-java.jar
 ```
 
+## CI
+
+`Benchmark` 工作流（`.github/workflows/benchmark.yml`）在 apache/dubbo-go 的 `main` 收到改动 Go 代码、`go.mod`、`go.sum`、本目录、
+工作流文件本身或 `.github/actions/setup-go` 的 push 时运行；fork 仓库中只在手动触发时运行。
+每个场景在两台 GitHub 托管的 `ubuntu-latest` runner 上各跑一次：unary 矩阵由 `scripts/run_matrix.sh` 执行（配置见[基准测试报告](#基准测试报告)），
+AI 流式场景由 `scripts/run_stream.sh` 对 Dubbo-Go 和 gRPC-Go 执行（200 / 800 / 2000 / 4000 条并发流，再让 50 条正常流与 0、200 条慢流并行）。
+`report` job 用 `go run ./tools/benchmark/report` 生成报告，表格与基准测试报告相同，每个框架占一行，写入运行摘要（run summary）。
+`benchmark-report` artifact 保存报告、`summary.json` 和原始结果 JSON，保留 90 天；各压测 job 的数据和日志保存在 `bench-*` artifact 中。
+手动运行可在 Actions 页面触发，或执行 `gh workflow run benchmark.yml --ref main -f streaming=false`（`streaming` 默认为 true）。
+同一分支的运行依次排队，GitHub 为每个分支只保留一个等待中的运行：等待期间新触发的运行会替换它。
+
+unary 用例零成功或缺少结果文件时，所在 job 失败，报告照常汇总各 job 已上传的结果。
+以下情况各自在运行上附带一条警告：部分调用或流失败、窗口被信号提前中断的用例，某个 job 缺少的用例，打开失败的慢流，以及早先运行测过而本次缺少的用例。
+
+`ubuntu-latest` 分到的机器 CPU 型号多样，CPU 对数字的影响大于多数代码改动。
+目前见到六种型号：AMD EPYC 7763、9V45、9V74，Intel Xeon Platinum 8573C、6973P-C、6975P-C。同一场景的两个 job 常常落在两种型号上。报告的处理方式如下：
+
+- 列出每个 job 的 CPU 型号，取两个 job 的平均，标记两个 job 相差超过 15% 的数值，并在两个 job 的 CPU 型号有差异时加以说明。
+- 每种 CPU 型号只与同型号的运行对比：在同一分支上最近 10 次本仓库 push 或手动触发、并上传了报告的运行中，
+  取含该型号干净 job（每次调用都成功、窗口完整）的最新一次，完整的运行（两个 unary job 齐全、所有用例的调用全部成功）优先。
+  每个找到对照的型号在 QPS 和 P99 旁各有一列 "Change vs <commit> on <型号>"，并有一条说明给出对照运行的 commit、日期和链接。
+  配置有变化的单元格、对照运行中有失败调用的单元格略去变化值。这 10 次运行都缺少的型号，报告予以注明并略去对应的列。
+  对照运行的报告格式有变化（`summary.json` 的 schema 版本更新）时，报告写明该运行及原因。
+- 早先的运行列取或下载失败时，报告略去对比并给出一条 notice，报告 job 照常成功。
+- 与同型号对照相比 QPS 下降或 P99 上升超过 20% 时，运行附带警告，状态仍为成功。
+
 ## 基准测试报告
 
-以下为 2026-12-15 在 GitHub 托管的 `ubuntu-latest` runner 上测得的快照，之后以自动报告为准。
+以下为 2026-12-15 在 GitHub 托管的 `ubuntu-latest` runner 上测得的快照，之后以自动报告为准（见 [CI](#ci)）。
 
 ### 测试环境
 
