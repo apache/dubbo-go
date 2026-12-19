@@ -55,7 +55,39 @@ import (
 const (
 	httpPrefix  string = "http://"
 	httpsPrefix string = "https://"
+
+	// clientMaxReadFrameSize is the largest HTTP/2 frame a Triple client
+	// accepts: 64 KiB, so that servers can send a 16 KiB message, with its
+	// envelope, in one DATA frame rather than splitting it at the 16 KiB
+	// default, while the client's per-connection read buffer, which grows to
+	// the largest frame received, stays small.
+	clientMaxReadFrameSize = 64 << 10
 )
+
+// newHTTP2Transport returns the HTTP/2 transport of a Triple client, over
+// TLS when cfg is set and cleartext otherwise. It configures keepalive
+// (ReadIdleTimeout/PingTimeout), TLS and the frame size; all other knobs keep
+// the http2.Transport defaults.
+func newHTTP2Transport(cfg *tls.Config, keepAliveInterval, keepAliveTimeout time.Duration) *http2.Transport {
+	if cfg != nil {
+		return &http2.Transport{
+			TLSClientConfig:  cfg,
+			ReadIdleTimeout:  keepAliveInterval,
+			PingTimeout:      keepAliveTimeout,
+			MaxReadFrameSize: clientMaxReadFrameSize,
+			DialTLSContext:   countedDialTLSContext,
+		}
+	}
+	return &http2.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			return countedDialContext(ctx, network, addr)
+		},
+		AllowHTTP:        true,
+		ReadIdleTimeout:  keepAliveInterval,
+		PingTimeout:      keepAliveTimeout,
+		MaxReadFrameSize: clientMaxReadFrameSize,
+	}
+}
 
 // clientManager owns the service-level Triple clients used by unary, streaming,
 // and health-check calls for a Reference.
@@ -244,25 +276,7 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		}
 		cliOpts = append(cliOpts, tri.WithTriple())
 	case constant.CallHTTP2:
-		// HTTP/2 transport only configures keepalive (ReadIdleTimeout/PingTimeout) and TLS;
-		// All other knobs keep the http2.Transport defaults.
-		if tlsFlag {
-			transport = &http2.Transport{
-				TLSClientConfig: cfg,
-				ReadIdleTimeout: keepAliveInterval,
-				PingTimeout:     keepAliveTimeout,
-				DialTLSContext:  countedDialTLSContext,
-			}
-		} else {
-			transport = &http2.Transport{
-				DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-					return countedDialContext(ctx, network, addr)
-				},
-				AllowHTTP:       true,
-				ReadIdleTimeout: keepAliveInterval,
-				PingTimeout:     keepAliveTimeout,
-			}
-		}
+		transport = newHTTP2Transport(cfg, keepAliveInterval, keepAliveTimeout)
 	case constant.CallHTTP3:
 		if !tlsFlag {
 			return nil, fmt.Errorf("TRIPLE http3 client must have TLS config, but TLS config is nil")

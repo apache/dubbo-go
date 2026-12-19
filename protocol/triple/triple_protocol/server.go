@@ -214,13 +214,14 @@ func (s *Server) run(callProtocol string, tlsConf *tls.Config, epoch uint32) err
 	}
 }
 
-// ServerHTTP2Config returns the HTTP/2 keepalive settings of a Triple server
-// configured with tripleConf, or an error if its keepalive durations cannot be
-// parsed. Like the client, the server pings a connection that has received
-// nothing for KeepAliveInterval and closes it when no reply arrives within
-// KeepAliveTimeout, which cancels the handlers of a consumer that has gone
-// away without closing its connection. Both the h2c handler and the TLS
-// server read these settings from http.Server.
+// ServerHTTP2Config returns the HTTP/2 keepalive and flow-control settings of
+// a Triple server configured with tripleConf, or an error if its keepalive
+// durations cannot be parsed. Like the client, the server pings a connection
+// that has received nothing for KeepAliveInterval and closes it when no reply
+// arrives within KeepAliveTimeout, which cancels the handlers of a consumer
+// that has gone away without closing its connection. The flow-control settings
+// widen the connection and stream receive windows. Both the cleartext and the
+// TLS servers read these settings from http.Server.
 func ServerHTTP2Config(tripleConf *global.TripleConfig) (*http.HTTP2Config, error) {
 	interval, timeout := constant.DefaultKeepAliveInterval, constant.DefaultKeepAliveTimeout
 	if tripleConf != nil {
@@ -243,8 +244,20 @@ func ServerHTTP2Config(tripleConf *global.TripleConfig) (*http.HTTP2Config, erro
 	if err != nil {
 		return nil, fmt.Errorf("invalid triple keep-alive-timeout %q: %w", timeout, err)
 	}
-	return &http.HTTP2Config{SendPingTimeout: sendPingTimeout, PingTimeout: pingTimeout}, nil
+	return &http.HTTP2Config{
+		SendPingTimeout: sendPingTimeout,
+		PingTimeout:     pingTimeout,
+		// net/http defaults both flow-control windows to 1 MiB, which a
+		// hundred concurrent 16 KiB requests already exhaust.
+		MaxReceiveBufferPerConnection: serverReceiveWindow,
+		MaxReceiveBufferPerStream:     serverReceiveWindow,
+	}, nil
 }
+
+// serverReceiveWindow is the HTTP/2 flow-control window of a Triple server,
+// for a connection and for each of its streams: the most request data a client
+// may send before the server reads it.
+const serverReceiveWindow = 4 << 20
 
 func (s *Server) startHttp2(tlsConf *tls.Config, epoch uint32) error {
 	http2Conf, err := ServerHTTP2Config(s.tripleConfig)

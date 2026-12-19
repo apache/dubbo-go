@@ -42,6 +42,9 @@ func TestServerHTTP2Config(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 10*time.Second, conf.SendPingTimeout)
 	require.Equal(t, 20*time.Second, conf.PingTimeout)
+	// The flow-control windows are larger than net/http's 1 MiB default.
+	require.Equal(t, 4<<20, conf.MaxReceiveBufferPerConnection)
+	require.Equal(t, 4<<20, conf.MaxReceiveBufferPerStream)
 
 	conf, err = ServerHTTP2Config(&global.TripleConfig{KeepAliveInterval: "3s", KeepAliveTimeout: "4s"})
 	require.NoError(t, err)
