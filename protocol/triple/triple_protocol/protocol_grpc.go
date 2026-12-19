@@ -57,6 +57,10 @@ const (
 	grpcHeaderMessage           = "Grpc-Message"
 	grpcHeaderDetails           = "Grpc-Status-Details-Bin"
 
+	// grpcTrailerStatusKey is the response header key that net/http sends as
+	// the Grpc-Status trailer.
+	grpcTrailerStatusKey = http.TrailerPrefix + grpcHeaderStatus
+
 	grpcFlagEnvelopeTrailer = 0b10000000
 
 	grpcTimeoutMaxHours = math.MaxInt64 / int64(time.Hour) // how many hours fit into a time.Duration?
@@ -205,8 +209,23 @@ func (g *grpcHandler) NewConn(
 	header := responseWriter.Header()
 	header[headerContentType] = []string{getHeaderCanonical(request.Header, headerContentType)}
 	header[grpcHeaderAcceptCompression] = []string{g.CompressionPools.CommaSeparatedNames()}
+	if request.ProtoMajor == 2 {
+		// Leave out the headers net/http adds by itself, which gRPC clients do
+		// not read: a Date, and a Content-Length for a response that is
+		// complete when the handler returns.
+		header[headerDate] = nil
+		header[headerContentLength] = nil
+	}
+	// A unary response has a single message, so announce its compression only
+	// once that message turns out to be compressed. Streams may compress a
+	// later message after the headers are sent, so they announce it upfront.
+	var encodingHeader http.Header
 	if responseCompression != compressionIdentity {
-		header[grpcHeaderCompression] = []string{responseCompression}
+		if g.Spec.StreamType&StreamTypeServer == 0 {
+			encodingHeader = header
+		} else {
+			header[grpcHeaderCompression] = []string{responseCompression}
+		}
 	}
 
 	// content-type -> codecName -> codec
@@ -237,6 +256,9 @@ func (g *grpcHandler) NewConn(
 				compressMinBytes: g.CompressMinBytes,
 				bufferPool:       g.BufferPool,
 				sendMaxBytes:     g.SendMaxBytes,
+				encodingHeader:   encodingHeader,
+				encodingKey:      grpcHeaderCompression,
+				encodingName:     responseCompression,
 			},
 		},
 		responseWriter:  responseWriter,
@@ -359,7 +381,9 @@ func (g *grpcClient) NewConn(
 	call.SetValidateResponse(conn.validateResponse)
 	conn.readTrailers = func(_ *grpcUnmarshaler, call unaryClientCall) http.Header {
 		// To access HTTP trailers, we need to read the body to EOF.
-		_ = discard(call)
+		if !conn.readToEOF {
+			_ = discard(call)
+		}
 		return call.ResponseTrailer()
 	}
 	return wrapClientConnWithCodedErrors(conn)
@@ -378,7 +402,10 @@ type grpcClientConn struct {
 	unmarshaler      grpcUnmarshaler
 	responseHeader   http.Header
 	responseTrailer  http.Header
-	readTrailers     func(*grpcUnmarshaler, unaryClientCall) http.Header
+	// readToEOF records that receiving stopped at the end of the response
+	// body, which leaves nothing to discard before reading the trailers.
+	readToEOF    bool
+	readTrailers func(*grpcUnmarshaler, unaryClientCall) http.Header
 }
 
 func (cc *grpcClientConn) Spec() Spec {
@@ -427,6 +454,7 @@ func (cc *grpcClientConn) Receive(msg any) error {
 		return err
 	}
 	// See if the server sent an explicit error in the HTTP or gRPC-Web trailers.
+	cc.readToEOF = err.err == io.EOF
 	mergeHeaders(
 		cc.responseTrailer,
 		cc.readTrailers(&cc.unmarshaler, cc.call),
@@ -544,7 +572,7 @@ func (cc *grpcClientConn) CloseResponse() error {
 	if err != nil {
 		return err
 	}
-	if trailer := cc.call.ResponseTrailer(); len(trailer) > 0 {
+	if trailer := cc.call.ResponseTrailer(); len(trailer) > 0 && !equalHeaders(cc.responseTrailer, trailer) {
 		cc.responseTrailer = trailer.Clone()
 	}
 	return nil
@@ -663,11 +691,26 @@ func (hc *grpcHandlerConn) Send(msg any) error {
 	if hc.sendTimeout > 0 {
 		return hc.sendWithin(msg)
 	}
-	defer flushResponseWriter(hc.responseWriter)
+	if msg == nil || !hc.sendsOnHandlerReturn() {
+		// The flush sends the headers, so they must announce the compression.
+		hc.marshaler.announceEncoding()
+		defer flushResponseWriter(hc.responseWriter)
+	}
 	if err := hc.writeMessage(msg); err != nil {
 		return err
 	}
 	return nil // must be a literal nil: nil *Error is a non-nil error
+}
+
+// sendsOnHandlerReturn reports whether Send and Close skip their explicit
+// flushes: for the single response message of a unary or client streaming
+// call over HTTP/2. What is not flushed otherwise, such as by SendHeader, a
+// send timeout, or a write larger than net/http's buffer, net/http sends
+// together with the trailers when the handler returns. Over HTTP/1.1 an
+// unflushed response loses its trailers, and HTTP/3 is left as it was, so both
+// flush as before.
+func (hc *grpcHandlerConn) sendsOnHandlerReturn() bool {
+	return hc.spec.StreamType&StreamTypeServer == 0 && hc.request.ProtoMajor == 2 && !hc.web
 }
 
 func (hc *grpcHandlerConn) writeMessage(msg any) *Error {
@@ -682,6 +725,7 @@ func (hc *grpcHandlerConn) writeMessage(msg any) *Error {
 // deadline passes, the HTTP/2 servers unblock the write and reset the stream;
 // over HTTP/3 the stream is reset here.
 func (hc *grpcHandlerConn) sendWithin(msg any) error {
+	hc.marshaler.announceEncoding()
 	controller := http.NewResponseController(hc.responseWriter)
 	deadline := time.Now().Add(hc.sendTimeout)
 	if err := controller.SetWriteDeadline(deadline); err != nil {
@@ -760,10 +804,17 @@ func (hc *grpcHandlerConn) Close(err error) (retErr error) {
 			retErr = closeErr
 		}
 	}()
-	defer flushResponseWriter(hc.responseWriter)
+	if !hc.sendsOnHandlerReturn() {
+		defer flushResponseWriter(hc.responseWriter)
+	}
 	// If we haven't written the headers yet, do so.
 	if !hc.wroteToBody {
 		mergeHeaders(hc.responseWriter.Header(), hc.responseHeader)
+	}
+	if err == nil && hc.wroteToBody && !hc.web && len(hc.responseTrailer) == 0 {
+		// The common successful response: its only trailer is the OK status.
+		hc.responseWriter.Header()[grpcTrailerStatusKey] = []string{"0"}
+		return nil
 	}
 	// gRPC always sends the error's code, message, details, and metadata as
 	// trailing metadata. The Triple protocol doesn't do this, so we don't want
@@ -933,6 +984,11 @@ func grpcValidateResponse(
 	}
 	// When there's no body, gRPC and gRPC-Web servers may send error information
 	// in the HTTP headers.
+	if getHeaderCanonical(response.Header, grpcHeaderStatus) == "" {
+		// Not a trailers-only response, so the headers hold no error.
+		mergeHeaders(header, response.Header)
+		return nil
+	}
 	if err := grpcErrorFromTrailer(
 		bufferPool,
 		protobuf,
@@ -1070,8 +1126,10 @@ func grpcContentTypeFromCodecName(name string) string {
 
 func grpcErrorToTrailer(bufferPool *bufferPool, trailer http.Header, protobuf Codec, err error) {
 	if err == nil {
-		setHeaderCanonical(trailer, grpcHeaderStatus, "0") // zero is the gRPC OK status
-		setHeaderCanonical(trailer, grpcHeaderMessage, "")
+		// zero is the gRPC OK status, which needs no message; drop one that
+		// forwarded trailers may carry
+		setHeaderCanonical(trailer, grpcHeaderStatus, "0")
+		delete(trailer, grpcHeaderMessage)
 		return
 	}
 	status := grpcStatusFromError(err)

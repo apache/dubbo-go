@@ -102,10 +102,11 @@ func newDualTransport(
 	keepAliveTimeout time.Duration,
 ) (http.RoundTripper, error) {
 	http2Transport := &http2.Transport{
-		TLSClientConfig: tlsConfig,
-		ReadIdleTimeout: keepAliveInterval,
-		PingTimeout:     keepAliveTimeout,
-		DialTLSContext:  dialHTTP2TLS,
+		TLSClientConfig:  tlsConfig,
+		ReadIdleTimeout:  keepAliveInterval,
+		PingTimeout:      keepAliveTimeout,
+		MaxReadFrameSize: clientMaxReadFrameSize,
+		DialTLSContext:   dialHTTP2TLS,
 	}
 
 	quicConfig, err := http3config.NewQUICConfig(http3Config, &quic.Config{

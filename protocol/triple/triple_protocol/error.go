@@ -232,9 +232,28 @@ func errorf(c Code, template string, args ...any) *Error {
 
 // asError uses errors.As to unwrap any error and look for a triple *Error.
 func asError(err error) (*Error, bool) {
+	if tripleErr, ok := err.(*Error); ok {
+		return tripleErr, true
+	}
+	if !canUnwrap(err) {
+		// errors.As would find nothing, so skip its allocation.
+		return nil, false
+	}
 	var tripleErr *Error
 	ok := errors.As(err, &tripleErr)
 	return tripleErr, ok
+}
+
+// canUnwrap reports whether errors.As could find a target other than err
+// itself. It does not check for an Is method, so it does not apply to
+// errors.Is.
+func canUnwrap(err error) bool {
+	switch err.(type) {
+	case interface{ Unwrap() error }, interface{ Unwrap() []error }, interface{ As(any) bool }:
+		return true
+	default:
+		return false
+	}
 }
 
 // wrapIfUncoded ensures that all errors are wrapped. It leaves already-wrapped
@@ -341,10 +360,15 @@ func wrapIfRSTError(err error) error {
 	if _, ok := asError(err); ok {
 		return err
 	}
-	if urlErr := new(url.Error); errors.As(err, &urlErr) {
+	if urlErr, ok := err.(*url.Error); ok {
 		// If we get an RST_STREAM error from http.Client.Do, it's wrapped in a
 		// *url.Error.
 		err = urlErr.Unwrap()
+	} else if canUnwrap(err) {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Unwrap()
+		}
 	}
 	msg := err.Error()
 	if !strings.HasPrefix(msg, streamErrPrefix) {

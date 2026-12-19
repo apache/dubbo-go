@@ -188,3 +188,83 @@ func TestEnvelopeReadErrorAfterContextEnds(t *testing.T) {
 		})
 	}
 }
+
+func TestEnvelopeWriteCoalescesOnlySmallMessages(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		size   int
+		writes []int
+	}{
+		{size: 16 << 10, writes: []int{envelopePrefixSize + 16<<10}},
+		{size: maxCoalescedMessage, writes: []int{envelopePrefixSize + maxCoalescedMessage}},
+		{size: maxCoalescedMessage + 1, writes: []int{envelopePrefixSize, maxCoalescedMessage + 1}},
+	} {
+		var out bytes.Buffer
+		counter := &writeCounter{inner: &out}
+		writer := &envelopeWriter{writer: counter, bufferPool: newBufferPool()}
+		message := bytes.Repeat([]byte{'m'}, tc.size)
+		assert.Nil(t, writer.Write(&envelope{Data: bytes.NewBuffer(message)}))
+		assert.Equal(t, counter.sizes, tc.writes)
+		assert.Equal(t, int(binary.BigEndian.Uint32(out.Bytes()[1:envelopePrefixSize])), tc.size)
+		assert.Equal(t, out.Bytes()[envelopePrefixSize:], message)
+	}
+}
+
+// appendFunc is a marshalAppender made of a function.
+type appendFunc func(dst []byte, message any) ([]byte, error)
+
+func (f appendFunc) MarshalAppend(dst []byte, message any) ([]byte, error) { return f(dst, message) }
+
+func TestMarshalToPoolRejectsLostHeadroom(t *testing.T) {
+	t.Parallel()
+	pool := newBufferPool()
+	keeps := appendFunc(func(dst []byte, _ any) ([]byte, error) { return append(dst, "msg"...), nil })
+	buffer, err := marshalToPool(pool, keeps, nil, envelopePrefixSize)
+	assert.Nil(t, err)
+	assert.Equal(t, buffer.Bytes(), append(make([]byte, envelopePrefixSize), "msg"...))
+
+	for name, appender := range map[string]appendFunc{
+		"ignores dst": func([]byte, any) ([]byte, error) { return []byte("a whole message"), nil },
+		"too short":   func([]byte, any) ([]byte, error) { return []byte{}, nil },
+	} {
+		_, err := marshalToPool(pool, appender, nil, envelopePrefixSize)
+		assert.NotNil(t, err, assert.Sprintf("%s", name))
+		assert.Equal(t, err.Code(), CodeInternal, assert.Sprintf("%s", name))
+	}
+}
+
+// partialWriter writes at most limit bytes of each Write, then returns err.
+type partialWriter struct {
+	limit int
+	err   error
+}
+
+func (w *partialWriter) Write(p []byte) (int, error) {
+	if len(p) > w.limit {
+		return w.limit, w.err
+	}
+	return len(p), nil
+}
+
+func TestEnvelopeWriteReportsPartialWrites(t *testing.T) {
+	t.Parallel()
+	message := bytes.Repeat([]byte{'m'}, 64)
+	for _, tc := range []struct {
+		name  string
+		limit int
+		err   error
+		want  string
+	}{
+		{name: "short write without an error", limit: envelopePrefixSize + 63, want: "write message: short write"},
+		{name: "message write fails", limit: envelopePrefixSize + 10, err: io.ErrClosedPipe, want: "write message: io: read/write on closed pipe"},
+		{name: "prefix write fails", limit: 0, err: io.ErrClosedPipe, want: "write envelope: io: read/write on closed pipe"},
+		{name: "prefix cut short", limit: 2, err: io.ErrClosedPipe, want: "write envelope: io: read/write on closed pipe"},
+	} {
+		writer := &envelopeWriter{writer: &partialWriter{limit: tc.limit, err: tc.err}, bufferPool: newBufferPool()}
+		err := writer.Write(&envelope{Data: bytes.NewBuffer(message)})
+		if assert.NotNil(t, err, assert.Sprintf("%s", tc.name)) {
+			assert.Equal(t, err.Code(), CodeUnknown, assert.Sprintf("%s", tc.name))
+			assert.Equal(t, err.Message(), tc.want, assert.Sprintf("%s", tc.name))
+		}
+	}
+}

@@ -39,9 +39,11 @@ const (
 )
 
 const (
-	headerContentType = "Content-Type"
-	headerUserAgent   = "User-Agent"
-	headerTrailer     = "Trailer"
+	headerContentType   = "Content-Type"
+	headerContentLength = "Content-Length"
+	headerDate          = "Date"
+	headerUserAgent     = "User-Agent"
+	headerTrailer       = "Trailer"
 
 	discardLimit = 1024 * 1024 * 4 // 4MiB
 )

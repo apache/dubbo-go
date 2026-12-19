@@ -19,6 +19,7 @@ package triple
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -30,6 +31,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"golang.org/x/net/http2"
 
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -493,6 +496,17 @@ func TestDualTransport_Structure(t *testing.T) {
 	assert.NotNil(t, dt.http2Transport)
 	assert.NotNil(t, dt.http3Transport)
 	assert.NotNil(t, dt.altSvcCache)
+	raw, ok := dt.rawHTTP2Transport.(*http2.Transport)
+	require.True(t, ok)
+	assert.Equal(t, uint32(clientMaxReadFrameSize), raw.MaxReadFrameSize)
+}
+
+func TestHTTP2TransportFrameSize(t *testing.T) {
+	for name, cfg := range map[string]*tls.Config{"cleartext": nil, "tls": {MinVersion: tls.VersionTLS12}} {
+		transport := newHTTP2Transport(cfg, 30*time.Second, 5*time.Second)
+		assert.Equal(t, uint32(clientMaxReadFrameSize), transport.MaxReadFrameSize, name)
+		assert.Equal(t, cfg == nil, transport.AllowHTTP, name)
+	}
 }
 
 func TestDualTransport_HTTP3ConfigOverridesKeepAliveDefaults(t *testing.T) {
