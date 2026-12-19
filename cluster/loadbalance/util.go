@@ -22,6 +22,7 @@ import (
 )
 
 import (
+	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 )
@@ -36,8 +37,11 @@ func GetWeight(invoker base.Invoker, invocation base.Invocation) int64 {
 // now once and pass it here to avoid repeated time.Now() calls and to keep the
 // warmup calculation consistent within a single selection.
 func GetWeightAt(invoker base.Invoker, invocation base.Invocation, now int64) int64 {
-	url := invoker.GetURL()
+	return GetWeightForURLAt(invoker.GetURL(), invocation, now)
+}
 
+// GetWeightForURLAt calculates weight from the same URL snapshot used for selection.
+func GetWeightForURLAt(url *common.URL, invocation base.Invocation, now int64) int64 {
 	//  Method‑level or registry‑level weight taken from URL parameters — highest priority.
 	var weight = url.GetMethodParamInt64(
 		invocation.MethodName(), constant.WeightKey, -1)

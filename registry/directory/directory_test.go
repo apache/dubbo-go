@@ -36,6 +36,8 @@ import (
 
 import (
 	"dubbo.apache.org/dubbo-go/v3/cluster/cluster"
+	_ "dubbo.apache.org/dubbo-go/v3/cluster/cluster/failover"
+	dirbase "dubbo.apache.org/dubbo-go/v3/cluster/directory/base"
 	_ "dubbo.apache.org/dubbo-go/v3/cluster/router/tag"
 	"dubbo.apache.org/dubbo-go/v3/common"
 	common_cfg "dubbo.apache.org/dubbo-go/v3/common/config"
@@ -67,7 +69,8 @@ func TestSubscribe_InvalidUrl(t *testing.T) {
 }
 
 func TestUnexpectedCachedInvokerTypeDoesNotPanic(t *testing.T) {
-	registryDirectory, _ := normalRegistryDir()
+	registryDirectory := newRegistryDirectoryForConcurrencyTest(t)
+	t.Cleanup(registryDirectory.Destroy)
 	const key = "unexpected-invoker-type"
 
 	t.Run("grouping", func(t *testing.T) {
@@ -217,6 +220,321 @@ func Test_Destroy(t *testing.T) {
 	assert.Empty(t, registryDirectory.snapshotCacheInvokers())
 	assert.Zero(t, registry.CountSyncMapEntries(registryDirectory.cacheInvokersMap))
 	assert.False(t, registryDirectory.IsAvailable())
+}
+
+func TestRegistryDirectoryRemovesRPCStatus(t *testing.T) {
+	dir := newRegistryDirectoryForConcurrencyTest(t)
+	dir.GetURL().SubURL.SetParam(constant.ClusterKey, constant.DefaultCluster)
+	t.Cleanup(func() {
+		if !dir.IsDestroyed() {
+			dir.Destroy()
+		}
+		protocolbase.CleanAllStatus()
+	})
+
+	const method = "test"
+	type invokerStatus struct {
+		url     *common.URL
+		service *protocolbase.RPCStatus
+		method  *protocolbase.RPCStatus
+	}
+	cacheInvoker := func(rawURL string) invokerStatus {
+		t.Helper()
+		url := mustURL(t, rawURL)
+		dir.storeCachedInvoker(url.GetCacheInvokerMapKey(), protocolbase.NewBaseInvoker(url))
+		protocolbase.BeginCount(url, method)
+		protocolbase.EndCount(url, method, 100, true)
+		serviceStatus := protocolbase.GetURLStatus(url)
+		methodStatus := protocolbase.GetMethodStatus(url, method)
+		require.Equal(t, int32(1), serviceStatus.GetTotal())
+		require.Equal(t, int32(1), methodStatus.GetTotal())
+		return invokerStatus{url: url, service: serviceStatus, method: methodStatus}
+	}
+	closing := cacheInvoker("dubbo://127.0.0.1:20000/RPCStatusService?group=g1")
+	remaining := []invokerStatus{
+		cacheInvoker("dubbo://127.0.0.1:20001/RPCStatusService?group=g1"),
+		cacheInvoker("dubbo://127.0.0.1:20002/RPCStatusService?group=g1"),
+		cacheInvoker("dubbo://127.0.0.1:20003/RPCStatusService?group=g2"),
+	}
+	dir.setNewInvokers()
+
+	assertStatusCleared := func(previous invokerStatus) {
+		t.Helper()
+		serviceStatus := protocolbase.GetURLStatus(previous.url)
+		methodStatus := protocolbase.GetMethodStatus(previous.url, method)
+		assert.NotSame(t, previous.service, serviceStatus, previous.url.Location)
+		assert.NotSame(t, previous.method, methodStatus, previous.url.Location)
+		assert.Equal(t, &protocolbase.RPCStatus{}, serviceStatus, previous.url.Location)
+		assert.Equal(t, &protocolbase.RPCStatus{}, methodStatus, previous.url.Location)
+	}
+	require.True(t, dir.RemoveClosingInstance(closing.url.GetCacheInvokerMapKey()))
+	assertStatusCleared(closing)
+	require.Len(t, dir.snapshotCacheInvokers(), 2)
+	for _, status := range remaining {
+		assert.Same(t, status.service, protocolbase.GetURLStatus(status.url), status.url.Location)
+		assert.Same(t, status.method, protocolbase.GetMethodStatus(status.url, method), status.url.Location)
+	}
+	dir.Destroy()
+	for _, status := range remaining {
+		assertStatusCleared(status)
+	}
+}
+
+func TestRegistryDirectoryPreservesSharedRPCStatus(t *testing.T) {
+	first, _ := normalRegistryDir(true)
+	second, _ := normalRegistryDir(true)
+	t.Cleanup(func() {
+		first.Destroy()
+		if !second.IsDestroyed() {
+			second.Destroy()
+		}
+		protocolbase.CleanAllStatus()
+	})
+
+	makeEvent := func(timestamp string) *registry.ServiceEvent {
+		return &registry.ServiceEvent{
+			Action:  remoting.EventTypeAdd,
+			Service: mustURL(t, "dubbo://127.0.0.1:20000/SharedRPCStatusService?timestamp="+timestamp),
+		}
+	}
+	first.Notify(makeEvent("1000"))
+	second.Notify(makeEvent("1000"))
+	require.Len(t, first.snapshotCacheInvokers(), 1)
+	require.Len(t, second.snapshotCacheInvokers(), 1)
+	url := first.snapshotCacheInvokers()[0].GetURL()
+	require.Equal(t, url.Key(), second.snapshotCacheInvokers()[0].GetURL().Key())
+	const method = "test"
+	call := protocolbase.BeginStatusCall(url, method)
+	service := protocolbase.GetURLStatus(url)
+	status := protocolbase.GetMethodStatus(url, method)
+	require.Equal(t, int32(1), status.GetActive())
+
+	second.Destroy()
+	assert.Same(t, service, protocolbase.GetURLStatus(url))
+	assert.Same(t, status, protocolbase.GetMethodStatus(url, method))
+
+	first.NotifyAll([]*registry.ServiceEvent{makeEvent("2000")}, func() {})
+	require.Len(t, first.snapshotCacheInvokers(), 1)
+	replacement := first.snapshotCacheInvokers()[0].GetURL()
+	require.NotEqual(t, url.GetCacheInvokerMapKey(), replacement.GetCacheInvokerMapKey())
+	require.Equal(t, url.Key(), replacement.Key())
+	assert.Same(t, service, protocolbase.GetURLStatus(replacement))
+	assert.Same(t, status, protocolbase.GetMethodStatus(replacement, method))
+	assert.Equal(t, int32(1), protocolbase.GetMethodActive(replacement, method))
+
+	require.True(t, first.RemoveClosingInstance(replacement.GetCacheInvokerMapKey()))
+	call.End(100, true)
+	assert.Equal(t, &protocolbase.RPCStatus{}, protocolbase.GetURLStatus(replacement))
+	assert.Equal(t, &protocolbase.RPCStatus{}, protocolbase.GetMethodStatus(replacement, method))
+}
+
+func BenchmarkStoreCachedInvoker(b *testing.B) {
+	dirURL, err := common.NewURL("registry://127.0.0.1:2181/com.ikurento.user.UserProvider")
+	if err != nil {
+		b.Fatal(err)
+	}
+	subURL, err := common.NewURL("dubbo://127.0.0.1:20000/BenchRPCStatusService")
+	if err != nil {
+		b.Fatal(err)
+	}
+	dirURL.SubURL = subURL
+	dir := &RegistryDirectory{
+		Directory:        dirbase.NewDirectory(dirURL),
+		cacheInvokersMap: &sync.Map{},
+		statusReleases:   make(map[string]func()),
+	}
+	ivk := protocolbase.NewBaseInvoker(subURL)
+	key := subURL.GetCacheInvokerMapKey()
+	defer protocolbase.CleanAllStatus()
+
+	for b.Loop() {
+		dir.storeCachedInvoker(key, ivk)
+	}
+}
+
+func BenchmarkBatchStoreCachedInvoker100(b *testing.B) {
+	dirURL, err := common.NewURL("registry://127.0.0.1:2181/com.ikurento.user.UserProvider")
+	if err != nil {
+		b.Fatal(err)
+	}
+	const batchSize = 100
+	urls := make([]*common.URL, batchSize)
+	invokers := make([]protocolbase.Invoker, batchSize)
+	keys := make([]string, batchSize)
+	for i := range batchSize {
+		u, err := common.NewURL("dubbo://127.0.0.1:" + strconv.Itoa(20000+i) + "/BenchBatchRPCStatusService")
+		if err != nil {
+			b.Fatal(err)
+		}
+		urls[i] = u
+		invokers[i] = protocolbase.NewBaseInvoker(u)
+		keys[i] = u.GetCacheInvokerMapKey()
+	}
+	dirURL.SubURL = urls[0]
+	dir := &RegistryDirectory{
+		Directory:        dirbase.NewDirectory(dirURL),
+		cacheInvokersMap: &sync.Map{},
+		statusReleases:   make(map[string]func(), batchSize),
+	}
+	defer protocolbase.CleanAllStatus()
+
+	for b.Loop() {
+		for i := range batchSize {
+			dir.storeCachedInvoker(keys[i], invokers[i])
+		}
+	}
+}
+
+type slowReferProtocol struct {
+	protocolbase.BaseProtocol
+	started   chan struct{}
+	resume    chan struct{}
+	destroyed chan struct{}
+}
+
+type trackingDestroyInvoker struct {
+	*protocolbase.BaseInvoker
+	destroyed chan struct{}
+}
+
+func (ivk *trackingDestroyInvoker) Destroy() {
+	ivk.BaseInvoker.Destroy()
+	close(ivk.destroyed)
+}
+
+func (p *slowReferProtocol) Refer(url *common.URL) protocolbase.Invoker {
+	if url.Port != "20099" {
+		return protocolbase.NewBaseInvoker(url)
+	}
+	close(p.started)
+	<-p.resume
+	return &trackingDestroyInvoker{
+		BaseInvoker: protocolbase.NewBaseInvoker(url),
+		destroyed:   p.destroyed,
+	}
+}
+
+func TestRegistryDirectorySlowReferDoesNotBlockDestroy(t *testing.T) {
+	for _, mode := range []string{"Notify", "NotifyAll"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := newRegistryDirectoryForConcurrencyTest(t)
+			p := &slowReferProtocol{
+				started:   make(chan struct{}),
+				resume:    make(chan struct{}),
+				destroyed: make(chan struct{}),
+			}
+			extension.SetProtocol(protocolwrapper.FILTER, func() protocolbase.Protocol { return p })
+			resume := sync.OnceFunc(func() { close(p.resume) })
+			var wg sync.WaitGroup
+			t.Cleanup(func() {
+				resume()
+				wg.Wait()
+				if !dir.IsDestroyed() {
+					dir.Destroy()
+				}
+				extension.SetProtocol(protocolwrapper.FILTER, protocolwrapper.NewMockProtocolFilter)
+			})
+			event := &registry.ServiceEvent{
+				Action:  remoting.EventTypeAdd,
+				Service: mustURL(t, "dubbo://127.0.0.1:20099/SlowReferService"),
+			}
+			wg.Go(func() {
+				if mode == "NotifyAll" {
+					dir.NotifyAll([]*registry.ServiceEvent{event}, func() {})
+				} else {
+					dir.Notify(event)
+				}
+			})
+			select {
+			case <-p.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("slow Refer did not start")
+			}
+			done := make(chan struct{})
+			wg.Go(func() {
+				dir.Destroy()
+				close(done)
+			})
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Destroy blocked on slow Refer")
+			}
+			resume()
+			wg.Wait()
+			select {
+			case <-p.destroyed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("late invoker was not destroyed")
+			}
+			assert.Empty(t, dir.statusReleases)
+			assert.Zero(t, registry.CountSyncMapEntries(dir.cacheInvokersMap))
+			assert.Empty(t, dir.snapshotCacheInvokers())
+			assert.Empty(t, dir.RouterChain().Route(dir.consumerURL, &invocation.RPCInvocation{}))
+		})
+	}
+}
+
+func TestRegistryDirectoryDestroyDuringSnapshot(t *testing.T) {
+	dir := newRegistryDirectoryForConcurrencyTest(t)
+	url := mustURL(t, "dubbo://127.0.0.1:20098/SnapshotService")
+	candidate := protocolmock.NewMockInvoker(gomock.NewController(t))
+	candidate.EXPECT().GetURL().Return(url)
+	candidate.EXPECT().Destroy().Times(1)
+	require.Nil(t, dir.storeCachedInvoker(url.GetCacheInvokerMapKey(), candidate))
+
+	// Stop grouping after the cache store but before the snapshot is published.
+	grouping := make(chan struct{})
+	resume := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		unblock()
+		wg.Wait()
+		if !dir.IsDestroyed() {
+			dir.Destroy()
+		}
+	})
+	candidate.EXPECT().GetURL().DoAndReturn(func() *common.URL {
+		close(grouping)
+		<-resume
+		return url
+	})
+	candidate.EXPECT().GetURL().Return(url).AnyTimes()
+	wg.Go(func() { dir.refreshInvokers(nil) })
+	select {
+	case <-grouping:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot preparation did not start")
+	}
+	wg.Go(dir.Destroy)
+	require.Eventually(t, dir.IsDestroyed, 5*time.Second, time.Millisecond)
+	unblock()
+	wg.Wait()
+	assert.Empty(t, dir.statusReleases)
+	assert.Zero(t, registry.CountSyncMapEntries(dir.cacheInvokersMap))
+	assert.Empty(t, dir.snapshotCacheInvokers())
+	assert.Empty(t, dir.RouterChain().Route(dir.consumerURL, &invocation.RPCInvocation{}))
+}
+
+func TestRegistryDirectoryRejectsNilURL(t *testing.T) {
+	dir := newRegistryDirectoryForConcurrencyTest(t)
+	t.Cleanup(dir.Destroy)
+	url := mustURL(t, "dubbo://127.0.0.1:20099/NilURLService")
+	key := url.GetCacheInvokerMapKey()
+	old := protocolbase.NewBaseInvoker(url)
+	require.Nil(t, dir.storeCachedInvoker(key, old))
+	dir.setNewInvokers()
+	status := protocolbase.GetURLStatus(url)
+	invalid := protocolmock.NewMockInvoker(gomock.NewController(t))
+	invalid.EXPECT().GetURL().Return(nil)
+	invalid.EXPECT().Destroy()
+	retired := dir.storeCachedInvoker(key, invalid)
+	require.Same(t, invalid, retired)
+	retired.Destroy()
+	dir.setNewInvokers()
+	assert.Same(t, status, protocolbase.GetURLStatus(url))
+	assert.Same(t, old, dir.snapshotCacheInvokers()[0])
 }
 
 func Test_List(t *testing.T) {
