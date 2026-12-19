@@ -34,6 +34,8 @@ import (
 
 import (
 	"github.com/google/go-cmp/cmp"
+
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 import (
@@ -125,6 +127,67 @@ func TestGRPCHandlerSender(t *testing.T) {
 		t.Parallel()
 		testGRPCHandlerConnMetadata(t, newConn(false))
 	})
+}
+
+type flushCountingResponseWriter struct {
+	*httptest.ResponseRecorder
+	flushes int
+}
+
+func (w *flushCountingResponseWriter) Flush() {
+	w.flushes++
+	w.ResponseRecorder.Flush()
+}
+
+func newFlushTestGRPCHandlerConn(responseWriter http.ResponseWriter, protoMajor int) *grpcHandlerConn {
+	protobufCodec := &protoBinaryCodec{}
+	bufferPool := newBufferPool()
+	request := httptest.NewRequest(http.MethodPost, "https://demo.example.com", nil)
+	request.ProtoMajor = protoMajor
+	return &grpcHandlerConn{
+		spec:       Spec{StreamType: StreamTypeUnary},
+		bufferPool: bufferPool,
+		protobuf:   protobufCodec,
+		marshaler: grpcMarshaler{
+			envelopeWriter: envelopeWriter{
+				writer:     responseWriter,
+				codec:      protobufCodec,
+				bufferPool: bufferPool,
+			},
+		},
+		responseWriter:  responseWriter,
+		responseHeader:  make(http.Header),
+		responseTrailer: make(http.Header),
+		request:         request,
+		unmarshaler: grpcUnmarshaler{
+			envelopeReader: envelopeReader{
+				reader:     request.Body,
+				codec:      protobufCodec,
+				bufferPool: bufferPool,
+			},
+		},
+	}
+}
+
+func TestGRPCHandlerConnUnaryFlushesOnClose(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name       string
+		protoMajor int
+		flushes    int
+	}{
+		{name: "http1", protoMajor: 1, flushes: 1},
+		{name: "http2", protoMajor: 2, flushes: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			responseWriter := &flushCountingResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+			conn := newFlushTestGRPCHandlerConn(responseWriter, test.protoMajor)
+			assert.Nil(t, conn.Send(&emptypb.Empty{}))
+			assert.Equal(t, responseWriter.flushes, 0)
+			assert.Nil(t, conn.Close(nil))
+			assert.Equal(t, responseWriter.flushes, test.flushes)
+		})
+	}
 }
 
 func TestIsReservedHeaderCanonicalizesInput(t *testing.T) {

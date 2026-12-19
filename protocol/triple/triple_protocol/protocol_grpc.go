@@ -663,9 +663,14 @@ func (hc *grpcHandlerConn) Send(msg any) error {
 	if hc.sendTimeout > 0 {
 		return hc.sendWithin(msg)
 	}
-	defer flushResponseWriter(hc.responseWriter)
 	if err := hc.writeMessage(msg); err != nil {
 		return err
+	}
+	// Unary handlers close the connection immediately after Send, and net/http
+	// flushes the response when ServeHTTP returns. Streaming handlers still
+	// flush each message so the peer can observe it before the next operation.
+	if hc.spec.StreamType != StreamTypeUnary {
+		flushResponseWriter(hc.responseWriter)
 	}
 	return nil // must be a literal nil: nil *Error is a non-nil error
 }
@@ -760,7 +765,13 @@ func (hc *grpcHandlerConn) Close(err error) (retErr error) {
 			retErr = closeErr
 		}
 	}()
-	defer flushResponseWriter(hc.responseWriter)
+	// The HTTP/2 server finalizes a successful response in net/http after
+	// ServeHTTP returns. Unary calls with a body can use that final flush,
+	// avoiding an empty second HTTP/2 write after trailers are staged. Keep the
+	// explicit flush for streaming, trailers-only errors, HTTP/1.1, and HTTP/3.
+	if hc.spec.StreamType != StreamTypeUnary || hc.request.ProtoMajor != 2 || !hc.wroteToBody {
+		defer flushResponseWriter(hc.responseWriter)
+	}
 	// If we haven't written the headers yet, do so.
 	if !hc.wroteToBody {
 		mergeHeaders(hc.responseWriter.Header(), hc.responseHeader)
