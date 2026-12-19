@@ -297,6 +297,9 @@ func (s *Server) startHttp2(tlsConf *tls.Config, epoch uint32) error {
 	if s.stopCount.Load() != epoch {
 		return nil
 	}
+	if tlsConf == nil {
+		ln = &h2cBufferedListener{Listener: ln}
+	}
 	ln = transportstat.Listener(ln, &transportstat.ProviderConnections)
 
 	logger.Debugf("[Triple][Server] triple HTTP/2 Server starting on %v", s.addr)
