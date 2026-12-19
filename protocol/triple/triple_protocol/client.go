@@ -211,6 +211,9 @@ func (c *Client) CallBidiStream(ctx context.Context, method string) (*BidiStream
 }
 
 func (c *Client) newConn(ctx context.Context, streamType StreamType, method string) (StreamingClientConn, error) {
+	if _, ok := c.config.Protocol.(*protocolTriple); ok && streamType != StreamTypeUnary {
+		return nil, errorf(CodeUnimplemented, "WithTriple supports only unary RPCs (use the default gRPC wire protocol for streaming)")
+	}
 	serviceLevelSpec := c.config.newSpec(streamType)
 	methodLevelSpec, buildErr := buildMethodLevelReqSpec(&serviceLevelSpec, method)
 	if buildErr != nil {
