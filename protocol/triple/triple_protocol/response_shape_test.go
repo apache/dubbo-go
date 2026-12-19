@@ -48,6 +48,8 @@ const (
 	shapeFailProcedure         = "/shape.v1.ShapeService/Fail"
 	shapeServerStreamProcedure = "/shape.v1.ShapeService/CountUp"
 	shapeStaleMessageProcedure = "/shape.v1.ShapeService/PingWithStaleMessage"
+	shapeClientStreamProcedure = "/shape.v1.ShapeService/Sum"
+	shapeTrailerProcedure      = "/shape.v1.ShapeService/PingWithTrailer"
 )
 
 // writeRecorder counts the writes and flushes a handler makes on its
@@ -133,6 +135,26 @@ func newShapeServer(t *testing.T, http2Only bool) *shapeServer {
 			// As if forwarded from another response.
 			resp.Trailer().Set("Grpc-Message", "previous")
 			return resp, err
+		}, options...))
+	mux.Handle(shapeTrailerProcedure, NewUnaryHandler(shapeTrailerProcedure, func() any { return &pingv1.PingRequest{} },
+		func(ctx context.Context, req *Request) (*Response, error) {
+			resp, err := ping(ctx, req)
+			resp.Trailer().Set("Shape-Trailer", "late")
+			return resp, err
+		}, options...))
+	mux.Handle(shapeClientStreamProcedure, NewClientStreamHandler(shapeClientStreamProcedure,
+		func(_ context.Context, stream *ClientStream) (*Response, error) {
+			var sum int64
+			var text strings.Builder
+			for stream.Receive(&pingv1.PingRequest{}) {
+				msg, _ := stream.Msg().(*pingv1.PingRequest)
+				sum += msg.GetNumber()
+				text.WriteString(msg.GetText())
+			}
+			if err := stream.Err(); err != nil {
+				return nil, err
+			}
+			return NewResponse(&pingv1.PingResponse{Number: sum, Text: text.String()}), nil
 		}, options...))
 	mux.Handle(shapeServerStreamProcedure, NewServerStreamHandler(shapeServerStreamProcedure, func() any { return &pingv1.CountUpRequest{} },
 		func(_ context.Context, req *Request, stream *ServerStream) error {
@@ -240,12 +262,18 @@ func TestUnaryResponseShapeHTTP2(t *testing.T) {
 
 	t.Run("small", func(t *testing.T) {
 		resp := callShape(t, client, srv.server.URL+shapeUnaryProcedure, &pingv1.PingRequest{Number: 7}, true)
-		// net/http's Date is left out.
+		// net/http's Date and Content-Length are left out, and so is the
+		// compression the small message does not use.
 		assert.NotContains(t, resp.header, "Date")
+		assert.NotContains(t, resp.header, "Content-Length")
+		assert.NotContains(t, resp.header, "Grpc-Encoding")
 		assert.Equal(t, "gzip", resp.header.Get("Grpc-Accept-Encoding"))
 		assert.Equal(t, http.Header{"Grpc-Status": []string{"0"}}, resp.trailer)
 		require.Len(t, resp.frames, 1)
 		assert.Equal(t, byte(0), resp.frames[0][0])
+		rec := srv.recorder()
+		assert.Equal(t, 0, rec.flushes, "a unary response is sent when the handler returns")
+		assert.Equal(t, []int{len(resp.frames[0])}, rec.writes, "the prefix and message go out in one write")
 	})
 
 	t.Run("compressed", func(t *testing.T) {
@@ -254,18 +282,25 @@ func TestUnaryResponseShapeHTTP2(t *testing.T) {
 		require.Len(t, resp.frames, 1)
 		assert.Equal(t, byte(flagEnvelopeCompressed), resp.frames[0][0])
 		assert.Equal(t, http.Header{"Grpc-Status": []string{"0"}}, resp.trailer)
+		rec := srv.recorder()
+		assert.Equal(t, 0, rec.flushes)
+		assert.Equal(t, []int{len(resp.frames[0])}, rec.writes)
 	})
 
 	t.Run("send header", func(t *testing.T) {
 		resp := callShape(t, client, srv.server.URL+shapeHeaderProcedure, &pingv1.PingRequest{Number: 7}, true)
+		// The headers leave before the message, so they announce the
+		// compression the message may use.
 		assert.Equal(t, "early", resp.header.Get("Shape"))
 		assert.Equal(t, "gzip", resp.header.Get("Grpc-Encoding"))
 		assert.Equal(t, http.Header{"Grpc-Status": []string{"0"}}, resp.trailer)
+		assert.Equal(t, 1, srv.recorder().flushes)
 	})
 
 	t.Run("error", func(t *testing.T) {
 		resp := callShape(t, client, srv.server.URL+shapeFailProcedure, &pingv1.PingRequest{}, false)
 		assert.Empty(t, resp.frames)
+		assert.NotContains(t, resp.header, "Content-Length")
 		assert.Equal(t, "8", resp.trailer.Get("Grpc-Status"))
 		assert.Equal(t, "shape: too much", resp.trailer.Get("Grpc-Message"))
 		assert.NotEmpty(t, resp.trailer.Get("Grpc-Status-Details-Bin"))
@@ -287,12 +322,56 @@ func TestUnaryResponseShapeHTTP2(t *testing.T) {
 	})
 }
 
+func TestUnaryResponseWithTrailerShapeHTTP2(t *testing.T) {
+	t.Parallel()
+	srv := newShapeServer(t, true)
+	resp := callShape(t, newPriorKnowledgeClient(), srv.server.URL+shapeTrailerProcedure, &pingv1.PingRequest{Number: 7}, true)
+	// A user trailer takes the general path of Close, still without a flush.
+	assert.NotContains(t, resp.header, "Grpc-Encoding")
+	assert.Equal(t, http.Header{"Grpc-Status": []string{"0"}, "Shape-Trailer": []string{"late"}}, resp.trailer)
+	require.Len(t, resp.frames, 1)
+	rec := srv.recorder()
+	assert.Equal(t, 0, rec.flushes)
+	assert.Equal(t, []int{len(resp.frames[0])}, rec.writes)
+}
+
+func TestClientStreamResponseShapeHTTP2(t *testing.T) {
+	t.Parallel()
+	srv := newShapeServer(t, true)
+	client := newPriorKnowledgeClient()
+	for _, tc := range []struct {
+		name       string
+		text       string
+		compressed bool
+	}{
+		{name: "small", text: "s"},
+		{name: "compressed", text: longText(), compressed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := callShape(t, client, srv.server.URL+shapeClientStreamProcedure, &pingv1.PingRequest{Number: 3, Text: tc.text}, true)
+			// Like unary, a client stream has one response message, sent when
+			// the handler returns, and announces only the compression it uses.
+			if tc.compressed {
+				assert.Equal(t, "gzip", resp.header.Get("Grpc-Encoding"))
+			} else {
+				assert.NotContains(t, resp.header, "Grpc-Encoding")
+			}
+			assert.NotContains(t, resp.header, "Date")
+			assert.Equal(t, http.Header{"Grpc-Status": []string{"0"}}, resp.trailer)
+			require.Len(t, resp.frames, 1)
+			rec := srv.recorder()
+			assert.Equal(t, 0, rec.flushes)
+			assert.Equal(t, []int{len(resp.frames[0])}, rec.writes)
+		})
+	}
+}
+
 func TestServerStreamResponseShapeHTTP2(t *testing.T) {
 	t.Parallel()
 	srv := newShapeServer(t, true)
 	resp := callShape(t, newPriorKnowledgeClient(), srv.server.URL+shapeServerStreamProcedure, &pingv1.CountUpRequest{Number: 3}, true)
 	// A stream may compress a later message after its headers are sent, so it
-	// announces the compression upfront.
+	// announces the compression upfront and flushes every message.
 	assert.Equal(t, "gzip", resp.header.Get("Grpc-Encoding"))
 	assert.NotContains(t, resp.header, "Date")
 	assert.Len(t, resp.frames, 3)
@@ -305,8 +384,16 @@ func TestUnaryResponseShapeHTTP1(t *testing.T) {
 	srv := newShapeServer(t, false)
 	client := srv.server.Client()
 	resp := callShape(t, client, srv.server.URL+shapeUnaryProcedure, &pingv1.PingRequest{Number: 7}, false)
-	// Over HTTP/1.1 the response keeps its Date.
+	// HTTP/1.1 sends trailers only after a flushed, chunked body, so the
+	// response is flushed as before and keeps its Date.
 	assert.NotEmpty(t, resp.header.Get("Date"))
 	assert.Equal(t, http.Header{"Grpc-Status": []string{"0"}}, resp.trailer)
 	require.Len(t, resp.frames, 1)
+	assert.GreaterOrEqual(t, srv.recorder().flushes, 1)
+
+	// The flush sends the headers before the message, so they announce the
+	// compression the message may use.
+	resp = callShape(t, client, srv.server.URL+shapeUnaryProcedure, &pingv1.PingRequest{Number: 7}, true)
+	assert.Equal(t, "gzip", resp.header.Get("Grpc-Encoding"))
+	assert.Equal(t, http.Header{"Grpc-Status": []string{"0"}}, resp.trailer)
 }

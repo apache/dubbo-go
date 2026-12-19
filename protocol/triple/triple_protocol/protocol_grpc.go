@@ -210,12 +210,22 @@ func (g *grpcHandler) NewConn(
 	header[headerContentType] = []string{getHeaderCanonical(request.Header, headerContentType)}
 	header[grpcHeaderAcceptCompression] = []string{g.CompressionPools.CommaSeparatedNames()}
 	if request.ProtoMajor == 2 {
-		// Leave out the Date header net/http adds by itself, which gRPC
-		// clients do not read.
+		// Leave out the headers net/http adds by itself, which gRPC clients do
+		// not read: a Date, and a Content-Length for a response that is
+		// complete when the handler returns.
 		header[headerDate] = nil
+		header[headerContentLength] = nil
 	}
+	// A unary response has a single message, so announce its compression only
+	// once that message turns out to be compressed. Streams may compress a
+	// later message after the headers are sent, so they announce it upfront.
+	var encodingHeader http.Header
 	if responseCompression != compressionIdentity {
-		header[grpcHeaderCompression] = []string{responseCompression}
+		if g.Spec.StreamType&StreamTypeServer == 0 {
+			encodingHeader = header
+		} else {
+			header[grpcHeaderCompression] = []string{responseCompression}
+		}
 	}
 
 	// content-type -> codecName -> codec
@@ -246,6 +256,9 @@ func (g *grpcHandler) NewConn(
 				compressMinBytes: g.CompressMinBytes,
 				bufferPool:       g.BufferPool,
 				sendMaxBytes:     g.SendMaxBytes,
+				encodingHeader:   encodingHeader,
+				encodingKey:      grpcHeaderCompression,
+				encodingName:     responseCompression,
 			},
 		},
 		responseWriter:  responseWriter,
@@ -672,11 +685,26 @@ func (hc *grpcHandlerConn) Send(msg any) error {
 	if hc.sendTimeout > 0 {
 		return hc.sendWithin(msg)
 	}
-	defer flushResponseWriter(hc.responseWriter)
+	if msg == nil || !hc.sendsOnHandlerReturn() {
+		// The flush sends the headers, so they must announce the compression.
+		hc.marshaler.announceEncoding()
+		defer flushResponseWriter(hc.responseWriter)
+	}
 	if err := hc.writeMessage(msg); err != nil {
 		return err
 	}
 	return nil // must be a literal nil: nil *Error is a non-nil error
+}
+
+// sendsOnHandlerReturn reports whether Send and Close skip their explicit
+// flushes: for the single response message of a unary or client streaming
+// call over HTTP/2. What is not flushed otherwise, such as by SendHeader, a
+// send timeout, or a write larger than net/http's buffer, net/http sends
+// together with the trailers when the handler returns. Over HTTP/1.1 an
+// unflushed response loses its trailers, and HTTP/3 is left as it was, so both
+// flush as before.
+func (hc *grpcHandlerConn) sendsOnHandlerReturn() bool {
+	return hc.spec.StreamType&StreamTypeServer == 0 && hc.request.ProtoMajor == 2 && !hc.web
 }
 
 func (hc *grpcHandlerConn) writeMessage(msg any) *Error {
@@ -691,6 +719,7 @@ func (hc *grpcHandlerConn) writeMessage(msg any) *Error {
 // deadline passes, the HTTP/2 servers unblock the write and reset the stream;
 // over HTTP/3 the stream is reset here.
 func (hc *grpcHandlerConn) sendWithin(msg any) error {
+	hc.marshaler.announceEncoding()
 	controller := http.NewResponseController(hc.responseWriter)
 	deadline := time.Now().Add(hc.sendTimeout)
 	if err := controller.SetWriteDeadline(deadline); err != nil {
@@ -769,7 +798,9 @@ func (hc *grpcHandlerConn) Close(err error) (retErr error) {
 			retErr = closeErr
 		}
 	}()
-	defer flushResponseWriter(hc.responseWriter)
+	if !hc.sendsOnHandlerReturn() {
+		defer flushResponseWriter(hc.responseWriter)
+	}
 	// If we haven't written the headers yet, do so.
 	if !hc.wroteToBody {
 		mergeHeaders(hc.responseWriter.Header(), hc.responseHeader)

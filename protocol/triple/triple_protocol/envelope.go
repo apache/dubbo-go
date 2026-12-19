@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net/http"
 )
 
 import (
@@ -78,6 +79,23 @@ type envelopeWriter struct {
 	compressionPool  *compressionPool
 	bufferPool       *bufferPool
 	sendMaxBytes     int
+	// encodingHeader, when set, receives encodingKey: encodingName just before
+	// the first compressed message is written, so a response whose messages
+	// all stay uncompressed does not announce a compression. See
+	// announceEncoding.
+	encodingHeader http.Header
+	encodingKey    string
+	encodingName   string
+}
+
+// announceEncoding sets the pending encoding header, once. Write calls it
+// before the first compressed message; a protocol calls it before anything
+// that may send the headers earlier, such as a flush.
+func (w *envelopeWriter) announceEncoding() {
+	if w.encodingHeader != nil {
+		w.encodingHeader[w.encodingKey] = []string{w.encodingName}
+		w.encodingHeader = nil
+	}
 }
 
 // marshal and write to socket
@@ -169,6 +187,8 @@ func (w *envelopeWriter) Write(env *envelope) *Error {
 	if err := w.checkSendMaxBytes(data.Len()-envelopePrefixSize, true); err != nil {
 		return err
 	}
+	// Announce the compression before the write sends the headers.
+	w.announceEncoding()
 	return w.writeFrame(data.Bytes(), env.Flags|flagEnvelopeCompressed)
 }
 
