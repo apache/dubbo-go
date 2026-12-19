@@ -57,6 +57,10 @@ const (
 	grpcHeaderMessage           = "Grpc-Message"
 	grpcHeaderDetails           = "Grpc-Status-Details-Bin"
 
+	// grpcTrailerStatusKey is the response header key that net/http sends as
+	// the Grpc-Status trailer.
+	grpcTrailerStatusKey = http.TrailerPrefix + grpcHeaderStatus
+
 	grpcFlagEnvelopeTrailer = 0b10000000
 
 	grpcTimeoutMaxHours = math.MaxInt64 / int64(time.Hour) // how many hours fit into a time.Duration?
@@ -205,6 +209,11 @@ func (g *grpcHandler) NewConn(
 	header := responseWriter.Header()
 	header[headerContentType] = []string{getHeaderCanonical(request.Header, headerContentType)}
 	header[grpcHeaderAcceptCompression] = []string{g.CompressionPools.CommaSeparatedNames()}
+	if request.ProtoMajor == 2 {
+		// Leave out the Date header net/http adds by itself, which gRPC
+		// clients do not read.
+		header[headerDate] = nil
+	}
 	if responseCompression != compressionIdentity {
 		header[grpcHeaderCompression] = []string{responseCompression}
 	}
@@ -765,6 +774,11 @@ func (hc *grpcHandlerConn) Close(err error) (retErr error) {
 	if !hc.wroteToBody {
 		mergeHeaders(hc.responseWriter.Header(), hc.responseHeader)
 	}
+	if err == nil && hc.wroteToBody && !hc.web && len(hc.responseTrailer) == 0 {
+		// The common successful response: its only trailer is the OK status.
+		hc.responseWriter.Header()[grpcTrailerStatusKey] = []string{"0"}
+		return nil
+	}
 	// gRPC always sends the error's code, message, details, and metadata as
 	// trailing metadata. The Triple protocol doesn't do this, so we don't want
 	// to mutate the trailers map that the user sees.
@@ -1070,8 +1084,10 @@ func grpcContentTypeFromCodecName(name string) string {
 
 func grpcErrorToTrailer(bufferPool *bufferPool, trailer http.Header, protobuf Codec, err error) {
 	if err == nil {
-		setHeaderCanonical(trailer, grpcHeaderStatus, "0") // zero is the gRPC OK status
-		setHeaderCanonical(trailer, grpcHeaderMessage, "")
+		// zero is the gRPC OK status, which needs no message; drop one that
+		// forwarded trailers may carry
+		setHeaderCanonical(trailer, grpcHeaderStatus, "0")
+		delete(trailer, grpcHeaderMessage)
 		return
 	}
 	status := grpcStatusFromError(err)

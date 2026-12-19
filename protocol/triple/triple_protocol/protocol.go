@@ -40,6 +40,7 @@ const (
 
 const (
 	headerContentType = "Content-Type"
+	headerDate        = "Date"
 	headerUserAgent   = "User-Agent"
 	headerTrailer     = "Trailer"
 
