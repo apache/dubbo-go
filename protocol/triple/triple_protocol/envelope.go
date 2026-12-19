@@ -39,6 +39,14 @@ import (
 // same meaning in the gRPC-Web, gRPC-HTTP2, and Triple protocols.
 const flagEnvelopeCompressed = 0b00000001
 
+// envelopePrefixSize is the size of the prefix in front of every message: one
+// byte of flags and a four-byte message length.
+const envelopePrefixSize = 5
+
+// emptyEnvelopePrefix is written to reserve the room for a prefix that is
+// filled in later.
+var emptyEnvelopePrefix [envelopePrefixSize]byte
+
 var errSpecialEnvelope = errorf(
 	CodeUnknown,
 	"final message has protocol-specific flags: %w",
@@ -84,9 +92,11 @@ func (w *envelopeWriter) Marshal(message any) *Error {
 		return nil
 	}
 	// Fast path: if the codec can append to a caller-provided buffer, marshal
-	// directly into a pooled buffer to avoid the per-request allocation.
+	// directly into a pooled buffer to avoid the per-request allocation. The
+	// buffer starts with room for the envelope prefix, so an uncompressed
+	// message goes out in a single write.
 	if appender, ok := w.codec.(marshalAppender); ok {
-		buffer, err := marshalToPool(w.bufferPool, appender, message)
+		buffer, err := marshalToPool(w.bufferPool, appender, message, envelopePrefixSize)
 		if err != nil {
 			// Preserve the backup-codec fallback semantics of the slow path.
 			// Only a marshal failure may fall back; write failures (I/O,
@@ -99,6 +109,14 @@ func (w *envelopeWriter) Marshal(message any) *Error {
 			return err
 		}
 		defer w.bufferPool.Put(buffer)
+		if size := buffer.Len() - envelopePrefixSize; !w.shouldCompress(size) {
+			if err := w.checkSendMaxBytes(size, false); err != nil {
+				return err
+			}
+			return w.writeFrame(buffer.Bytes(), 0)
+		}
+		// Skip the reserved prefix so the buffer holds just the message.
+		buffer.Next(envelopePrefixSize)
 		return w.Write(&envelope{Data: buffer})
 	}
 	return w.marshalWithFallback(w.codec, message)
@@ -123,38 +141,79 @@ func (w *envelopeWriter) marshalWithFallback(codec Codec, message any) *Error {
 	return w.Write(envelope)
 }
 
+// shouldCompress reports whether a message of size bytes is compressed.
+func (w *envelopeWriter) shouldCompress(size int) bool {
+	return w.compressionPool != nil && size >= w.compressMinBytes
+}
+
 // Write writes the enveloped message, compressing as necessary. It doesn't
 // retain any references to the supplied envelope or its underlying data.
 // so we can reuse it.
 func (w *envelopeWriter) Write(env *envelope) *Error {
 	// compressed || there is no compressionPool || there is no need to compress
-	if env.IsSet(flagEnvelopeCompressed) ||
-		w.compressionPool == nil ||
-		env.Data.Len() < w.compressMinBytes {
-		if w.sendMaxBytes > 0 && env.Data.Len() > w.sendMaxBytes {
-			return errorf(CodeResourceExhausted, "message size %d exceeds sendMaxBytes %d", env.Data.Len(), w.sendMaxBytes)
+	if env.IsSet(flagEnvelopeCompressed) || !w.shouldCompress(env.Data.Len()) {
+		if err := w.checkSendMaxBytes(env.Data.Len(), false); err != nil {
+			return err
 		}
 		// write to socket
 		return w.write(env)
 	}
 	data := w.bufferPool.Get()
 	defer w.bufferPool.Put(data)
+	// Compress after the room reserved for the prefix, so the compressed
+	// message also goes out in a single write.
+	data.Write(emptyEnvelopePrefix[:])
 	if err := w.compressionPool.Compress(data, env.Data); err != nil {
 		return err
 	}
-	if w.sendMaxBytes > 0 && data.Len() > w.sendMaxBytes {
-		return errorf(CodeResourceExhausted, "compressed message size %d exceeds sendMaxBytes %d", data.Len(), w.sendMaxBytes)
+	if err := w.checkSendMaxBytes(data.Len()-envelopePrefixSize, true); err != nil {
+		return err
 	}
-	return w.write(&envelope{
-		Data:  data,
-		Flags: env.Flags | flagEnvelopeCompressed,
-	})
+	return w.writeFrame(data.Bytes(), env.Flags|flagEnvelopeCompressed)
 }
 
+// checkSendMaxBytes returns an error when a message of size bytes, after any
+// compression, exceeds sendMaxBytes.
+func (w *envelopeWriter) checkSendMaxBytes(size int, compressed bool) *Error {
+	if w.sendMaxBytes <= 0 || size <= w.sendMaxBytes {
+		return nil
+	}
+	if compressed {
+		return errorf(CodeResourceExhausted, "compressed message size %d exceeds sendMaxBytes %d", size, w.sendMaxBytes)
+	}
+	return errorf(CodeResourceExhausted, "message size %d exceeds sendMaxBytes %d", size, w.sendMaxBytes)
+}
+
+// maxCoalescedMessage is the largest uncompressed message that write copies
+// behind its prefix to send both in one write. Only messages marshaled without
+// room for the prefix, by a codec without MarshalAppend, take this copy;
+// messages marshaled after reserved room, and compressed ones, go out in one
+// write at any size. A larger message leaves in several HTTP/2 DATA frames
+// anyway, so it is written after its prefix without the copy.
+const maxCoalescedMessage = 64 << 10
+
+// write writes the envelope's prefix and uncompressed message, in one write
+// when the message is small enough to copy.
 func (w *envelopeWriter) write(env *envelope) *Error {
-	prefix := [5]byte{}
+	if env.Data.Len() > maxCoalescedMessage {
+		return w.writeInPieces(env)
+	}
+	frame := new(bytes.Buffer)
+	if w.bufferPool != nil {
+		frame = w.bufferPool.Get()
+		defer w.bufferPool.Put(frame)
+	}
+	frame.Grow(envelopePrefixSize + env.Data.Len())
+	frame.Write(emptyEnvelopePrefix[:])
+	frame.Write(env.Data.Bytes())
+	return w.writeFrame(frame.Bytes(), env.Flags)
+}
+
+// writeInPieces writes the envelope's prefix, then its message.
+func (w *envelopeWriter) writeInPieces(env *envelope) *Error {
+	var prefix [envelopePrefixSize]byte
 	prefix[0] = env.Flags
-	binary.BigEndian.PutUint32(prefix[1:5], uint32(env.Data.Len()))
+	binary.BigEndian.PutUint32(prefix[1:], uint32(env.Data.Len()))
 	if _, err := w.writer.Write(prefix[:]); err != nil {
 		if tripleErr, ok := asError(err); ok {
 			return tripleErr
@@ -165,6 +224,31 @@ func (w *envelopeWriter) write(env *envelope) *Error {
 		if tripleErr, ok := asError(err); ok {
 			// For example the end of the call's context.
 			return tripleErr
+		}
+		return errorf(CodeUnknown, "write message: %w", err)
+	}
+	return nil
+}
+
+// writeFrame fills in the envelope prefix at the start of frame, which the
+// caller reserved, and writes the prefix and message in a single Write. Over
+// HTTP/2, a message written in pieces can leave in several DATA frames.
+func (w *envelopeWriter) writeFrame(frame []byte, flags uint8) *Error {
+	frame[0] = flags
+	binary.BigEndian.PutUint32(frame[1:envelopePrefixSize], uint32(len(frame)-envelopePrefixSize))
+	n, err := w.writer.Write(frame)
+	if err == nil && n < len(frame) {
+		// io.Writer forbids this, but io.Copy reported it for the message.
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		if tripleErr, ok := asError(err); ok {
+			// For example the end of the call's context.
+			return tripleErr
+		}
+		if n < envelopePrefixSize {
+			// The wording of a failed prefix write, written on its own before.
+			return errorf(CodeUnknown, "write envelope: %w", err)
 		}
 		return errorf(CodeUnknown, "write message: %w", err)
 	}
