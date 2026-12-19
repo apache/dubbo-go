@@ -271,3 +271,16 @@ func TestEqualHeaders(t *testing.T) {
 	assert.False(t, equalHeaders(a, http.Header{"Grpc-Status": {"0"}, "X-Multi": {"1"}}))
 	assert.False(t, equalHeaders(a, http.Header{"Grpc-Status": {"0"}, "X-Other": {"1", "2"}}))
 }
+
+func TestCloneHeaderCanonical(t *testing.T) {
+	t.Parallel()
+	// The keys are not canonical, as in headers built without http.Header.Set.
+	raw := map[string][]string{"x-a": {"1", "2"}, "X-B": {"3"}, "x-empty": {}}
+	header := cloneHeaderCanonical(http.Header(raw))
+	assert.Equal(t, header, http.Header{"X-A": {"1", "2"}, "X-B": {"3"}, "X-Empty": nil})
+
+	raw["x-a"][0] = "changed"
+	header["X-A"] = append(header["X-A"], "appended")
+	assert.Equal(t, header["X-A"], []string{"1", "2", "appended"})
+	assert.Equal(t, header["X-B"], []string{"3"})
+}
