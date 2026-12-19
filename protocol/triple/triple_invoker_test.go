@@ -20,10 +20,13 @@ package triple
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +45,8 @@ import (
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
+
+	grpc_health_v1 "google.golang.org/grpc/health/grpc_health_v1"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -485,6 +490,25 @@ func Test_mergeAttachmentToOutgoing(t *testing.T) {
 			},
 		},
 		{
+			desc: "leaves out call options the call did not set",
+			ctx:  context.Background(),
+			invo: func() base.Invocation {
+				return invocation.NewRPCInvocationWithOptions(
+					invocation.WithAttachment(constant.TimeoutKey, ""),
+					invocation.WithAttachment(constant.RetriesKey, ""),
+					invocation.WithAttachment("custom-key", ""),
+				)
+			},
+			expect: func(t *testing.T, ctx context.Context, err error) {
+				require.NoError(t, err)
+				assert.Nil(t, ctx.Value(tri.TimeoutKey{}))
+				header := http.Header(tri.ExtractFromOutgoingContext(ctx))
+				assert.Nil(t, headerValues(header, constant.TimeoutKey))
+				assert.Nil(t, headerValues(header, constant.RetriesKey))
+				assert.Equal(t, []string{""}, headerValues(header, "custom-key"))
+			},
+		},
+		{
 			desc: "with string attachment",
 			ctx:  context.Background(),
 			invo: func() base.Invocation {
@@ -865,5 +889,58 @@ func TestCodecInvocationDeclaredTypesReachWrapper(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("wrapper not observed")
 		}
+	}
+}
+
+// TestUnsetCallTimeoutShadowsInheritedTimeout checks that a call without a
+// timeout of its own does not take one left in its context by an earlier
+// call: the request carries the client's default timeout, or none.
+func TestUnsetCallTimeoutShadowsInheritedTimeout(t *testing.T) {
+	timeouts := make(chan string, 1)
+	server := httptest.NewServer(h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		timeouts <- r.Header.Get("Grpc-Timeout")
+		w.Header().Set("Content-Type", r.Header.Get("Content-Type"))
+		w.Header().Set("Grpc-Status", "12")
+		w.WriteHeader(http.StatusOK)
+	}), &http2.Server{}))
+	defer server.Close()
+	httpClient := &http.Client{Timeout: 5 * time.Second, Transport: &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+	}}
+	for _, tc := range []struct {
+		name          string
+		clientDefault time.Duration
+		check         func(t *testing.T, header string)
+	}{
+		{name: "no client default", check: func(t *testing.T, header string) {
+			assert.Empty(t, header)
+		}},
+		{name: "client default", clientDefault: 3 * time.Second, check: func(t *testing.T, header string) {
+			// Grpc-Timeout is in microseconds here, a little under 3s.
+			require.True(t, strings.HasSuffix(header, "u"), header)
+			micros, err := strconv.ParseInt(strings.TrimSuffix(header, "u"), 10, 64)
+			require.NoError(t, err)
+			assert.Greater(t, micros, int64(time.Second/time.Microsecond))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts []tri.ClientOption
+			if tc.clientDefault > 0 {
+				opts = append(opts, tri.WithTimeout(tc.clientDefault))
+			}
+			client := tri.NewClient(httpClient, server.URL+"/grpc.health.v1.Health", opts...)
+			inherited := context.WithValue(context.Background(), tri.TimeoutKey{}, "500ms")
+			ctx, err := mergeAttachmentToOutgoing(inherited, invocation.NewRPCInvocationWithOptions(
+				invocation.WithAttachment(constant.TimeoutKey, ""),
+			))
+			require.NoError(t, err)
+			_ = client.CallUnary(ctx, tri.NewRequest(&grpc_health_v1.HealthCheckRequest{}), "Check",
+				tri.NewResponse(&grpc_health_v1.HealthCheckResponse{}))
+			tc.check(t, <-timeouts)
+		})
 	}
 }

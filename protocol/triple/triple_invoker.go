@@ -213,7 +213,10 @@ func responseMetadataTargets(invocation base.Invocation) (*http.Header, *http.He
 
 func mergeAttachmentToOutgoing(ctx context.Context, inv base.Invocation) (context.Context, error) {
 	// Todo(finalt) Temporarily solve the problem that the timeout time is not valid
-	if timeout, ok := inv.GetAttachment(constant.TimeoutKey); ok {
+	// An unset call timeout still shadows a timeout inherited through ctx, so
+	// only the call's own timeout or the client's default sets the deadline;
+	// without one to shadow, ctx needs no new value.
+	if timeout, ok := inv.GetAttachment(constant.TimeoutKey); ok && (timeout != "" || ctx.Value(tri.TimeoutKey{}) != nil) {
 		ctx = context.WithValue(ctx, tri.TimeoutKey{}, timeout)
 	}
 	attachments := inv.Attachments()
@@ -221,6 +224,11 @@ func mergeAttachmentToOutgoing(ctx context.Context, inv base.Invocation) (contex
 	for key, valRaw := range attachments {
 		lowerKey := strings.ToLower(key)
 		if str, ok := valRaw.(string); ok {
+			if str == "" && isCallOption(lowerKey) {
+				// The call left the option unset: nothing to send.
+				delete(header, lowerKey)
+				continue
+			}
 			header[lowerKey] = []string{str}
 			continue
 		}
@@ -277,6 +285,12 @@ func dropResponseOnlyErrorMeta(err error) {
 			delete(meta, key)
 		}
 	}
+}
+
+// isCallOption reports whether key is an attachment that carries a call
+// option, which is empty when the call does not set the option.
+func isCallOption(key string) bool {
+	return key == constant.TimeoutKey || key == constant.RetriesKey
 }
 
 // cloneOutgoingHeader copies header with lowercase keys. The copy is sized to
