@@ -188,6 +188,47 @@ func TestClosingResponseDispatchesClosingEvent(t *testing.T) {
 	}
 }
 
+// TestClosingResponseAttachmentValues checks the closing flag in the forms it
+// arrives in: a string, or a []string when Triple carries it as a response
+// trailer.
+func TestClosingResponseAttachmentValues(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		value   any
+		closing bool
+	}{
+		{name: "string true", value: "true", closing: true},
+		{name: "triple trailer true", value: []string{"true"}, closing: true},
+		{name: "string false", value: "false"},
+		{name: "triple trailer false", value: []string{"false"}},
+		{name: "empty trailer", value: []string{}},
+		{name: "other type", value: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &testClosingEventHandler{}
+			filter := &consumerGracefulShutdownFilter{
+				shutdownConfig:      graceful_shutdown.NewOptions().Shutdown,
+				closingEventHandler: handler,
+			}
+			invokerURL, _ := common.NewURL("tri://127.0.0.1:20000/org.apache.dubbo-go.mockService")
+			invoker := newTestEmbeddedInvoker(invokerURL)
+			res := &result.RPCResult{}
+			res.AddAttachment(constant.GracefulShutdownClosingKey, tc.value)
+
+			filter.OnResponse(context.Background(), res, invoker, invocation.NewRPCInvocation("GetUser", []any{"OK"}, map[string]any{}))
+
+			_, marked := filter.closingInvokers.Load(invokerURL.String())
+			assert.Equal(t, tc.closing, marked)
+			assert.Equal(t, !tc.closing, invoker.IsAvailable())
+			if tc.closing {
+				assert.Len(t, handler.events, 1)
+			} else {
+				assert.Empty(t, handler.events)
+			}
+		})
+	}
+}
+
 func TestClosingErrorDispatchesClosingEvent(t *testing.T) {
 	handler := &testClosingEventHandler{}
 	filter := &consumerGracefulShutdownFilter{

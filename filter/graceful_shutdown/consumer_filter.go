@@ -20,6 +20,7 @@ package graceful_shutdown
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -146,13 +147,15 @@ func (f *consumerGracefulShutdownFilter) isClosingInvoker(invoker base.Invoker) 
 	return false
 }
 
-// isClosingResponse checks if response contains closing flag
+// isClosingResponse checks if response contains closing flag. The flag is a
+// string, or a []string when Triple carries it as a response trailer.
 func (f *consumerGracefulShutdownFilter) isClosingResponse(result result.Result) bool {
 	if result != nil && result.Attachments() != nil {
-		if v, ok := result.Attachments()[constant.GracefulShutdownClosingKey]; ok {
-			if v == "true" {
-				return true
-			}
+		switch v := result.Attachments()[constant.GracefulShutdownClosingKey].(type) {
+		case string:
+			return v == "true"
+		case []string:
+			return slices.Contains(v, "true")
 		}
 	}
 	return false
