@@ -406,13 +406,56 @@ func buildMethodLevelReqSpec(serviceLevelReqSpec *Spec, method string) (Spec, er
 	}
 	methodLevelSpec := *serviceLevelReqSpec
 
-	methodLevelURL, err := url.JoinPath(methodLevelSpec.Procedure, method)
+	methodLevelURL, err := joinProcedurePath(methodLevelSpec.Procedure, method)
 	if err != nil {
 		return Spec{}, fmt.Errorf("JoinPath failed for procedure %s, method %s", methodLevelSpec.Procedure, method)
 	}
 
 	methodLevelSpec.Procedure = methodLevelURL
 	return methodLevelSpec, nil
+}
+
+// joinProcedurePath returns url.JoinPath(procedure, method). Procedures and
+// method names are almost always plain path segments, which join by plain
+// concatenation without parsing a URL.
+func joinProcedurePath(procedure, method string) (string, error) {
+	if isPlainPath(procedure) && isPlainPathSegment(method) {
+		return procedure + "/" + method, nil
+	}
+	return url.JoinPath(procedure, method)
+}
+
+// isPlainPath reports whether path is absolute and made of plain segments.
+func isPlainPath(path string) bool {
+	if len(path) < 2 || path[0] != '/' {
+		return false
+	}
+	for rest := path[1:]; ; {
+		segment, next, more := strings.Cut(rest, "/")
+		if !isPlainPathSegment(segment) {
+			return false
+		}
+		if !more {
+			return true
+		}
+		rest = next
+	}
+}
+
+// isPlainPathSegment reports whether segment is a non-empty path segment that
+// needs no escaping and that path cleaning leaves alone.
+func isPlainPathSegment(segment string) bool {
+	if segment == "" || segment == "." || segment == ".." {
+		return false
+	}
+	for i := 0; i < len(segment); i++ {
+		c := segment[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') &&
+			c != '.' && c != '_' && c != '-' && c != '~' {
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeClientProcedure ensures the path starts with "/" and has no trailing slash.

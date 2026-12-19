@@ -381,7 +381,9 @@ func (g *grpcClient) NewConn(
 	call.SetValidateResponse(conn.validateResponse)
 	conn.readTrailers = func(_ *grpcUnmarshaler, call unaryClientCall) http.Header {
 		// To access HTTP trailers, we need to read the body to EOF.
-		_ = discard(call)
+		if !conn.readToEOF {
+			_ = discard(call)
+		}
 		return call.ResponseTrailer()
 	}
 	return wrapClientConnWithCodedErrors(conn)
@@ -400,7 +402,10 @@ type grpcClientConn struct {
 	unmarshaler      grpcUnmarshaler
 	responseHeader   http.Header
 	responseTrailer  http.Header
-	readTrailers     func(*grpcUnmarshaler, unaryClientCall) http.Header
+	// readToEOF records that receiving stopped at the end of the response
+	// body, which leaves nothing to discard before reading the trailers.
+	readToEOF    bool
+	readTrailers func(*grpcUnmarshaler, unaryClientCall) http.Header
 }
 
 func (cc *grpcClientConn) Spec() Spec {
@@ -449,6 +454,7 @@ func (cc *grpcClientConn) Receive(msg any) error {
 		return err
 	}
 	// See if the server sent an explicit error in the HTTP or gRPC-Web trailers.
+	cc.readToEOF = err.err == io.EOF
 	mergeHeaders(
 		cc.responseTrailer,
 		cc.readTrailers(&cc.unmarshaler, cc.call),
@@ -566,7 +572,7 @@ func (cc *grpcClientConn) CloseResponse() error {
 	if err != nil {
 		return err
 	}
-	if trailer := cc.call.ResponseTrailer(); len(trailer) > 0 {
+	if trailer := cc.call.ResponseTrailer(); len(trailer) > 0 && !equalHeaders(cc.responseTrailer, trailer) {
 		cc.responseTrailer = trailer.Clone()
 	}
 	return nil
@@ -978,6 +984,11 @@ func grpcValidateResponse(
 	}
 	// When there's no body, gRPC and gRPC-Web servers may send error information
 	// in the HTTP headers.
+	if getHeaderCanonical(response.Header, grpcHeaderStatus) == "" {
+		// Not a trailers-only response, so the headers hold no error.
+		mergeHeaders(header, response.Header)
+		return nil
+	}
 	if err := grpcErrorFromTrailer(
 		bufferPool,
 		protobuf,

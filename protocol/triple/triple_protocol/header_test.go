@@ -261,3 +261,13 @@ func TestSetTrailerOutsideHandler(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, tripleErr.Code(), CodeInternal)
 }
+
+func TestEqualHeaders(t *testing.T) {
+	t.Parallel()
+	a := http.Header{"Grpc-Status": {"0"}, "X-Multi": {"1", "2"}}
+	assert.True(t, equalHeaders(a, a.Clone()))
+	assert.True(t, equalHeaders(nil, http.Header{}))
+	assert.False(t, equalHeaders(a, http.Header{"Grpc-Status": {"0"}}))
+	assert.False(t, equalHeaders(a, http.Header{"Grpc-Status": {"0"}, "X-Multi": {"1"}}))
+	assert.False(t, equalHeaders(a, http.Header{"Grpc-Status": {"0"}, "X-Other": {"1", "2"}}))
+}

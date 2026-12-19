@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"slices"
 )
 
 // EncodeBinaryHeader base64-encodes the data. It always emits unpadded values.
@@ -48,6 +49,20 @@ func DecodeBinaryHeader(data string) ([]byte, error) {
 	// Either the data was padded, or padding wasn't necessary. In both cases,
 	// the padding-aware decoder works.
 	return base64.StdEncoding.DecodeString(data)
+}
+
+// equalHeaders reports whether a and b hold the same keys and values.
+func equalHeaders(a, b http.Header) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, vals := range a {
+		other, ok := b[k]
+		if !ok || !slices.Equal(vals, other) {
+			return false
+		}
+	}
+	return true
 }
 
 func mergeHeaders(into, from http.Header) {
