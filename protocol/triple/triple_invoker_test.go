@@ -630,7 +630,7 @@ func (i *traceCaptureInvoker) Invoke(ctx context.Context, inv base.Invocation) r
 		return &result.RPCResult{Err: err}
 	}
 
-	header := cloneOutgoingHeader(tri.ExtractFromOutgoingContext(ctx))
+	header := cloneOutgoingHeader(tri.ExtractFromOutgoingContext(ctx), 0)
 	i.calls = append(i.calls, capturedTripleCall{
 		method:              inv.MethodName(),
 		activeSpanContext:   oteltrace.SpanContextFromContext(ctx),
@@ -683,11 +683,11 @@ func TestTripleClientOTELTraceparentIsolation(t *testing.T) {
 
 	resB := clientFilter.Invoke(serverCtx, invoker, callB)
 	require.NoError(t, resB.Error())
-	afterBHeader := cloneOutgoingHeader(tri.ExtractFromOutgoingContext(serverCtx))
+	afterBHeader := cloneOutgoingHeader(tri.ExtractFromOutgoingContext(serverCtx), 0)
 
 	resC := clientFilter.Invoke(serverCtx, invoker, callC)
 	require.NoError(t, resC.Error())
-	afterCHeader := cloneOutgoingHeader(tri.ExtractFromOutgoingContext(serverCtx))
+	afterCHeader := cloneOutgoingHeader(tri.ExtractFromOutgoingContext(serverCtx), 0)
 
 	serverSpan.End()
 

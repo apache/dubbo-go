@@ -216,8 +216,9 @@ func mergeAttachmentToOutgoing(ctx context.Context, inv base.Invocation) (contex
 	if timeout, ok := inv.GetAttachment(constant.TimeoutKey); ok {
 		ctx = context.WithValue(ctx, tri.TimeoutKey{}, timeout)
 	}
-	header := cloneOutgoingHeader(tri.ExtractFromOutgoingContext(ctx))
-	for key, valRaw := range inv.Attachments() {
+	attachments := inv.Attachments()
+	header := cloneOutgoingHeader(tri.ExtractFromOutgoingContext(ctx), len(attachments))
+	for key, valRaw := range attachments {
 		lowerKey := strings.ToLower(key)
 		if str, ok := valRaw.(string); ok {
 			header[lowerKey] = []string{str}
@@ -278,8 +279,10 @@ func dropResponseOnlyErrorMeta(err error) {
 	}
 }
 
-func cloneOutgoingHeader(header http.Header) http.Header {
-	cloned := make(http.Header, len(header))
+// cloneOutgoingHeader copies header with lowercase keys. The copy is sized to
+// also hold extra keys that the caller adds.
+func cloneOutgoingHeader(header http.Header, extra int) http.Header {
+	cloned := make(http.Header, len(header)+extra)
 	for key, vals := range header {
 		cloned[strings.ToLower(key)] = append([]string(nil), vals...)
 	}

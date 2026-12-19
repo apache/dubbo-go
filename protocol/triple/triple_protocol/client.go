@@ -107,7 +107,18 @@ func NewClient(httpClient HTTPClient, url string, options ...ClientOption) *Clie
 			_ = conn.CloseResponse()
 			return err
 		}
-		if err := receiveUnaryResponse(conn, response); err != nil {
+		// The response is ready now. Close it even if receiving it panics, as a
+		// custom codec may, so that its HTTP/2 stream and the transport metrics
+		// that count it are released.
+		received := false
+		defer func() {
+			if !received {
+				_ = conn.CloseResponse()
+			}
+		}()
+		err := receiveUnaryResponse(conn, response)
+		received = true
+		if err != nil {
 			_ = conn.CloseResponse()
 			return err
 		}

@@ -107,7 +107,9 @@ func (cm *clientManager) callUnary(ctx context.Context, method string, req, resp
 		*responseHeader = triResp.Header().Clone()
 	}
 	if responseTrailer != nil {
-		*responseTrailer = triResp.Trailer().Clone()
+		// The trailers belong to this call alone, so they are handed over
+		// without a copy.
+		*responseTrailer = triResp.Trailer()
 	}
 	return err
 }
