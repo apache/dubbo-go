@@ -262,17 +262,36 @@ func TestCodecConfiguredFrameBoundariesAndCorrelation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, response.Len(), n)
 	require.Equal(t, "unchanged", reply)
-	large := bytes.Clone(one.Bytes()[:16])
+
 	const size = 16 << 20
-	binary.BigEndian.PutUint32(large[12:], size)
+	coalesced := make([]byte, one.Len()+(2<<20))
+	copy(coalesced, one.Bytes())
+	partial := coalesced[one.Len():]
+	copy(partial, two.Bytes())
+	binary.BigEndian.PutUint32(partial[12:], size)
+
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	decoded, n, err := c.Decode(large)
+	decoded, n, err := c.Decode(coalesced)
 	runtime.ReadMemStats(&after)
 	require.NoError(t, err)
-	require.Nil(t, decoded)
-	require.Equal(t, size+16, n)
-	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "declared length must not reserve its body")
+	require.Equal(t, one.Len(), n)
+	require.Equal(t, int64(7), decoded.Result.(*remoting.Request).ID)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "decoding the first frame must not copy the next frame")
+
+	for _, data := range [][]byte{partial[:impl.HEADER_LENGTH], partial} {
+		runtime.ReadMemStats(&before)
+		decoded, n, err = c.Decode(data)
+		runtime.ReadMemStats(&after)
+		require.NoError(t, err)
+		require.Nil(t, decoded)
+		require.Equal(t, size+impl.HEADER_LENGTH, n)
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "a partial frame must not copy or reserve its body")
+	}
+
+	partial[0] = 0
+	_, _, err = c.Decode(partial)
+	require.Error(t, err)
 }
 
 func TestCodecEndpointEmptyConfigurationScopes(t *testing.T) {
