@@ -109,45 +109,58 @@ func BenchmarkDubboCodecDecode(b *testing.B) {
 	})
 	require.NoError(b, err)
 	frame := response.Bytes()
-	for _, tc := range []struct {
-		name string
-		step int
-	}{
-		{"Complete", len(frame)},
-		{"Fragmented4KiB", 4 << 10},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			b.SetBytes(int64(len(frame)))
-			for b.Loop() {
-				for end := tc.step; end < len(frame); end += tc.step {
-					if decoded, n, err := codec.Decode(frame[:end]); err != nil || decoded != nil || n != len(frame) {
-						b.Fatalf("partial frame: length=%d, err=%v", n, err)
-					}
-				}
-				if decoded, n, err := codec.Decode(frame); err != nil || decoded == nil || n != len(frame) {
-					b.Fatalf("complete frame: length=%d, err=%v", n, err)
-				}
-			}
-		})
-	}
+	b.Run("Complete", func(b *testing.B) {
+		benchmarkDubboDecodeStep(b, codec, len(frame), frame)
+	})
+	b.Run("Fragmented4KiB", func(b *testing.B) {
+		benchmarkDubboDecodeStep(b, codec, 4<<10, frame)
+	})
 
 	heartbeat, err := codec.EncodeRequest(&remoting.Request{ID: 1, Event: true})
 	require.NoError(b, err)
-	batch := bytes.Repeat(heartbeat.Bytes(), 240)
 	b.Run("Coalesced240", func(b *testing.B) {
-		b.ReportAllocs()
-		b.SetBytes(int64(len(batch)))
-		for b.Loop() {
-			for data := batch; len(data) > 0; {
-				decoded, n, err := codec.Decode(data)
-				if err != nil || decoded == nil || n != heartbeat.Len() {
-					b.Fatalf("coalesced frame: length=%d, err=%v", n, err)
-				}
-				data = data[n:]
+		benchmarkDubboDecodeCoalesced(b, codec, bytes.Repeat(heartbeat.Bytes(), 240), heartbeat.Len())
+	})
+}
+
+func benchmarkDubboDecodeStep(b *testing.B, codec *DubboCodec, step int, frame []byte) {
+	var partials [][]byte
+	for end := step; end < len(frame); end += step {
+		partials = append(partials, frame[:end])
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(frame)))
+	var (
+		decoded *remoting.DecodeResult
+		n       int
+		err     error
+	)
+	for b.Loop() {
+		for _, partial := range partials {
+			decoded, n, err = codec.Decode(partial)
+			if err != nil || decoded != nil || n != len(frame) {
+				b.Fatalf("partial frame: length=%d, err=%v", n, err)
 			}
 		}
-	})
+		decoded, n, err = codec.Decode(frame)
+		if err != nil || decoded == nil || n != len(frame) {
+			b.Fatalf("complete frame: length=%d, err=%v", n, err)
+		}
+	}
+}
+
+func benchmarkDubboDecodeCoalesced(b *testing.B, codec *DubboCodec, batch []byte, frameLen int) {
+	b.ReportAllocs()
+	b.SetBytes(int64(len(batch)))
+	for b.Loop() {
+		for data := batch; len(data) > 0; {
+			decoded, n, err := codec.Decode(data)
+			if err != nil || decoded == nil || n != frameLen {
+				b.Fatalf("coalesced frame: length=%d, err=%v", n, err)
+			}
+			data = data[n:]
+		}
+	}
 }
 
 // TestCodecType tests that DubboCodec is properly instantiated
