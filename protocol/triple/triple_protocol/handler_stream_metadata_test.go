@@ -92,51 +92,17 @@ func TestStreamingHandlerMetadata(t *testing.T) {
 func TestStreamSendHeaderBeforeMessage(t *testing.T) {
 	t.Parallel()
 	const procedure = "/ping.v1.PingService/CountUp"
-	for _, name := range []string{"native", "compat"} {
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		newHandler func(string, <-chan struct{}) *Handler
+		wantExtra  []string
+	}{
+		{name: "native", newHandler: newNativeEarlyHeaderHandler},
+		{name: "compat", newHandler: newCompatEarlyHeaderHandler, wantExtra: []string{"a", "b"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			headersRead := make(chan struct{})
-			waitForClient := func(ctx context.Context) error {
-				select {
-				case <-headersRead:
-					return nil
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-			msg := &pingv1.CountUpResponse{Number: 42}
-			var handler *Handler
-			if name == "native" {
-				handler = NewServerStreamHandler(procedure, func() any { return &pingv1.CountUpRequest{} },
-					func(ctx context.Context, _ *Request, stream *ServerStream) error {
-						if err := SendHeader(ctx, http.Header{"x-early": {"1"}}); err != nil {
-							return err
-						}
-						if err := waitForClient(ctx); err != nil {
-							return err
-						}
-						if err := SetTrailer(ctx, http.Header{"X-End": {"done"}}); err != nil {
-							return err
-						}
-						return stream.Send(msg)
-					})
-			} else {
-				handler = NewCompatStreamHandler(procedure, nil, StreamTypeServer, func(_ any, stream grpc.ServerStream) error {
-					if err := stream.RecvMsg(&pingv1.CountUpRequest{}); err != nil {
-						return err
-					}
-					if err := stream.SetHeader(metadata.Pairs("x-early", "1")); err != nil {
-						return err
-					}
-					if err := stream.SendHeader(metadata.Pairs("x-extra", "a", "x-extra", "b")); err != nil {
-						return err
-					}
-					if err := waitForClient(stream.Context()); err != nil {
-						return err
-					}
-					stream.SetTrailer(metadata.Pairs("x-end", "done"))
-					return stream.SendMsg(msg)
-				})
-			}
+			handler := test.newHandler(procedure, headersRead)
 			server := httptest.NewUnstartedServer(handler)
 			server.EnableHTTP2 = true
 			server.StartTLS()
@@ -150,9 +116,7 @@ func TestStreamSendHeaderBeforeMessage(t *testing.T) {
 			header := stream.ResponseHeader()
 			close(headersRead)
 			assert.Equal(t, header.Values("X-Early"), []string{"1"})
-			if name == "compat" {
-				assert.Equal(t, header.Values("X-Extra"), []string{"a", "b"})
-			}
+			assert.Equal(t, header.Values("X-Extra"), test.wantExtra)
 			got := &pingv1.CountUpResponse{}
 			assert.True(t, stream.Receive(got))
 			assert.Equal(t, got.Number, int64(42))
@@ -160,6 +124,50 @@ func TestStreamSendHeaderBeforeMessage(t *testing.T) {
 			assert.Nil(t, stream.Err())
 			assert.Equal(t, stream.ResponseTrailer().Values("X-End"), []string{"done"})
 		})
+	}
+}
+
+func newNativeEarlyHeaderHandler(procedure string, headersRead <-chan struct{}) *Handler {
+	return NewServerStreamHandler(procedure, func() any { return &pingv1.CountUpRequest{} },
+		func(ctx context.Context, _ *Request, stream *ServerStream) error {
+			if err := SendHeader(ctx, http.Header{"x-early": {"1"}}); err != nil {
+				return err
+			}
+			if err := waitForHeadersRead(ctx, headersRead); err != nil {
+				return err
+			}
+			if err := SetTrailer(ctx, http.Header{"X-End": {"done"}}); err != nil {
+				return err
+			}
+			return stream.Send(&pingv1.CountUpResponse{Number: 42})
+		})
+}
+
+func newCompatEarlyHeaderHandler(procedure string, headersRead <-chan struct{}) *Handler {
+	return NewCompatStreamHandler(procedure, nil, StreamTypeServer, func(_ any, stream grpc.ServerStream) error {
+		if err := stream.RecvMsg(&pingv1.CountUpRequest{}); err != nil {
+			return err
+		}
+		if err := stream.SetHeader(metadata.Pairs("x-early", "1")); err != nil {
+			return err
+		}
+		if err := stream.SendHeader(metadata.Pairs("x-extra", "a", "x-extra", "b")); err != nil {
+			return err
+		}
+		if err := waitForHeadersRead(stream.Context(), headersRead); err != nil {
+			return err
+		}
+		stream.SetTrailer(metadata.Pairs("x-end", "done"))
+		return stream.SendMsg(&pingv1.CountUpResponse{Number: 42})
+	})
+}
+
+func waitForHeadersRead(ctx context.Context, headersRead <-chan struct{}) error {
+	select {
+	case <-headersRead:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
