@@ -238,7 +238,6 @@ func Test_MergeProviderUrl(t *testing.T) {
 	assert.Len(t, registryDirectory.snapshotCacheInvokers(), 1)
 	invokers := registryDirectory.snapshotCacheInvokers()
 	if len(invokers) > 0 {
-		// The reference URL's cluster ("mock") wins over the provider's ("mock1").
 		assert.Equal(t, "mock", invokers[0].GetURL().GetParam(constant.ClusterKey, ""))
 	}
 }
@@ -586,7 +585,6 @@ func TestRefreshConfiguratorsUseLatestBatch(t *testing.T) {
 		}, func() {})
 
 		require.Len(t, registryDirectory.snapshotCacheInvokers(), 2)
-		// Before any override, the reference URL's cluster ("mock") wins over the provider's.
 		assert.Equal(t, "mock", findInvokerURLByPort(t, registryDirectory, "20011").GetParam(constant.ClusterKey, ""))
 		assert.Equal(t, "mock", findInvokerURLByPort(t, registryDirectory, "20012").GetParam(constant.ClusterKey, ""))
 

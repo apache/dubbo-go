@@ -1498,8 +1498,6 @@ func TestMergeURLWithMethodParams(t *testing.T) {
 	assert.Equal(t, "5000", mergedUrl.GetParam("methods.testMethod."+constant.TimeoutKey, ""))
 }
 
-// The reference URL wins for loadbalance, cluster, retries and timeout even when it
-// lists no methods, which is what Client.Dial and DialWithService build.
 func TestMergeURLReferenceParamsWinWithoutMethods(t *testing.T) {
 	serviceUrlParams := url.Values{}
 	serviceUrlParams.Set(constant.LoadbalanceKey, "random")
@@ -1525,7 +1523,6 @@ func TestMergeURLReferenceParamsWinWithoutMethods(t *testing.T) {
 		assert.Len(t, mergedUrl.Methods, len(methods))
 	}
 
-	// Keys the reference URL leaves empty keep the provider's value.
 	emptyRef, _ := NewURL("mock1://127.0.0.1:1111")
 	mergedUrl := serviceUrl.MergeURL(emptyRef)
 	assert.Equal(t, "random", mergedUrl.GetParam(constant.LoadbalanceKey, ""))
