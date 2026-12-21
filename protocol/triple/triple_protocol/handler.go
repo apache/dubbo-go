@@ -55,6 +55,13 @@ type Handler struct {
 	cors             *CorsConfig // CORS policy
 }
 
+// newHandlerContext exposes request headers and the response connection to
+// the context-based metadata helpers for both unary and streaming handlers.
+func newHandlerContext(ctx context.Context, conn StreamingHandlerConn) context.Context {
+	ctx = newIncomingContext(ctx, conn.RequestHeader())
+	return context.WithValue(ctx, handlerOutgoingKey{}, conn)
+}
+
 // NewUnaryHandler constructs a [Handler] for a request-response procedure.
 func NewUnaryHandler(
 	procedure string,
@@ -120,9 +127,7 @@ func generateUnaryHandlerFunc(
 		request.spec = conn.Spec()
 		request.peer = conn.Peer()
 		request.header = conn.RequestHeader()
-		// Expose incoming headers through context for user logic via FromIncomingContext.
-		ctx = newIncomingContext(ctx, conn.RequestHeader())
-		ctx = context.WithValue(ctx, handlerOutgoingKey{}, conn)
+		ctx = newHandlerContext(ctx, conn)
 
 		response, err := untyped(ctx, request)
 
@@ -176,8 +181,7 @@ func generateClientStreamHandlerFunc(
 ) StreamingHandlerFunc {
 	implementation := func(ctx context.Context, conn StreamingHandlerConn) error {
 		stream := &ClientStream{conn: conn}
-		// Expose incoming headers through context for user logic via FromIncomingContext.
-		ctx = newIncomingContext(ctx, conn.RequestHeader())
+		ctx = newHandlerContext(ctx, conn)
 		res, err := streamFunc(ctx, stream)
 
 		if outgoingData := ExtractFromOutgoingContext(ctx); outgoingData != nil {
@@ -241,8 +245,7 @@ func generateServerStreamHandlerFunc(
 		if err := conn.Receive(req); err != nil {
 			return err
 		}
-		// Expose incoming headers through context for user logic via FromIncomingContext.
-		ctx = newIncomingContext(ctx, conn.RequestHeader())
+		ctx = newHandlerContext(ctx, conn)
 		err := streamFunc(
 			ctx,
 			&Request{
@@ -299,8 +302,7 @@ func generateBidiStreamHandlerFunc(
 	interceptor Interceptor,
 ) StreamingHandlerFunc {
 	implementation := func(ctx context.Context, conn StreamingHandlerConn) error {
-		// Expose incoming headers through context for user logic via FromIncomingContext.
-		ctx = newIncomingContext(ctx, conn.RequestHeader())
+		ctx = newHandlerContext(ctx, conn)
 		err := streamFunc(ctx, &BidiStream{conn: conn})
 		if err != nil {
 			return err

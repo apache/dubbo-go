@@ -19,6 +19,8 @@ package triple_protocol
 
 import (
 	"context"
+	"net/http"
+	"strings"
 )
 
 import (
@@ -31,22 +33,47 @@ import (
 )
 
 type compatHandlerStream struct {
-	ctx  context.Context
-	conn StreamingHandlerConn
+	ctx        context.Context
+	conn       StreamingHandlerConn
+	headerSent bool
 }
 
 func (c *compatHandlerStream) SetHeader(md metadata.MD) error {
-	// todo(DMwangnima): add header method for streaming
+	if c.headerSent {
+		return errorf(CodeInternal, "triple: response headers already sent")
+	}
+	appendGRPCMetadata(c.conn.ResponseHeader(), md)
 	return nil
 }
 
 func (c *compatHandlerStream) SendHeader(md metadata.MD) error {
-	// todo(DMwangnima): add header method for streaming
-	return nil
+	if err := c.SetHeader(md); err != nil {
+		return err
+	}
+	// A nil message flushes the buffered headers without writing a message frame.
+	return c.SendMsg(nil)
 }
 
 func (c *compatHandlerStream) SetTrailer(md metadata.MD) {
-	// todo(DMwangnima): add trailer method for streaming
+	appendGRPCMetadata(c.conn.ResponseTrailer(), md)
+}
+
+// gRPC metadata uses lowercase keys and raw binary values. The connection
+// expects HTTP headers with canonical keys and base64-encoded binary values.
+func appendGRPCMetadata(dst http.Header, md metadata.MD) {
+	for key, values := range md {
+		if IsReservedHeader(key) {
+			continue
+		}
+		key = http.CanonicalHeaderKey(key)
+		binary := strings.HasSuffix(key, "-Bin")
+		for _, value := range values {
+			if binary {
+				value = EncodeBinaryHeader([]byte(value))
+			}
+			addHeaderCanonical(dst, key, value)
+		}
+	}
 }
 
 func (c *compatHandlerStream) Context() context.Context {
@@ -58,6 +85,7 @@ func (c *compatHandlerStream) SetContext(ctx context.Context) {
 }
 
 func (c *compatHandlerStream) SendMsg(m any) error {
+	c.headerSent = true
 	return c.conn.Send(m)
 }
 
@@ -72,9 +100,8 @@ func (c *compatHandlerStream) RecvMsg(m any) error {
 // injected into the context as gRPC-compatible metadata together with the
 // [constant.TripleGoInterfaceName] value. When an [Interceptor] is provided,
 // it wraps the whole implementation, so it runs before the metadata
-// injection. Note that SetHeader, SendHeader and SetTrailer on the adapted
-// [grpc.ServerStream] are no-ops: metadata set through them is silently
-// dropped.
+// injection. SetHeader buffers response metadata until SendHeader or the
+// first message. SetTrailer appends metadata sent with the final status.
 func NewCompatStreamHandler(
 	procedure string,
 	srv any,
