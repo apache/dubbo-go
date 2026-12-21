@@ -56,6 +56,9 @@ func TestStreamingHandlerMetadata(t *testing.T) {
 				assert.Nil(t, SetHeader(ctx, http.Header{"X-Header": {"one"}}))
 				assert.Equal(t, conn.sendCalls, 0)
 				assert.Nil(t, SendHeader(ctx, http.Header{"X-Header": {"two"}}))
+				late := http.Header{"X-Header": {"late"}}
+				assert.Equal(t, CodeOf(SetHeader(ctx, late)), CodeInternal)
+				assert.Equal(t, CodeOf(SendHeader(ctx, late)), CodeInternal)
 				assert.Equal(t, conn.sendCalls, 1)
 				assert.Nil(t, SetTrailer(ctx, http.Header{"X-Trailer": {"end"}}))
 			}
@@ -85,6 +88,100 @@ func TestStreamingHandlerMetadata(t *testing.T) {
 			assert.Equal(t, conn.requestHdr, http.Header{"X-Request": {"in"}})
 		})
 	}
+}
+
+func TestStreamHeaderAfterFirstMessage(t *testing.T) {
+	t.Parallel()
+	conn := newMockHandlerConn()
+	handle := generateBidiStreamHandlerFunc("CumSum", func(ctx context.Context, stream *BidiStream) error {
+		assert.Nil(t, stream.Send(&pingv1.CumSumResponse{}))
+		assert.Equal(t, CodeOf(SetHeader(ctx, http.Header{"X-Late": {"1"}})), CodeInternal)
+		assert.Equal(t, CodeOf(SendHeader(ctx, nil)), CodeInternal)
+		assert.Nil(t, SetTrailer(ctx, http.Header{"X-End": {"done"}}))
+		return stream.Send(&pingv1.CumSumResponse{})
+	}, nil)
+	assert.Nil(t, handle(t.Context(), conn))
+	assert.Equal(t, conn.sendCalls, 2)
+	assert.Equal(t, len(conn.responseHdr), 0)
+	assert.Equal(t, conn.responseTrlr.Get("X-End"), "done")
+}
+
+type earlyHeaderInterceptor struct{ UnaryInterceptorFunc }
+
+func (earlyHeaderInterceptor) WrapStreamingHandler(next StreamingHandlerFunc) StreamingHandlerFunc {
+	return func(ctx context.Context, conn StreamingHandlerConn) error {
+		if err := conn.Send(nil); err != nil {
+			return err
+		}
+		// An interceptor may expose only the public connection interface.
+		return next(ctx, struct{ StreamingHandlerConn }{conn})
+	}
+}
+
+func TestStreamHeaderAfterInterceptorFlush(t *testing.T) {
+	t.Parallel()
+	conn := newMockHandlerConn()
+	handle := generateServerStreamHandlerFunc("CountUp", func() any { return &pingv1.CountUpRequest{} },
+		func(ctx context.Context, _ *Request, _ *ServerStream) error {
+			return SetHeader(ctx, http.Header{"X-Late": {"1"}})
+		}, earlyHeaderInterceptor{})
+	assert.Equal(t, CodeOf(handle(t.Context(), conn)), CodeInternal)
+	assert.Equal(t, len(conn.responseHdr), 0)
+	assert.Equal(t, conn.sendCalls, 1)
+}
+
+func TestClientStreamResponseHeaders(t *testing.T) {
+	t.Parallel()
+	t.Run("buffered", func(t *testing.T) {
+		res, err := callSumWithHeaders(t, SetHeader, "ok")
+		assert.Nil(t, err)
+		assert.Equal(t, res.Header().Get("X-Result"), "ok")
+		assert.Equal(t, res.Msg.(*pingv1.SumResponse).Sum, int64(42))
+	})
+	t.Run("flushed", func(t *testing.T) {
+		res, err := callSumWithHeaders(t, SendHeader, "")
+		assert.Nil(t, err)
+		assert.Equal(t, res.Msg.(*pingv1.SumResponse).Sum, int64(42))
+	})
+	t.Run("late result header", func(t *testing.T) {
+		res, err := callSumWithHeaders(t, SendHeader, "late")
+		assert.Equal(t, CodeOf(err), CodeInternal)
+		assert.Equal(t, res.Header().Get("X-Result"), "")
+		assert.Equal(t, res.Msg.(*pingv1.SumResponse).Sum, int64(0))
+	})
+}
+
+func callSumWithHeaders(t *testing.T, writeHeader func(context.Context, http.Header) error, resultHeader string) (*Response, error) {
+	t.Helper()
+	handler := NewClientStreamHandler("/ping.v1.PingService/Sum", func(ctx context.Context, stream *ClientStream) (*Response, error) {
+		if !stream.Receive(&pingv1.SumRequest{}) {
+			return nil, stream.Err()
+		}
+		if err := writeHeader(ctx, http.Header{"X-Early": {"1"}}); err != nil {
+			return nil, err
+		}
+		res := NewResponse(&pingv1.SumResponse{Sum: 42})
+		if resultHeader != "" {
+			res.Header().Set("X-Result", resultHeader)
+		}
+		res.Trailer().Set("X-End", "done")
+		return res, nil
+	})
+	server := httptest.NewUnstartedServer(handler)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client := NewClient(server.Client(), server.URL+"/ping.v1.PingService")
+	stream, err := client.CallClientStream(ctx, "Sum")
+	assert.Nil(t, err)
+	assert.Nil(t, stream.Send(&pingv1.SumRequest{Number: 42}))
+	res := NewResponse(&pingv1.SumResponse{})
+	err = stream.CloseAndReceive(res)
+	assert.Equal(t, res.Header().Get("X-Early"), "1")
+	assert.Equal(t, res.Trailer().Get("X-End"), "done")
+	return res, err
 }
 
 // The handler cannot send the first message until the client sees its headers.

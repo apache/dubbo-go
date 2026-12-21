@@ -239,10 +239,22 @@ func FromIncomingContext(ctx context.Context) (http.Header, bool) {
 	}
 }
 
-// SetHeader appends response headers from a server handler. The headers are
-// buffered and sent with the response instead of being sent immediately.
-// It returns a [CodeInternal] error if called outside a Triple handler
-// context.
+func handlerHeaderConn(ctx context.Context, method string) (StreamingHandlerConn, error) {
+	conn, ok := ctx.Value(handlerOutgoingKey{}).(StreamingHandlerConn)
+	if !ok {
+		return nil, errorf(CodeInternal, "triple: handler outgoing context not found; %s must be called within a Triple handler", method)
+	}
+	if tracked, ok := ctx.Value(streamHeaderKey{}).(*headerTrackingConn); ok && tracked.headerSent {
+		return nil, errorf(CodeInternal, "triple: response headers already sent")
+	}
+	return conn, nil
+}
+
+// SetHeader buffers response headers until [SendHeader] or the first response
+// message. In streaming handlers it returns a [CodeInternal] error after the
+// first send, including a header-only Send(nil). Use [SetTrailer] for metadata
+// that becomes available later. Calling SetHeader outside a Triple handler
+// also returns [CodeInternal].
 //
 // For example:
 //
@@ -256,9 +268,9 @@ func FromIncomingContext(ctx context.Context) (http.Header, bool) {
 // This API follows the same pattern as grpc metadata:
 // https://github.com/grpc/grpc-go/blob/master/Documentation/grpc-metadata.md#unary-call-2.
 func SetHeader(ctx context.Context, header http.Header) error {
-	conn, ok := ctx.Value(handlerOutgoingKey{}).(StreamingHandlerConn)
-	if !ok {
-		return errorf(CodeInternal, "triple: handler outgoing context not found; SetHeader must be called within a Triple handler")
+	conn, err := handlerHeaderConn(ctx, "SetHeader")
+	if err != nil {
+		return err
 	}
 	mergeHeaders(conn.ResponseHeader(), header)
 	return nil
@@ -290,8 +302,9 @@ func SetTrailer(ctx context.Context, trailer http.Header) error {
 
 // SendHeader appends response headers from a server handler and sends them
 // immediately. This is useful for streaming handlers that need to flush headers
-// before the first message. It returns a [CodeInternal] error if called
-// outside a Triple handler context.
+// before the first message. In streaming handlers it may only be called once,
+// before the first send. A late or repeated call returns [CodeInternal].
+// Calling SendHeader outside a Triple handler also returns [CodeInternal].
 //
 // For example:
 //
@@ -305,9 +318,9 @@ func SetTrailer(ctx context.Context, trailer http.Header) error {
 // This API follows the same pattern as grpc metadata:
 // https://github.com/grpc/grpc-go/blob/master/Documentation/grpc-metadata.md#unary-call-2.
 func SendHeader(ctx context.Context, header http.Header) error {
-	conn, ok := ctx.Value(handlerOutgoingKey{}).(StreamingHandlerConn)
-	if !ok {
-		return errorf(CodeInternal, "triple: handler outgoing context not found; SendHeader must be called within a Triple handler")
+	conn, err := handlerHeaderConn(ctx, "SendHeader")
+	if err != nil {
+		return err
 	}
 	mergeHeaders(conn.ResponseHeader(), header)
 	return conn.Send(nil)

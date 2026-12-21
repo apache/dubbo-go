@@ -149,7 +149,38 @@ func generateUnaryHandlerFunc(
 	return implementation
 }
 
+// headerTrackingConn observes the first Send, including a header-only Send(nil).
+// Keep this state private so existing StreamingHandlerConn implementations
+// and interceptor wrappers don't need to implement another method.
+type headerTrackingConn struct {
+	StreamingHandlerConn
+	headerSent bool
+}
+
+func (c *headerTrackingConn) Send(msg any) error {
+	// A failed send may already have committed the headers to the transport.
+	c.headerSent = true
+	return c.StreamingHandlerConn.Send(msg)
+}
+
+type streamHeaderKey struct{}
+
+func wrapStreamingHandler(implementation StreamingHandlerFunc, interceptor Interceptor) StreamingHandlerFunc {
+	if interceptor != nil {
+		implementation = interceptor.WrapStreamingHandler(implementation)
+	}
+	return func(ctx context.Context, conn StreamingHandlerConn) error {
+		// Track sends before invoking interceptors. Keep the tracker in the
+		// context because an interceptor can wrap the connection passed to next.
+		tracked := &headerTrackingConn{StreamingHandlerConn: conn}
+		return implementation(context.WithValue(ctx, streamHeaderKey{}, tracked), tracked)
+	}
+}
+
 // NewClientStreamHandler constructs a [Handler] for a client streaming procedure.
+// After [SendHeader], leave the returned [Response] headers empty. Returning
+// additional headers fails the RPC with [CodeInternal]. Use [Response.Trailer]
+// for metadata that becomes available after sending headers.
 func NewClientStreamHandler(
 	procedure string,
 	streamFunc func(context.Context, *ClientStream) (*Response, error),
@@ -197,15 +228,15 @@ func generateClientStreamHandlerFunc(
 			panic(fmt.Sprintf("%s returned nil *triple.Response and nil error", procedure)) //nolint: forbidigo
 		}
 
-		mergeHeaders(conn.ResponseHeader(), res.header)
 		mergeHeaders(conn.ResponseTrailer(), res.trailer)
+		if len(res.header) > 0 {
+			if err := SetHeader(ctx, res.header); err != nil {
+				return err
+			}
+		}
 		return conn.Send(res.Msg)
 	}
-	if interceptor != nil {
-		implementation = interceptor.WrapStreamingHandler(implementation)
-	}
-
-	return implementation
+	return wrapStreamingHandler(implementation, interceptor)
 }
 
 // NewServerStreamHandler constructs a [Handler] for a server streaming procedure.
@@ -264,11 +295,7 @@ func generateServerStreamHandlerFunc(
 		}
 		return nil
 	}
-	if interceptor != nil {
-		implementation = interceptor.WrapStreamingHandler(implementation)
-	}
-
-	return implementation
+	return wrapStreamingHandler(implementation, interceptor)
 }
 
 // NewBidiStreamHandler constructs a [Handler] for a bidirectional streaming procedure.
@@ -312,11 +339,7 @@ func generateBidiStreamHandlerFunc(
 		}
 		return nil
 	}
-	if interceptor != nil {
-		implementation = interceptor.WrapStreamingHandler(implementation)
-	}
-
-	return implementation
+	return wrapStreamingHandler(implementation, interceptor)
 }
 
 func (h *Handler) processImplementation(identifier string, implementation StreamingHandlerFunc) {
