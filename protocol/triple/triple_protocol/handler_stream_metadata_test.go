@@ -268,32 +268,58 @@ func waitForHeadersRead(ctx context.Context, headersRead <-chan struct{}) error 
 	}
 }
 
+func runCompatStream(t *testing.T, conn StreamingHandlerConn, interceptor Interceptor, check func(grpc.ServerStream)) {
+	t.Helper()
+	handle := generateCompatStreamHandlerFunc("Ping", nil, func(_ any, stream grpc.ServerStream) error {
+		check(stream)
+		return nil
+	}, interceptor)
+	assert.Nil(t, handle(t.Context(), conn))
+}
+
+func TestCompatStreamHeaderAfterInterceptorFlush(t *testing.T) {
+	t.Parallel()
+	conn := newMockHandlerConn()
+	runCompatStream(t, conn, earlyHeaderInterceptor{}, func(stream grpc.ServerStream) {
+		late := metadata.Pairs("x-late", "1")
+		assert.Equal(t, CodeOf(stream.SetHeader(late)), CodeInternal)
+		assert.Equal(t, CodeOf(stream.SendHeader(late)), CodeInternal)
+		stream.SetTrailer(metadata.Pairs("x-end", "done"))
+	})
+	assert.Equal(t, conn.sendCalls, 1)
+	assert.Equal(t, len(conn.responseHdr), 0)
+	assert.Equal(t, conn.responseTrlr.Get("X-End"), "done")
+}
+
 func TestCompatStreamResponseMetadata(t *testing.T) {
 	t.Parallel()
 	conn := newMockHandlerConn()
-	stream := &compatHandlerStream{conn: conn}
-	assert.Nil(t, stream.SetHeader(metadata.Pairs("x-id", "one", "x-data-bin", "\x00\xff")))
-	assert.Nil(t, stream.SetHeader(metadata.Pairs("x-id", "two", "content-type", "ignored")))
-	assert.Equal(t, conn.sendCalls, 0)
-	assert.Nil(t, stream.SendHeader(metadata.Pairs("x-id", "three")))
+	runCompatStream(t, conn, nil, func(stream grpc.ServerStream) {
+		assert.Nil(t, stream.SetHeader(metadata.Pairs("x-id", "one", "x-data-bin", "\x00\xff")))
+		assert.Nil(t, stream.SetHeader(metadata.Pairs("x-id", "two", "content-type", "ignored")))
+		assert.Equal(t, conn.sendCalls, 0)
+		assert.Nil(t, stream.SendHeader(metadata.Pairs("x-id", "three")))
+		assert.Equal(t, CodeOf(stream.SendHeader(nil)), CodeInternal)
+		stream.SetTrailer(metadata.Pairs("x-end", "one", "grpc-status", "13"))
+		stream.SetTrailer(metadata.Pairs("x-end", "two"))
+	})
+	assert.Equal(t, conn.sendCalls, 1)
 	assert.Equal(t, conn.responseHdr.Values("X-Id"), []string{"one", "two", "three"})
 	assert.Equal(t, conn.responseHdr.Get("X-Data-Bin"), "AP8")
 	assert.Equal(t, conn.responseHdr.Get("Content-Type"), "")
-
-	assert.NotNil(t, stream.SendHeader(nil))
-	assert.Equal(t, conn.sendCalls, 1)
-	stream.SetTrailer(metadata.Pairs("x-end", "one", "grpc-status", "13"))
-	stream.SetTrailer(metadata.Pairs("x-end", "two"))
 	assert.Equal(t, conn.responseTrlr, http.Header{"X-End": {"one", "two"}})
 }
 
 func TestCompatStreamHeaderAfterMessage(t *testing.T) {
 	t.Parallel()
 	conn := newMockHandlerConn()
-	stream := &compatHandlerStream{conn: conn}
-	assert.Nil(t, stream.SendMsg(&pingv1.PingResponse{}))
-	assert.NotNil(t, stream.SetHeader(metadata.Pairs("x-late", "1")))
-	assert.NotNil(t, stream.SendHeader(nil))
+	runCompatStream(t, conn, nil, func(stream grpc.ServerStream) {
+		assert.Nil(t, stream.SendMsg(&pingv1.PingResponse{}))
+		// Replacing the application context must not reset the stream's send state.
+		stream.(grpc.CtxSetterStream).SetContext(t.Context())
+		assert.Equal(t, CodeOf(stream.SetHeader(metadata.Pairs("x-late", "1"))), CodeInternal)
+		assert.Equal(t, CodeOf(stream.SendHeader(nil)), CodeInternal)
+	})
 	assert.Equal(t, conn.sendCalls, 1)
 	assert.Equal(t, len(conn.responseHdr), 0)
 }
@@ -302,7 +328,9 @@ func TestCompatStreamSendHeaderError(t *testing.T) {
 	t.Parallel()
 	sendErr := errors.New("flush failed")
 	conn := &stubHandlerConn{sendErr: sendErr}
-	stream := &compatHandlerStream{conn: conn}
-	assert.ErrorIs(t, stream.SendHeader(nil), sendErr)
+	runCompatStream(t, conn, nil, func(stream grpc.ServerStream) {
+		assert.ErrorIs(t, stream.SendHeader(nil), sendErr)
+		assert.Equal(t, CodeOf(stream.SendHeader(nil)), CodeInternal)
+	})
 	assert.Equal(t, conn.sent, []any{nil})
 }

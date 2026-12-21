@@ -163,7 +163,20 @@ func (c *headerTrackingConn) Send(msg any) error {
 	return c.StreamingHandlerConn.Send(msg)
 }
 
+func (c *headerTrackingConn) checkHeaderWrite() error {
+	// Unary handlers use the same header helpers without a stream tracker.
+	if c != nil && c.headerSent {
+		return errorf(CodeInternal, "triple: response headers already sent")
+	}
+	return nil
+}
+
 type streamHeaderKey struct{}
+
+func streamHeaderTracker(ctx context.Context) *headerTrackingConn {
+	tracked, _ := ctx.Value(streamHeaderKey{}).(*headerTrackingConn)
+	return tracked
+}
 
 func wrapStreamingHandler(implementation StreamingHandlerFunc, interceptor Interceptor) StreamingHandlerFunc {
 	if interceptor != nil {

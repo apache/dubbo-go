@@ -244,8 +244,8 @@ func handlerHeaderConn(ctx context.Context, method string) (StreamingHandlerConn
 	if !ok {
 		return nil, errorf(CodeInternal, "triple: handler outgoing context not found; %s must be called within a Triple handler", method)
 	}
-	if tracked, ok := ctx.Value(streamHeaderKey{}).(*headerTrackingConn); ok && tracked.headerSent {
-		return nil, errorf(CodeInternal, "triple: response headers already sent")
+	if err := streamHeaderTracker(ctx).checkHeaderWrite(); err != nil {
+		return nil, err
 	}
 	return conn, nil
 }
