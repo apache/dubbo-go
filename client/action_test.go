@@ -282,6 +282,45 @@ func TestReferenceTimeoutPrecedence(t *testing.T) {
 	}
 }
 
+// The consumer's timeout, retries and loadbalance must override the values carried by
+// the provider URL for Dial (no method names) exactly as they do for DialWithInfo.
+func TestDialReferenceParamsOverrideProviderURL(t *testing.T) {
+	p := &timeoutCaptureProtocol{}
+	extension.SetProtocol("param-override", func() base.Protocol { return p })
+	extension.SetCluster("param-override", func() cluster.Cluster { return timeoutCaptureCluster{} })
+	t.Cleanup(func() { extension.UnregisterProtocol("param-override") })
+
+	cli, err := NewClient()
+	require.NoError(t, err)
+
+	opts := []ReferenceOption{
+		WithProtocol("param-override"),
+		WithURL("param-override://127.0.0.1:20000/example.GreetService?timeout=10s&retries=5&loadbalance=random"),
+		WithFilter("-default"),
+		WithCluster("param-override"),
+		WithRequestTimeout(time.Second),
+		WithRetries(0),
+		WithLoadBalance("roundrobin"),
+	}
+	dials := map[string]func() (*Connection, error){
+		"Dial": func() (*Connection, error) { return cli.Dial("example.GreetService", opts...) },
+		"DialWithInfo": func() (*Connection, error) {
+			info := &ClientInfo{InterfaceName: "example.GreetService", MethodNames: []string{"SayHello"}}
+			return cli.DialWithInfo("example.GreetService", info, opts...)
+		},
+	}
+	for name, dial := range dials {
+		t.Run(name, func(t *testing.T) {
+			_, err := dial()
+			require.NoError(t, err)
+			require.NotNil(t, p.captured)
+			require.Equal(t, "1s", p.captured.GetParam(constant.TimeoutKey, ""))
+			require.Equal(t, "0", p.captured.GetParam(constant.RetriesKey, ""))
+			require.Equal(t, "roundrobin", p.captured.GetParam(constant.LoadbalanceKey, ""))
+		})
+	}
+}
+
 func TestDialRequestTimeoutDoesNotLeakAcrossDials(t *testing.T) {
 	p := &timeoutCaptureProtocol{}
 	extension.SetProtocol("timeout-leak", func() base.Protocol { return p })

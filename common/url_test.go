@@ -1498,6 +1498,40 @@ func TestMergeURLWithMethodParams(t *testing.T) {
 	assert.Equal(t, "5000", mergedUrl.GetParam("methods.testMethod."+constant.TimeoutKey, ""))
 }
 
+// The reference URL wins for loadbalance, cluster, retries and timeout even when it
+// lists no methods, which is what Client.Dial and DialWithService build.
+func TestMergeURLReferenceParamsWinWithoutMethods(t *testing.T) {
+	serviceUrlParams := url.Values{}
+	serviceUrlParams.Set(constant.LoadbalanceKey, "random")
+	serviceUrlParams.Set(constant.ClusterKey, "failover")
+	serviceUrlParams.Set(constant.RetriesKey, "5")
+	serviceUrlParams.Set(constant.TimeoutKey, "10s")
+	serviceUrl, _ := NewURL("mock2://127.0.0.1:20000", WithParams(serviceUrlParams))
+
+	referenceUrlParams := url.Values{}
+	referenceUrlParams.Set(constant.LoadbalanceKey, "roundrobin")
+	referenceUrlParams.Set(constant.ClusterKey, "failfast")
+	referenceUrlParams.Set(constant.RetriesKey, "0")
+	referenceUrlParams.Set(constant.TimeoutKey, "1s")
+
+	for _, methods := range [][]string{nil, {"SayHello"}} {
+		referenceUrl, _ := NewURL("mock1://127.0.0.1:1111", WithParams(referenceUrlParams), WithMethods(methods))
+
+		mergedUrl := serviceUrl.MergeURL(referenceUrl)
+		assert.Equal(t, "roundrobin", mergedUrl.GetParam(constant.LoadbalanceKey, ""), "methods=%v", methods)
+		assert.Equal(t, "failfast", mergedUrl.GetParam(constant.ClusterKey, ""), "methods=%v", methods)
+		assert.Equal(t, "0", mergedUrl.GetParam(constant.RetriesKey, ""), "methods=%v", methods)
+		assert.Equal(t, "1s", mergedUrl.GetParam(constant.TimeoutKey, ""), "methods=%v", methods)
+		assert.Len(t, mergedUrl.Methods, len(methods))
+	}
+
+	// Keys the reference URL leaves empty keep the provider's value.
+	emptyRef, _ := NewURL("mock1://127.0.0.1:1111")
+	mergedUrl := serviceUrl.MergeURL(emptyRef)
+	assert.Equal(t, "random", mergedUrl.GetParam(constant.LoadbalanceKey, ""))
+	assert.Equal(t, "10s", mergedUrl.GetParam(constant.TimeoutKey, ""))
+}
+
 func TestMergeURLKeepsProviderTimestampAsRemoteTimestamp(t *testing.T) {
 	serviceUrl, _ := NewURL("mock2://127.0.0.1:20000", WithParamsValue(constant.TimestampKey, "1700000000"))
 	referenceUrl, _ := NewURL("mock1://127.0.0.1:1111", WithParamsValue(constant.TimestampKey, "1600000000"))
