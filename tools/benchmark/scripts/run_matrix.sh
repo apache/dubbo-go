@@ -36,6 +36,8 @@
 #   WARMUP         warmup of each case (default 15s)
 #   DURATION       measurement of each case (default 30s)
 #   SERVER_CPUS, CLIENT_CPUS, SERVER_PROCS, CLIENT_PROCS as in run_ramp.sh
+#   SERVER_GOGC, SERVER_GOMEMLIMIT, SERVER_PGO, CLIENT_GOGC, CLIENT_GOMEMLIMIT,
+#   CLIENT_PGO     Go runtime and build knobs, see tuning.sh
 #
 # A case fails when its server or client fails, when the client writes no
 # result or when no call succeeded; it is logged and skipped, and the script
@@ -74,6 +76,8 @@ trap 'exit 130' INT TERM
 
 # shellcheck source=SCRIPTDIR/common.sh
 source "$(dirname "$0")/common.sh"
+# shellcheck source=SCRIPTDIR/tuning.sh
+source "$(dirname "$0")/tuning.sh"
 
 # cpu_count prints how many CPUs a list such as 0,2-3 names.
 cpu_count() {
@@ -101,7 +105,7 @@ echo "[INFO] Building..."
 for framework in $FRAMEWORKS; do
     case "$framework" in
         dubbo-go)
-            (cd "$BASE_DIR/server/dubbo-go" && go build -o benchmark-dubbo-go .)
+            (cd "$BASE_DIR/server/dubbo-go" && go build ${SERVER_BUILD_FLAGS[@]+"${SERVER_BUILD_FLAGS[@]}"} -o benchmark-dubbo-go .)
             ;;
         grpc)
             (cd "$BASE_DIR/server/grpc" && go build -o benchmark-grpc .)
@@ -115,7 +119,7 @@ for framework in $FRAMEWORKS; do
             ;;
     esac
 done
-(cd "$BASE_DIR/client" && go build -o benchmark-client .)
+(cd "$BASE_DIR/client" && go build ${CLIENT_BUILD_FLAGS[@]+"${CLIENT_BUILD_FLAGS[@]}"} -o benchmark-client .)
 
 port_of() {
     local framework=$1
@@ -166,7 +170,12 @@ for size in $SIZES; do
             esac
 
             echo "[INFO] $name: starting server..."
-            ${SERVER_PIN[@]+"${SERVER_PIN[@]}"} "${server_cmd[@]}" > "$log.server.log" 2>&1 &
+            # The GC settings go to every Go server; the JVM has no use for them.
+            server_env=()
+            if [[ "$framework" != dubbo-java ]]; then
+                server_env=(${SERVER_ENV[@]+"${SERVER_ENV[@]}"})
+            fi
+            ${server_env[@]+"${server_env[@]}"} ${SERVER_PIN[@]+"${SERVER_PIN[@]}"} "${server_cmd[@]}" > "$log.server.log" 2>&1 &
             SERVER_PID=$!
             if ! wait_for_port "$port" || ! kill -0 "$SERVER_PID" 2>/dev/null; then
                 echo "[ERROR] $name: server failed to start, see $log.server.log" >&2
@@ -179,7 +188,7 @@ for size in $SIZES; do
             sleep 2
 
             echo "[INFO] $name: running $concurrency workers for $DURATION after $WARMUP warmup..."
-            if ! ${CLIENT_PIN[@]+"${CLIENT_PIN[@]}"} "$BASE_DIR/client/benchmark-client" \
+            if ! ${CLIENT_ENV[@]+"${CLIENT_ENV[@]}"} ${CLIENT_PIN[@]+"${CLIENT_PIN[@]}"} "$BASE_DIR/client/benchmark-client" \
                 --framework "$framework" \
                 --addr "127.0.0.1:$port" \
                 --payload "$size" \
