@@ -41,8 +41,10 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
+	_ "dubbo.apache.org/dubbo-go/v3/filter/graceful_shutdown"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
+	"dubbo.apache.org/dubbo-go/v3/protocol/protocolwrapper"
 	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
 )
 
@@ -328,6 +330,60 @@ func TestTripleInvokerForwardedErrorDropsAdaptiveRemaining(t *testing.T) {
 	require.ErrorAs(t, err, &triErr)
 	assert.Empty(t, triErr.Meta().Values(constant.AdaptiveServiceRemainingKey), "B's response does not carry C's report")
 	assert.Empty(t, resp.Trailer().Values(constant.AdaptiveServiceRemainingKey))
+}
+
+// newShutdownTestInvoker serves the unary methods of service and returns their
+// invoker, and the same invoker behind the consumer graceful-shutdown filter.
+func newShutdownTestInvoker(t *testing.T, service string, methods map[string]func(context.Context) error) (*TripleInvoker, base.Invoker) {
+	t.Helper()
+	mux := http.NewServeMux()
+	for method, handle := range methods {
+		mux.Handle("/"+service+"/"+method, tri.NewUnaryHandler("/"+service+"/"+method,
+			func() any { return new(emptypb.Empty) },
+			func(ctx context.Context, _ *tri.Request) (*tri.Response, error) {
+				return tri.NewResponse(new(emptypb.Empty)), handle(ctx)
+			}))
+	}
+	server := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
+	t.Cleanup(server.Close)
+	url, err := common.NewURL("tri://"+server.Listener.Addr().String()+"/"+service,
+		common.WithInterface(service),
+		common.WithParamsValue(constant.ReferenceFilterKey, constant.GracefulShutdownConsumerFilterKey))
+	require.NoError(t, err)
+	ti := newTestTripleInvoker(url, &clientManager{
+		isIDL:        true,
+		triClient:    tri.NewClient(newH2CClient(t), server.URL+"/"+service),
+		releaseCodec: func() error { return nil },
+	})
+	return ti, protocolwrapper.BuildInvokerChain(ti, constant.ReferenceFilterKey)
+}
+
+// TestTripleInvokerForwardedErrorDropsClosing checks that a provider that
+// returns a closing provider's error is not marked as closing, while the closing
+// provider is, whether its call succeeds or fails.
+func TestTripleInvokerForwardedErrorDropsClosing(t *testing.T) {
+	report := func(err error) func(context.Context) error {
+		return func(ctx context.Context) error {
+			tri.AppendToOutgoingContext(ctx, constant.GracefulShutdownClosingKey, "true")
+			return err
+		}
+	}
+	ti, closing := newShutdownTestInvoker(t, "closing.Succeeds", map[string]func(context.Context) error{"Call": report(nil)})
+	require.NoError(t, closing.Invoke(context.Background(), newUnaryInvocation("Call")).Error())
+	assert.False(t, ti.IsAvailable())
+
+	ti, closing = newShutdownTestInvoker(t, "closing.Fails", map[string]func(context.Context) error{
+		"Call": report(tri.NewError(tri.CodeBizError, errors.New("business failure"))),
+	})
+	relayTi, relay := newShutdownTestInvoker(t, "healthy.Relay", map[string]func(context.Context) error{
+		"Call": func(ctx context.Context) error {
+			return closing.Invoke(ctx, newUnaryInvocation("Call")).Error()
+		},
+	})
+	res := relay.Invoke(context.Background(), newUnaryInvocation("Call"))
+	assert.Equal(t, tri.CodeBizError, tri.CodeOf(res.Error()))
+	assert.False(t, ti.IsAvailable())
+	assert.True(t, relayTi.IsAvailable())
 }
 
 // TestDubbo3OutgoingMetadataDropsAdaptiveRemaining checks the request metadata of

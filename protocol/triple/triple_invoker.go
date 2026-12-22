@@ -252,9 +252,11 @@ func mergeAttachmentToOutgoing(ctx context.Context, inv base.Invocation) (contex
 
 // responseOnlyAttachmentKeys are attachments a provider reports to the consumer
 // with its result, and the consumer acts on: the remaining capacity read by the
-// adaptive service cluster.
+// adaptive service cluster, and the closing flag read by the graceful-shutdown
+// filter.
 var responseOnlyAttachmentKeys = []string{
 	constant.AdaptiveServiceRemainingKey,
+	constant.GracefulShutdownClosingKey,
 }
 
 // isResponseOnlyAttachment reports whether key, in any case, is one of
