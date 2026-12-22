@@ -354,8 +354,11 @@ func newShutdownTestInvoker(t *testing.T, service string, methods map[string]fun
 	}
 	server := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
 	t.Cleanup(server.Close)
+	// The filter keeps closing marks by URL, and a later server can get the same
+	// port, so the timestamp makes the URL unique.
 	url, err := common.NewURL("tri://"+server.Listener.Addr().String()+"/"+service,
 		common.WithInterface(service),
+		common.WithParamsValue(constant.TimestampKey, time.Now().Format(time.RFC3339Nano)),
 		common.WithParamsValue(constant.ReferenceFilterKey, constant.GracefulShutdownConsumerFilterKey))
 	require.NoError(t, err)
 	ti := newTestTripleInvoker(url, &clientManager{
@@ -433,10 +436,6 @@ func TestClosingCallsDoNotWaitForOpenCall(t *testing.T) {
 		}
 	}
 	ti, invoker := newShutdownTestInvoker(t, "closing.Drain", methods)
-	for _, open := range release {
-		t.Cleanup(open)
-	}
-
 	extension.SetProtocol(protocolwrapper.FILTER, func() base.Protocol { return fixedProtocol{invoker: invoker} })
 	t.Cleanup(func() { extension.SetProtocol(protocolwrapper.FILTER, protocolwrapper.GetProtocol) })
 	registryURL := common.NewURLWithOptions(common.WithProtocol("mock"))
@@ -445,6 +444,12 @@ func TestClosingCallsDoNotWaitForOpenCall(t *testing.T) {
 	require.NoError(t, err)
 	dir, err := directory.NewRegistryDirectory(registryURL, mockRegistry)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		for _, open := range release {
+			open()
+		}
+		dir.Destroy()
+	})
 	dir.(*directory.RegistryDirectory).Notify(&registry.ServiceEvent{Action: remoting.EventTypeAdd, Service: ti.GetURL().Clone()})
 
 	done := map[string]chan result.Result{}
