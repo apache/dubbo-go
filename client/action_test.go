@@ -193,6 +193,33 @@ func TestProcessURLRejectsInvalidUserURL(t *testing.T) {
 	require.Contains(t, err.Error(), "url configuration error")
 }
 
+func TestProcessURLKeepsUserURLConnections(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reference string
+		want      string
+	}{
+		"reference unset": {want: "4"},
+		"reference set":   {reference: "2", want: "2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ref := &global.ReferenceConfig{
+				InterfaceName: "com.example.Service",
+				Protocol:      constant.TriProtocol,
+				URL:           "tri://127.0.0.1:20000?connections=4",
+			}
+			cfgURL := common.NewURLWithOptions(common.WithPath(ref.InterfaceName))
+			if tc.reference != "" {
+				cfgURL.SetParam(constant.ConnectionsKey, tc.reference)
+			}
+
+			urls, err := processURL(ref, nil, cfgURL)
+			require.NoError(t, err)
+			require.Len(t, urls, 1)
+			require.Equal(t, tc.want, urls[0].GetParam(constant.ConnectionsKey, ""))
+		})
+	}
+}
+
 func TestBuildReferenceURLWithRegistryProtocol(t *testing.T) {
 	ref := &global.ReferenceConfig{InterfaceName: "com.example.Service"}
 	cfgURL := common.NewURLWithOptions(common.WithPath(ref.InterfaceName))

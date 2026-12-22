@@ -307,6 +307,12 @@ func buildReferenceURL(serviceURL *common.URL, ref *global.ReferenceConfig, cfgU
 	// replace params of serviceURL with params of cfgUrl
 	// other stuff, e.g. IP, port, etc., are same as serviceURL
 	newURL := serviceURL.MergeURL(cfgURL)
+	// MergeURL drops a connections value the provider URL carries, but here
+	// the URL is the user's own, so its value applies unless the reference
+	// sets one.
+	if v := serviceURL.GetParam(constant.ConnectionsKey, ""); v != "" && cfgURL.GetParam(constant.ConnectionsKey, "") == "" {
+		newURL.SetParam(constant.ConnectionsKey, v)
+	}
 	newURL.SetParam("peer", "true")
 	return newURL
 }
@@ -489,6 +495,11 @@ func (refOpts *ReferenceOptions) getURLMap() url.Values {
 	// getty invoke async or sync
 	urlMap.Set(constant.AsyncKey, strconv.FormatBool(ref.Async))
 	urlMap.Set(constant.StickyKey, strconv.FormatBool(ref.Sticky))
+	// A negative value is passed on too: the Triple client logs it and opens
+	// one connection.
+	if ref.Connections != 0 {
+		urlMap.Set(constant.ConnectionsKey, strconv.Itoa(ref.Connections))
+	}
 
 	// applicationConfig info
 	if app != nil {

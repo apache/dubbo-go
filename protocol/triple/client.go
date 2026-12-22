@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -63,18 +64,30 @@ const (
 // (ReadIdleTimeout/PingTimeout), TLS and the frame size; all other knobs keep
 // the http2.Transport defaults.
 func newHTTP2Transport(cfg *tls.Config, keepAliveInterval, keepAliveTimeout time.Duration, maxFrameSize uint32) *http2.Transport {
+	return newHTTP2TransportWithDial(cfg, keepAliveInterval, keepAliveTimeout, maxFrameSize, countedDialContext)
+}
+
+// newHTTP2TransportWithDial is newHTTP2Transport using dial for TCP connects.
+func newHTTP2TransportWithDial(
+	cfg *tls.Config,
+	keepAliveInterval, keepAliveTimeout time.Duration,
+	maxFrameSize uint32,
+	dial func(context.Context, string, string) (net.Conn, error),
+) *http2.Transport {
 	if cfg != nil {
 		return &http2.Transport{
 			TLSClientConfig:  cfg,
 			ReadIdleTimeout:  keepAliveInterval,
 			PingTimeout:      keepAliveTimeout,
 			MaxReadFrameSize: maxFrameSize,
-			DialTLSContext:   countedDialTLSContext,
+			DialTLSContext: func(ctx context.Context, network, addr string, tlsConfig *tls.Config) (net.Conn, error) {
+				return dialTLS(ctx, dial, network, addr, tlsConfig)
+			},
 		}
 	}
 	return &http2.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			return countedDialContext(ctx, network, addr)
+			return dial(ctx, network, addr)
 		},
 		AllowHTTP:        true,
 		ReadIdleTimeout:  keepAliveInterval,
@@ -91,6 +104,8 @@ type clientManager struct {
 	isIDL        bool
 	triClient    *tri.Client
 	healthClient *tri.Client
+	// closeTransport, when set, closes the connections of the transport.
+	closeTransport func()
 }
 
 func (cm *clientManager) callUnary(ctx context.Context, method string, req, resp any, responseHeader, responseTrailer *http.Header) error {
@@ -134,6 +149,9 @@ func (cm *clientManager) callBidiStream(ctx context.Context, method string) (any
 }
 
 func (cm *clientManager) close() error {
+	if cm.closeTransport != nil {
+		cm.closeTransport()
+	}
 	if cm.releaseCodec != nil {
 		return cm.releaseCodec()
 	}
@@ -262,7 +280,10 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 	}
 
 	// Build the HTTP transport used by the Triple client.
-	var transport http.RoundTripper
+	var (
+		transport      http.RoundTripper
+		closeTransport func()
+	)
 
 	var callProtocol string
 	if tripleConf != nil && tripleConf.Http3 != nil && tripleConf.Http3.Enable {
@@ -284,7 +305,9 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		}
 		cliOpts = append(cliOpts, tri.WithTriple())
 	case constant.CallHTTP2:
-		transport = newHTTP2Transport(cfg, keepAliveInterval, keepAliveTimeout, maxFrameSize)
+		pool := newConnectionPool(resolveConnections(url), cfg, keepAliveInterval, keepAliveTimeout, maxFrameSize)
+		transport = pool
+		closeTransport = pool.Close
 	case constant.CallHTTP3:
 		if !tlsFlag {
 			return nil, fmt.Errorf("TRIPLE http3 client must have TLS config, but TLS config is nil")
@@ -308,6 +331,10 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		}
 		logger.Info("[Triple][Client] triple http3 client transport init successfully")
 	case constant.CallHTTP2AndHTTP3:
+		if resolveConnections(url) > 1 {
+			logger.Warnf("[Triple][Client] %s is not supported with HTTP/3 and is ignored for %s",
+				constant.ConnectionsKey, url.Location)
+		}
 		if !tlsFlag {
 			return nil, fmt.Errorf("TRIPLE HTTP/2 and HTTP/3 client must have TLS config, but TLS config is nil")
 		}
@@ -366,12 +393,40 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 
 	initialized = true
 	return &clientManager{
-		resources:    resources,
-		releaseCodec: release,
-		isIDL:        isIDL,
-		triClient:    triClient,
-		healthClient: healthClient,
+		resources:      resources,
+		releaseCodec:   release,
+		isIDL:          isIDL,
+		triClient:      triClient,
+		healthClient:   healthClient,
+		closeTransport: closeTransport,
 	}, nil
+}
+
+// resolveConnections returns how many HTTP/2 connections the client opens to
+// its provider: the connections URL parameter, 1 when it is unset, 0 or
+// invalid, and at most maxConnections. Only a negative or non-numeric value
+// logs a warning.
+func resolveConnections(url *common.URL) int {
+	raw := url.GetParam(constant.ConnectionsKey, "")
+	if raw == "" {
+		return 1
+	}
+	n, err := strconv.Atoi(raw)
+	if err == nil && n == 0 {
+		// Dubbo Java's default, a shared connection: one here.
+		return 1
+	}
+	if err != nil || n < 0 {
+		logger.Warnf("[Triple][Client] invalid %s=%q for %s, using 1",
+			constant.ConnectionsKey, raw, url.Location)
+		return 1
+	}
+	if n > maxConnections {
+		logger.Warnf("[Triple][Client] %s=%d for %s is above %d, using %d",
+			constant.ConnectionsKey, n, url.Location, maxConnections, maxConnections)
+		return maxConnections
+	}
+	return n
 }
 
 func (cm *clientManager) callHealthWatch(ctx context.Context, service string) (*tri.ServerStreamForClient, error) {
@@ -460,7 +515,14 @@ func countedDialContext(ctx context.Context, network, addr string) (net.Conn, er
 // countedDialTLSContext dials a TLS connection whose TCP connection is counted
 // as an open consumer connection until it is closed.
 func countedDialTLSContext(ctx context.Context, network, addr string, tlsConfig *tls.Config) (net.Conn, error) {
-	conn, err := countedDialContext(ctx, network, addr)
+	return dialTLS(ctx, countedDialContext, network, addr, tlsConfig)
+}
+
+// dialTLS dials a TCP connection with dial and runs the TLS handshake on it.
+func dialTLS(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error),
+	network, addr string, tlsConfig *tls.Config,
+) (net.Conn, error) {
+	conn, err := dial(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
