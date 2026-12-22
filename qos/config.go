@@ -35,6 +35,9 @@ const DefaultPort = "22222"
 
 // Config is the resolved QoS configuration.
 type Config struct {
+	// Application is the name of the application of the server or client
+	// that started QoS; one process serves one application.
+	Application                    string
 	Host                           string
 	Port                           string
 	AcceptForeignIP                bool
@@ -65,6 +68,7 @@ func BuildConfig(app *global.ApplicationConfig) *Config {
 		logger.Warnf("[QoS] unsupported qos-anonymous-access-permission-level %q, using PUBLIC", raw)
 	}
 	return &Config{
+		Application:                    app.Name,
 		Host:                           strings.TrimSpace(app.QosHost),
 		Port:                           port,
 		AcceptForeignIP:                app.QosAcceptForeignIP != nil && *app.QosAcceptForeignIP,

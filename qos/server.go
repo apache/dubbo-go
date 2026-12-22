@@ -198,7 +198,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeEmpty(w, status)
 		return
 	}
-	result, err := runCommand(r.Context(), cmd, &Request{Args: args, RemoteAddr: r.RemoteAddr})
+	result, err := runCommand(r.Context(), cmd, &Request{
+		Args:        args,
+		RemoteAddr:  r.RemoteAddr,
+		Application: s.cfg.Application,
+	})
 	if err != nil {
 		logger.Errorf("[QoS] command %q from %s failed, err=%v", name, r.RemoteAddr, err)
 		writeText(w, http.StatusInternalServerError, err.Error())
@@ -238,8 +242,10 @@ func (errorLogWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// writeText answers body with a Content-Length, as Dubbo Java does.
 func writeText(w http.ResponseWriter, status int, body string) {
 	w.Header().Set(contentTypeHeader, "text/plain; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
 	_, _ = io.WriteString(w, body)
 }
