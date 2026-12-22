@@ -51,10 +51,14 @@ import (
 )
 
 // netListen and netListenPacket create the pre-bound sockets in
-// startHttp2AndHttp3. Tests override them to simulate Serve failures.
+// startHttp2AndHttp3. Tests override them to simulate Serve failures, and
+// netListen to count the reads and writes on the sockets of startHttp2.
+// wrapHandler wraps the handler of startHttp2; tests override it to observe
+// the responses.
 var (
 	netListen       = net.Listen
 	netListenPacket = net.ListenPacket
+	wrapHandler     = func(h http.Handler) http.Handler { return h }
 )
 
 type Server struct {
@@ -274,7 +278,7 @@ func (s *Server) startHttp2(tlsConf *tls.Config, epoch uint32) error {
 	sig := s.newStopSignal()
 	s.httpSrv.Store(&http.Server{
 		Addr:        s.addr,
-		Handler:     transportstat.Handler(s.mux, &transportstat.ProviderStreams),
+		Handler:     wrapHandler(transportstat.Handler(s.mux, &transportstat.ProviderStreams)),
 		TLSConfig:   tlsConf,
 		Protocols:   protocols,
 		HTTP2:       http2Conf,
