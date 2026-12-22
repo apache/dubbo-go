@@ -348,6 +348,9 @@ func (cc *tripleUnaryClientConn) CloseRequest() error {
 func (cc *tripleUnaryClientConn) Receive(msg any) error {
 	cc.call.BlockUntilResponseReady()
 	if err := cc.unmarshaler.Unmarshal(msg); err != nil {
+		// Record the failure on the call, as the gRPC client does, so that
+		// closing the response treats the call as failed.
+		cc.call.SetError(err)
 		return err
 	}
 	return nil // must be a literal nil: nil *Error is a non-nil error

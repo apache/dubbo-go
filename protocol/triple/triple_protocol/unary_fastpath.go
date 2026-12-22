@@ -20,11 +20,13 @@ package triple_protocol
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 )
 
 import (
@@ -88,7 +90,13 @@ type unaryFastPathCall struct {
 	response      *http.Response
 	responseReady chan struct{}
 
-	sendOnce sync.Once
+	// readEOF is set once the response body has been read to its end, which
+	// lets CloseRead close it without waiting.
+	readEOF atomic.Bool
+
+	sendOnce      sync.Once
+	closeReadOnce sync.Once
+	closeReadErr  error
 }
 
 func newUnaryFastPathCall(
@@ -259,17 +267,41 @@ func (c *unaryFastPathCall) Read(data []byte) (int, error) {
 		return 0, fmt.Errorf("nil response from %v", c.request.URL)
 	}
 	n, err := c.response.Body.Read(data)
+	if err == io.EOF {
+		c.readEOF.Store(true)
+	}
 	return n, wrapIfRSTError(err)
 }
 
 // CloseRead closes the response body. The request body buffer is recycled by
 // unaryRequestBody.Close, not here.
+//
+// A body read to its end, on a call without an error, is closed in the
+// background. The stream has ended on both sides by then, so the close can
+// neither fail nor change what is sent, yet on HTTP/2 it waits for the
+// transport's per-request goroutine to finish, which costs the caller one
+// more wakeup on the hot path. Bodies that were not read to the end and
+// failed calls are closed synchronously: the close resets the stream, and
+// the caller may depend on that having happened.
 func (c *unaryFastPathCall) CloseRead() error {
 	c.BlockUntilResponseReady()
 	if c.response == nil {
 		return nil
 	}
-	return wrapIfRSTError(c.response.Body.Close())
+	c.closeReadOnce.Do(func() {
+		if c.readEOF.Load() && c.succeeded() && c.response.ProtoMajor == 2 && c.response.Body != http.NoBody {
+			// The goroutine ends at the latest when the call's context is done:
+			// Close waits on the stream's end, its context or its cancellation.
+			go closeResponseBody(c.response.Body)
+			return
+		}
+		c.closeReadErr = wrapIfRSTError(c.response.Body.Close())
+	})
+	return c.closeReadErr
+}
+
+func closeResponseBody(body io.Closer) {
+	_ = body.Close()
 }
 
 // Header returns the HTTP request headers.
@@ -304,6 +336,19 @@ func (c *unaryFastPathCall) ResponseTrailer() http.Header {
 		return c.response.Trailer
 	}
 	return make(http.Header)
+}
+
+// succeeded reports whether the call has not failed. The gRPC client records
+// the end of the response body as a *Error wrapping io.EOF directly, whereas
+// codec unmarshal failures wrap a codec-marked error, so only direct io.EOF
+// counts as success.
+func (c *unaryFastPathCall) succeeded() bool {
+	err := c.getError()
+	if err == nil || err == io.EOF {
+		return true
+	}
+	var triErr *Error
+	return errors.As(err, &triErr) && triErr.err == io.EOF
 }
 
 func (c *unaryFastPathCall) getError() error {
