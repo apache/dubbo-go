@@ -319,6 +319,31 @@ func TestClosingCountDropsOnExpiry(t *testing.T) {
 	assert.True(t, invoker.IsAvailable())
 }
 
+// TestTripleClosingTrailerMarksAndExpires checks that a closing trailer is seen
+// while no invoker is closing yet, and that the mark expires like any other.
+func TestTripleClosingTrailerMarksAndExpires(t *testing.T) {
+	clock := newTestClock()
+	filter := newClockedFilter("20ms", clock)
+	invoker := newPathInvoker("closing")
+	inv := invocation.NewRPCInvocation("GetUser", []any{"OK"}, map[string]any{})
+
+	assert.Equal(t, int64(0), filter.closingCount.Load())
+	res := filter.Invoke(context.Background(), invoker, inv)
+	require.NoError(t, res.Error())
+	res.AddAttachment(constant.GracefulShutdownClosingKey, []string{"true"})
+	filter.OnResponse(context.Background(), res, invoker, inv)
+
+	assert.Equal(t, int64(1), filter.closingCount.Load())
+	assert.False(t, invoker.IsAvailable())
+	require.Error(t, filter.Invoke(context.Background(), invoker, inv).Error())
+
+	clock.Advance(20 * time.Millisecond)
+	require.NoError(t, filter.Invoke(context.Background(), invoker, inv).Error())
+	assert.Equal(t, int64(0), filter.closingCount.Load())
+	assert.Equal(t, int64(0), closingEntries(filter))
+	assert.True(t, invoker.IsAvailable())
+}
+
 // TestClosingInvokerSweptWithoutQuery checks that an expired entry is removed,
 // and its invoker made available again, by a call to another invoker, so that
 // an invoker that is not called again does not keep every call on the slow
