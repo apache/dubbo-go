@@ -68,7 +68,8 @@ tools/benchmark
 │   ├── run_matrix.sh        # Unary matrix of the benchmark report
 │   ├── run_ramp.sh          # Open-loop ramp with knee detection and profiles
 │   ├── run_stream.sh        # AI streaming with and without slow clients
-│   └── run_single.sh        # Run single benchmark
+│   ├── run_single.sh        # Run single benchmark
+│   └── tuning.sh            # GOGC, GOMEMLIMIT and PGO knobs of the runners
 ├── config.yaml              # Benchmark configuration
 ├── README.md                # English documentation
 └── README_CN.md             # Chinese documentation
@@ -582,11 +583,135 @@ fills `steps` and `knee`; `latency_ms` is null for a step without successes):
 }
 ```
 
+`env.client_tuning` and `env.server_tuning` (`gogc`, `gomemlimit`, `pgo`)
+appear when a side left the Go defaults, see [Tuning](#tuning).
+
 ### Log Files
 
 Logs are saved in `logs/` directory, including:
 - `{scenario}.log` - Client benchmark logs
 - `{scenario}.server.log` - Server runtime logs
+
+## Tuning
+
+Garbage collection is the largest runtime cost a Triple Go service can adjust
+without code changes. `run_matrix.sh` and `run_single.sh` accept per-side
+environment variables (defined in `scripts/tuning.sh`) while keeping the Go
+defaults whenever they are unset:
+
+| Variable | Target | Effect |
+|----------|--------|--------|
+| `SERVER_GOGC` / `CLIENT_GOGC` | Go servers / client | Sets `GOGC` (e.g. `200`, `400`, `off`) |
+| `SERVER_GOMEMLIMIT` / `CLIENT_GOMEMLIMIT` | Go servers / client | Sets `GOMEMLIMIT` (e.g. `512MiB`, `2GiB`) |
+| `SERVER_PGO` / `CLIENT_PGO` | Dubbo-Go server / client | Builds with `go build -pgo=<abs-path>` |
+
+Example:
+
+```bash
+cd tools/benchmark
+FRAMEWORKS=dubbo-go \
+SERVER_GOGC=400 SERVER_GOMEMLIMIT=512MiB \
+CLIENT_GOGC=400 CLIENT_GOMEMLIMIT=512MiB \
+./scripts/run_matrix.sh
+```
+
+Each result JSON records non-default settings in `env.client_tuning` and
+`env.server_tuning` (`gogc`, `gomemlimit`, `pgo`; the server's environment
+variables are read via `/proc` on Linux, so elsewhere only its PGO profile is
+recorded and the client prints a warning). `report` prints them in the
+environment section and skips comparisons between cells measured with
+different settings.
+
+### Same-Runner A/B Results
+
+Measured on GitHub-hosted `ubuntu-latest` runners (4 vCPU, server pinned to
+core 0, client pinned to core 1, Go 1.25.0, `dubbo-go` → `dubbo-go`, unary
+closed loop, protobuf, compression `none`, 15 s warmup / 30 s measurement,
+c50 and c100). Each block alternates configs on the same runner across
+2 runners: 2 alternating reps for the GC sweep and side split (384 cells),
+and 4 alternating reps for PGO (256 cells). Percentages are means over c50/c100
+and both runners against the baseline on the same runner; RSS is steady median
+in-window / peak `VmHWM` in MB.
+
+#### GOGC and GOMEMLIMIT (both sides)
+
+| Config | 128 B QPS / P99 | 1 KiB QPS / P99 | 16 KiB QPS / P99 | 1 MiB QPS / P99 | CPU Δ/call (128 B–16 KiB, srv / cli) | Server RSS steady/peak (128 B–16 KiB \| 1 MiB c100) | Client RSS steady/peak (128 B–16 KiB \| 1 MiB c100) |
+|--------|-----------------|-----------------|------------------|-----------------|---------------------------------------|------------------------------------------------------|------------------------------------------------------|
+| `base` (`GOGC=100`) | baseline | baseline | baseline | baseline | 0 / 0 µs | 51–56 / 52–60 \| 279 / 296 MB | 59–68 / 74–84 \| 661 / 739 MB |
+| `GOGC=200` | +13% / -11% | +15% / -11% | +16% / -10% | +3% / -1% | -8 to -17 / -6 to -13 µs | 56–65 / 57–70 \| 398 / 413 MB | 68–81 / 93–106 \| 983 / 1,063 MB |
+| `GOGC=400` | +21% / -18% | +22% / -15% | +24% / -16% | +5% / -3% | -12 to -23 / -9 to -19 µs | 66–82 / 68–89 \| 642 / 669 MB | 85–110 / 119–140 \| 1,652 / 1,762 MB |
+| `GOGC=400`, `GOMEMLIMIT=512MiB` | +20% / -16% | +21% / -14% | +24% / -16% | +3% / 0% | -11 to -23 / -8 to -18 µs | 66–82 / 68–90 \| 521 / 533 MB | 85–109 / 120–139 \| 524 / 546 MB |
+| `GOMEMLIMIT=512MiB` only | +1% / -2% | 0% / +1% | 0% / +1% | -1% / +1% | 0 / 0 µs | 51–56 / 52–60 \| 275 / 291 MB | 59–68 / 74–83 \| 523 / 545 MB |
+| `GOGC=off`, `GOMEMLIMIT=512MiB` | +25% / -27% | +28% / -26% | +32% / -26% | +4% / -2% | -14 to -29 / -10 to -23 µs | 520–522 / 521–524 \| 520 / 535 MB | 522–523 / 525–534 \| 524 / 546 MB |
+
+#### Server-only vs Client-only vs Both (`GOGC=400`)
+
+| Config | 128 B QPS / P99 | 1 KiB QPS / P99 | 16 KiB QPS / P99 | 1 MiB QPS / P99 | Server CPU Δ (128 B–16 KiB) | Client CPU Δ (128 B–16 KiB) |
+|--------|-----------------|-----------------|------------------|-----------------|-----------------------------|-----------------------------|
+| `server400` | +9% / -9% | +9% / -9% | +7% / -7% | +4% / 0% | -10% to -19% (-7 to -13 µs) | ~0% (-4% to +7%) |
+| `client400` | +8% / -9% | +12% / -13% | +6% / -7% | +1% / 0% | ~-2% (-13% to +1%) | -8% to -17% (-6 to -10 µs) |
+| `both400` | +14% / -13% | +21% / -17% | +19% / -17% | +6% / -3% | -12% to -24% (-8 to -16 µs) | -6% to -19% (-5 to -13 µs) |
+
+Tuning one side alone recovers almost all of that process's CPU savings and
+roughly half of the closed-loop QPS gain; tuning both sides is nearly additive.
+
+#### PGO (Profile-Guided Optimization)
+
+Profiles were collected from 20 s CPU captures at each payload size (128 B,
+1 KiB, 16 KiB, 1 MiB at c100) and merged with `go tool pprof -proto` into
+separate `server.pgo` and `client.pgo` files.
+
+| Comparison (4 alternating reps × 2 runners) | 128 B QPS / P99 | 1 KiB QPS / P99 | 16 KiB QPS / P99 | 1 MiB QPS / P99 | CPU Δ (128 B–16 KiB, srv / cli) | RSS |
+|---------------------------------------------|-----------------|-----------------|------------------|-----------------|---------------------------------|-----|
+| `pgo` vs `base` (`GOGC=100`) | +4% / -2% | +5% / -5% | +3% / -3% | 0% / +1% | -3 µs / -2 to -3 µs (-3% to -5%) | unchanged |
+| `pgo400` vs `both400` (`GOGC=400`) | +3% / -3% | +3% / -3% | +2% / -2% | 0% / +1% | -2 µs / -1 to -2 µs (-2% to -4%) | unchanged |
+
+PGO delivers a real, reproducible +2–5% QPS and -2–5% CPU improvement at
+128 B–16 KiB with zero memory overhead (43/48 paired reps positive vs `base`,
+38/48 positive vs `both400`), and 0% at 1 MiB where `runtime.memmove` and
+syscalls dominate. The gain is bounded because ~50–60% of flat CPU sits in
+syscalls, memory copies, GC, and scheduler locks that PGO inlining cannot remove.
+
+### Recommended Settings
+
+- **Default recommendation (`GOGC=400` + `GOMEMLIMIT`)**: Set `GOGC=400`
+  together with `GOMEMLIMIT` at roughly 80–90% of the container or process
+  memory limit. `GOMEMLIMIT` already counts all memory the Go runtime manages
+  (heap, goroutine stacks, runtime metadata); the headroom is for memory
+  outside it, such as cgo allocations, external mmap, page cache and kernel
+  buffers charged to the container, and overshoot of the soft limit. For small
+  and medium payloads (≤16 KiB), this recovers
+  +20–24% QPS and -14–16% P99 for only ~15–30 MB of extra server RSS. Under
+  large-payload spikes (1 MiB c100), `GOMEMLIMIT` prevents the unbounded
+  `GOGC=400` heap growth (capping client peak RSS from 1,762 MB down to 546 MB).
+  Size `GOMEMLIMIT` comfortably above the live heap at peak concurrency; if
+  the limit falls below the steady live working set (as happened to the client
+  at 1 MiB c100 with `512MiB`, where even `GOGC=100` needed 661 MB steady),
+  GC cycles frequently and throughput drops back toward baseline. When the live
+  heap itself approaches the limit, GC runs back to back and takes up to about
+  50% of the CPU; beyond that the runtime lets memory exceed `GOMEMLIMIT` to
+  keep the program running, so tight headroom risks an OOM kill, most of all
+  with `GOGC=off`.
+- **Conservative option (`GOGC=200` + `GOMEMLIMIT`)**: Good for memory-tight
+  containers; captures +13–16% QPS and -10–11% P99 at ≤16 KiB with minimal
+  extra RSS (+5–10 MB on the server).
+- **Safety rail only (`GOMEMLIMIT` with default `GOGC=100`)**: Adds no
+  measurable overhead while memory stays below the limit and trims large-payload
+  peaks.
+- **Dedicated high-throughput containers (`GOGC=off` + `GOMEMLIMIT`)**: Gives
+  the highest throughput (+25–32% QPS, -26–27% P99 at ≤16 KiB), at the cost of
+  keeping RSS pinned near `GOMEMLIMIT` even at low payload sizes (~520 MB vs
+  51 MB default). Use only when the container owns its memory budget exclusively
+  and `GOMEMLIMIT` leaves generous headroom below the cgroup hard limit: with
+  no `GOGC` trigger, the limit is the only thing that starts a GC cycle.
+- **Single-side deployments**: When only one side runs Dubbo-Go (for example,
+  a Dubbo-Go server serving Java or browser clients), tuning that side alone
+  already cuts its CPU by 10–19% at ≤16 KiB.
+- **PGO**: Apply GC tuning first (5–10× larger impact, zero build changes).
+  Add PGO (`default.pgo` collected from production traffic, not from synthetic
+  benchmarks) only if you already run continuous CPU profiling in production
+  and care about an extra 2–4% CPU reduction on small/medium payloads; skip it
+  for large-payload (≥1 MiB) services.
 
 ## Performance Optimization
 
