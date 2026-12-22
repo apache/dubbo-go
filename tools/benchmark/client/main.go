@@ -315,7 +315,7 @@ func main() {
 		Name:      *resultName,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 		Params:    buildParams(cfg, wl),
-		Env:       currentEnv(*gitSHA),
+		Env:       currentEnv(*gitSHA, *serverPID),
 	}
 	if r.Name == "" {
 		r.Name = defaultName(wl, cfg)
