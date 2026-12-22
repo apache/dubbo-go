@@ -1004,7 +1004,8 @@ func (c *URL) ToMap() map[string]string {
 // for example, if c contains params (a1->v1, b1->v2) and anotherUrl contains params(a2->v3, b1 -> v4)
 // the params of result will be (a1->v1, b1->v2, a2->v3).
 // You should notice that the value of b1 is v2, not v4
-// except constant.LoadbalanceKey, constant.ClusterKey, constant.RetriesKey, constant.TimeoutKey.
+// except constant.LoadbalanceKey, constant.ClusterKey, constant.RetriesKey and constant.TimeoutKey.
+// constant.ConnectionsKey comes from anotherUrl alone: a value only c carries is dropped.
 // due to URL is not thread-safe, so this method is not thread-safe
 func (c *URL) MergeURL(anotherUrl *URL) *URL {
 	// After Clone, it is a new URL that there is no thread safe issue.
@@ -1036,6 +1037,16 @@ func (c *URL) MergeURL(anotherUrl *URL) *URL {
 			params[constant.RemoteTimestampKey] = []string{baseTimestamp}
 		} else {
 			params[constant.TimestampKey] = []string{anotherUrl.params.Get(constant.TimestampKey)}
+		}
+
+		// connections is a consumer setting: only the reference's value counts,
+		// also when the reference URL carries no Methods list. Dubbo Java
+		// providers register it for their Dubbo-protocol consumers, and Java
+		// Triple consumers ignore it, so a provider-registered value is dropped.
+		if v := anotherUrl.params.Get(constant.ConnectionsKey); len(v) > 0 {
+			params[constant.ConnectionsKey] = []string{v}
+		} else {
+			delete(params, constant.ConnectionsKey)
 		}
 
 		// finally execute methodConfigMergeFcn

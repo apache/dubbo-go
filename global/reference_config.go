@@ -46,6 +46,11 @@ type ReferenceConfig struct {
 	ForceTag               bool              `yaml:"force.tag"  json:"force.tag,omitempty" property:"force.tag"`
 	TracingKey             string            `yaml:"tracing-key" json:"tracing-key,omitempty" property:"tracing-key"`
 	MeshProviderPort       int               `yaml:"mesh-provider-port" json:"mesh-provider-port,omitempty" property:"mesh-provider-port"`
+	// Connections is the number of HTTP/2 transports the consumer spreads its
+	// calls to each provider over, as the connections setting of Dubbo Java.
+	// Triple over HTTP/2 honors it; unset, 0 or 1 means one. A value the
+	// provider registers is ignored.
+	Connections int `yaml:"connections" json:"connections,omitempty" property:"connections"`
 
 	// config
 	MethodsConfig []*MethodConfig `yaml:"methods"  json:"methods,omitempty" property:"methods"`
@@ -148,6 +153,9 @@ func (c *ReferenceConfig) GetOptions() []ReferenceOption {
 	if c.MeshProviderPort != 0 {
 		refOpts = append(refOpts, WithReference_MeshProviderPort(c.MeshProviderPort))
 	}
+	if c.Connections != 0 {
+		refOpts = append(refOpts, WithReference_Connections(c.Connections))
+	}
 	if c.KeepAliveInterval != "" {
 		refOpts = append(refOpts, WithReference_KeepAliveInterval(c.KeepAliveInterval))
 	}
@@ -211,6 +219,7 @@ func (c *ReferenceConfig) Clone() *ReferenceConfig {
 		ForceTag:               c.ForceTag,
 		TracingKey:             c.TracingKey,
 		MeshProviderPort:       c.MeshProviderPort,
+		Connections:            c.Connections,
 		KeepAliveInterval:      c.KeepAliveInterval,
 		KeepAliveTimeout:       c.KeepAliveTimeout,
 		IDLMode:                c.IDLMode,
@@ -320,6 +329,12 @@ func WithReference_Generic(generic string) ReferenceOption {
 func WithReference_Sticky(sticky bool) ReferenceOption {
 	return func(cfg *ReferenceConfig) {
 		cfg.Sticky = sticky
+	}
+}
+
+func WithReference_Connections(connections int) ReferenceOption {
+	return func(cfg *ReferenceConfig) {
+		cfg.Connections = connections
 	}
 }
 

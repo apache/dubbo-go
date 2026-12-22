@@ -491,6 +491,23 @@ func WithSticky() ReferenceOption {
 	}
 }
 
+// WithConnections spreads the calls to each provider over n HTTP/2
+// transports, each with its own connection, like the connections setting of
+// Dubbo Java. A transport opens another connection only when the provider's
+// stream limit is reached. Triple over HTTP/2 honors it; other protocols
+// ignore it. One transport is the default, and 0 means the default too. Only
+// the consumer's value counts: a connections value registered by the
+// provider is ignored, as Dubbo Java's Triple consumers do. Several
+// connections help a consumer that sends many concurrent calls to few
+// providers, where one connection limits throughput, at the price of more
+// connections and more provider CPU per call. WithClientConnections sets the
+// default for all references.
+func WithConnections(n int) ReferenceOption {
+	return func(opts *ReferenceOptions) {
+		opts.Reference.Connections = n
+	}
+}
+
 // WithIDL sets ReferenceOptions.Reference.IDLMode for legacy clients.
 //
 // TODO: remove this function after old triple removed
@@ -1172,6 +1189,14 @@ func WithClientRouter(routers ...*global.RouterConfig) ClientOption {
 func WithClientSticky() ClientOption {
 	return func(opts *ClientOptions) {
 		opts.overallReference.Sticky = true
+	}
+}
+
+// WithClientConnections sets the default number of connections each reference
+// opens to each provider. WithConnections overrides it for one reference.
+func WithClientConnections(n int) ClientOption {
+	return func(opts *ClientOptions) {
+		opts.overallReference.Connections = n
 	}
 }
 

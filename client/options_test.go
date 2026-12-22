@@ -1417,6 +1417,50 @@ func TestWithMeshProviderPort(t *testing.T) {
 	processReferenceOptionsInitCases(t, cases)
 }
 
+func TestWithConnections(t *testing.T) {
+	cases := []referenceOptionsInitCase{
+		{
+			desc: "config connections",
+			opts: []ReferenceOption{
+				WithConnections(2),
+			},
+			verify: func(t *testing.T, refOpts *ReferenceOptions, err error) {
+				require.NoError(t, err)
+				assert.Equal(t, 2, refOpts.Reference.Connections)
+				assert.Equal(t, "2", refOpts.getURLMap().Get(constant.ConnectionsKey))
+			},
+		},
+		{
+			desc: "negative connections",
+			opts: []ReferenceOption{
+				WithConnections(-1),
+			},
+			verify: func(t *testing.T, refOpts *ReferenceOptions, err error) {
+				require.NoError(t, err)
+				assert.Equal(t, "-1", refOpts.getURLMap().Get(constant.ConnectionsKey),
+					"a negative value reaches the Triple client, which logs it and uses 1")
+			},
+		},
+		{
+			desc: "connections unset",
+			opts: []ReferenceOption{},
+			verify: func(t *testing.T, refOpts *ReferenceOptions, err error) {
+				require.NoError(t, err)
+				_, ok := refOpts.getURLMap()[constant.ConnectionsKey]
+				assert.False(t, ok, "an unset connections stays out of the URL")
+			},
+		},
+	}
+	processReferenceOptionsInitCases(t, cases)
+}
+
+func TestWithClientConnections(t *testing.T) {
+	cli, err := NewClient(WithClientConnections(3))
+	require.NoError(t, err)
+	assert.Equal(t, 3, cli.cliOpts.overallReference.Connections)
+	assert.Equal(t, 3, cli.cliOpts.overallReference.Clone().Connections)
+}
+
 func TestInitWithConsumer(t *testing.T) {
 	trueVal := true
 	cliOpts := &ClientOptions{
