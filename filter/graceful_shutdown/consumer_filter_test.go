@@ -202,6 +202,7 @@ func TestClosingResponseAttachmentValues(t *testing.T) {
 	}{
 		{name: "string true", value: "true", closing: true},
 		{name: "triple trailer true", value: []string{"true"}, closing: true},
+		{name: "triple trailer false and true", value: []string{"false", "true"}, closing: true},
 		{name: "string false", value: "false"},
 		{name: "triple trailer false", value: []string{"false"}},
 		{name: "empty trailer", value: []string{}},
