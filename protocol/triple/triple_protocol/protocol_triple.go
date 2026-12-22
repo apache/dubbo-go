@@ -529,7 +529,7 @@ func (m *tripleUnaryMarshaler) Marshal(message any) *Error {
 // marshalAndWrite serializes message into a pooled *bytes.Buffer, compressing if
 // necessary, and writes it.
 func (m *tripleUnaryMarshaler) marshalAndWrite(message any, appender marshalAppender) *Error {
-	buffer, err := marshalToPool(m.bufferPool, appender, message)
+	buffer, err := marshalToPool(m.bufferPool, appender, message, 0)
 	if err != nil {
 		return err
 	}

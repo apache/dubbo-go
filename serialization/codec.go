@@ -26,6 +26,9 @@ type Codec interface {
 	Unmarshal([]byte, any) error
 }
 
+// MarshalAppender is implemented by codecs that can serialize into a
+// caller-provided buffer. MarshalAppend appends the encoding of the message to
+// the slice, keeping its existing bytes, and returns the extended slice.
 type MarshalAppender interface {
 	MarshalAppend([]byte, any) ([]byte, error)
 }

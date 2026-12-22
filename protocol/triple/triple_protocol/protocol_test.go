@@ -18,6 +18,7 @@
 package triple_protocol
 
 import (
+	"net/url"
 	"testing"
 )
 
@@ -80,4 +81,23 @@ func BenchmarkCanonicalizeContentType(b *testing.B) {
 			_ = canonicalizeContentType("application/json; foo=utf-8")
 		}
 	})
+}
+
+func TestJoinProcedurePathMatchesJoinPath(t *testing.T) {
+	t.Parallel()
+	procedures := []string{
+		"/", "", "svc", "/svc", "/svc/", "/api/v1/com.example.Svc", "/a//b", "/a/./b", "/a/../b",
+		"/a b", "/a%2Fb", "/a?b", "/a#b", "/a:b", "/~user/svc", "http://host/svc",
+	}
+	methods := []string{
+		"Say", "say_hello", "Say-Hello", "v1.2", "", ".", "..", "a/b", "a b", "a%20b", "a?b", "a#b", "a:b", "/Say", "Say/",
+	}
+	for _, procedure := range procedures {
+		for _, method := range methods {
+			want, wantErr := url.JoinPath(procedure, method)
+			got, err := joinProcedurePath(procedure, method)
+			assert.Equal(t, err != nil, wantErr != nil, assert.Sprintf("join %q %q", procedure, method))
+			assert.Equal(t, got, want, assert.Sprintf("join %q %q", procedure, method))
+		}
+	}
 }

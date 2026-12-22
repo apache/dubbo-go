@@ -137,9 +137,19 @@ type roundTripper struct {
 
 // RoundTripper counts the requests sent through next on gauge, from the start
 // of the round trip until the response body is closed or fully read, or the
-// request context ends, which also ends the HTTP/2 stream.
+// request context ends, which also ends the HTTP/2 stream. A request whose
+// body implements ResponseCloser is counted until its response body is closed
+// or fully read only.
 func RoundTripper(next http.RoundTripper, gauge *Gauge) http.RoundTripper {
 	return &roundTripper{next: next, gauge: gauge}
+}
+
+// ResponseCloser is implemented by the body of a request whose sender always
+// closes the response body, so that RoundTripper does not watch the request
+// context for the end of the request. A response body left open stays
+// counted, even after the request context ends.
+type ResponseCloser interface {
+	ClosesResponse()
 }
 
 func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -150,9 +160,12 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	body := &countedBody{ReadCloser: resp.Body, gauge: rt.gauge}
-	// The callback may run before AfterFunc returns when the context is done.
-	stop := context.AfterFunc(req.Context(), body.release)
-	body.stop.Store(&stop)
+	if _, ok := req.Body.(ResponseCloser); !ok {
+		// The callback may run before AfterFunc returns when the context is
+		// done.
+		stop := context.AfterFunc(req.Context(), body.release)
+		body.stop.Store(&stop)
+	}
 	resp.Body = body
 	return resp, nil
 }

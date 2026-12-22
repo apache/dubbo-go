@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"slices"
 )
 
 // EncodeBinaryHeader base64-encodes the data. It always emits unpadded values.
@@ -48,6 +49,20 @@ func DecodeBinaryHeader(data string) ([]byte, error) {
 	// Either the data was padded, or padding wasn't necessary. In both cases,
 	// the padding-aware decoder works.
 	return base64.StdEncoding.DecodeString(data)
+}
+
+// equalHeaders reports whether a and b hold the same keys and values.
+func equalHeaders(a, b http.Header) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, vals := range a {
+		other, ok := b[k]
+		if !ok || !slices.Equal(vals, other) {
+			return false
+		}
+	}
+	return true
 }
 
 func mergeHeaders(into, from http.Header) {
@@ -99,7 +114,6 @@ const headerOutgoingKey string = "headerOutgoingKey"
 type handlerOutgoingKey struct{}
 
 func newIncomingContext(ctx context.Context, data http.Header) context.Context {
-	var header = http.Header{}
 	extraData, ok := ctx.Value(extraDataKey{}).(map[string]http.Header)
 	if !ok {
 		extraData = map[string]http.Header{}
@@ -107,12 +121,7 @@ func newIncomingContext(ctx context.Context, data http.Header) context.Context {
 		extraData = cloneExtraData(extraData)
 	}
 
-	for key, vals := range data {
-		// Context headers use canonical keys so http.Header.Get/Values work as expected.
-		header[http.CanonicalHeaderKey(key)] = append([]string(nil), vals...)
-	}
-
-	extraData[headerIncomingKey] = header
+	extraData[headerIncomingKey] = cloneHeaderCanonical(data)
 	return context.WithValue(ctx, extraDataKey{}, extraData)
 }
 
@@ -130,12 +139,7 @@ func newIncomingContext(ctx context.Context, data http.Header) context.Context {
 // outgoing headers. These APIs follow the same pattern as grpc metadata:
 // https://github.com/grpc/grpc-go/blob/master/Documentation/grpc-metadata.md#sending-metadata.
 func NewOutgoingContext(ctx context.Context, data http.Header) context.Context {
-	var header = http.Header{}
-
-	for key, vals := range data {
-		// Context headers use canonical keys so http.Header.Get/Values work as expected.
-		header[http.CanonicalHeaderKey(key)] = append([]string(nil), vals...)
-	}
+	header := cloneHeaderCanonical(data)
 
 	extraData, ok := ctx.Value(extraDataKey{}).(map[string]http.Header)
 	if !ok {
@@ -145,6 +149,28 @@ func NewOutgoingContext(ctx context.Context, data http.Header) context.Context {
 	}
 	extraData[headerOutgoingKey] = header
 	return context.WithValue(ctx, extraDataKey{}, extraData)
+}
+
+// cloneHeaderCanonical copies data with canonical keys, so that
+// http.Header.Get and Values work as expected on context headers. Like
+// http.Header.Clone, it copies all values into one array, and caps each key's
+// share of it so that appending to one key cannot overwrite another's values.
+func cloneHeaderCanonical(data http.Header) http.Header {
+	count := 0
+	for _, vals := range data {
+		count += len(vals)
+	}
+	values := make([]string, count)
+	header := make(http.Header, len(data))
+	for key, vals := range data {
+		var copied []string
+		if len(vals) > 0 {
+			n := copy(values, vals)
+			copied, values = values[:n:n], values[n:]
+		}
+		header[http.CanonicalHeaderKey(key)] = copied
+	}
+	return header
 }
 
 func cloneExtraData(data map[string]http.Header) map[string]http.Header {

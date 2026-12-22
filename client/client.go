@@ -261,10 +261,8 @@ func filterRegistriesByIDs(ids []string, regs map[string]*global.RegistryConfig)
 }
 
 func generateInvocation(ctx context.Context, methodName string, reqs []any, resp any, callType string, opts *CallOptions) (base.Invocation, error) {
-	var paramsRawVals []any
-
+	paramsRawVals := make([]any, 0, len(reqs)+1)
 	paramsRawVals = append(paramsRawVals, reqs...)
-
 	if resp != nil {
 		paramsRawVals = append(paramsRawVals, resp)
 	}

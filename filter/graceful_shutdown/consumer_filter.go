@@ -20,8 +20,10 @@ package graceful_shutdown
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -59,7 +61,22 @@ func init() {
 type consumerGracefulShutdownFilter struct {
 	shutdownConfig      *global.ShutdownConfig
 	closingEventHandler gracefulshutdown.ClosingEventHandler
-	closingInvokers     sync.Map // map[string]time.Time (url key -> expire time)
+	closingInvokers     sync.Map // map[string]*closingEntry (url key -> entry)
+	// closingCount is the number of entries in closingInvokers, so calls skip
+	// building the URL key while no invoker is closing.
+	closingCount atomic.Int64
+	// nextSweep is the earliest expiry, in Unix nanoseconds, of the entries in
+	// closingInvokers. The first call after it removes the expired entries,
+	// including those of invokers that are not called again.
+	nextSweep atomic.Int64
+	// now returns the current time; nil means time.Now. Tests set it.
+	now func() time.Time
+}
+
+// closingEntry records an invoker marked as closing and when the mark expires.
+type closingEntry struct {
+	expireAt time.Time
+	invoker  base.Invoker
 }
 
 const consumerCountMarkedKey = "dubbo-go-graceful-shutdown-consumer-counted"
@@ -132,18 +149,92 @@ func (f *consumerGracefulShutdownFilter) Set(name string, conf any) {
 
 // isClosingInvoker checks if invoker is in closing list
 func (f *consumerGracefulShutdownFilter) isClosingInvoker(invoker base.Invoker) bool {
+	if f.closingCount.Load() == 0 {
+		return false
+	}
+	now := f.currentTime()
+	f.sweepClosingInvokers(now)
 	key := invoker.GetURL().String()
-	if expireTime, ok := f.closingInvokers.Load(key); ok {
-		if time.Now().Before(expireTime.(time.Time)) {
+	if value, ok := f.closingInvokers.Load(key); ok {
+		entry := value.(*closingEntry)
+		if now.Before(entry.expireAt) {
 			return true
 		}
-		f.closingInvokers.Delete(key)
-		if setter, ok := invoker.(base.AvailabilitySetter); ok {
-			setter.SetAvailable(true)
-			logger.Infof("[Filter][GracefulShutdown] recovered invoker availability after closing TTL, key=%s", key)
-		}
+		f.expireClosingInvoker(key, entry)
 	}
 	return false
+}
+
+func (f *consumerGracefulShutdownFilter) currentTime() time.Time {
+	if f.now != nil {
+		return f.now()
+	}
+	return time.Now()
+}
+
+// sweepClosingInvokers removes the expired entries once now reaches nextSweep,
+// and moves nextSweep to the earliest expiry left. The caller that resets
+// nextSweep starts the sweep; since the traversal lowers nextSweep again as it
+// meets live entries, another caller can start a second sweep before the first
+// ends. That is harmless: an entry is removed and restored at most once.
+func (f *consumerGracefulShutdownFilter) sweepClosingInvokers(now time.Time) {
+	next := f.nextSweep.Load()
+	if now.UnixNano() < next || !f.nextSweep.CompareAndSwap(next, math.MaxInt64) {
+		return
+	}
+	f.closingInvokers.Range(func(key, value any) bool {
+		entry := value.(*closingEntry)
+		if now.Before(entry.expireAt) {
+			f.lowerNextSweep(entry.expireAt)
+		} else {
+			f.expireClosingInvoker(key.(string), entry)
+		}
+		return true
+	})
+}
+
+// lowerNextSweep moves nextSweep to expireAt if that is earlier.
+func (f *consumerGracefulShutdownFilter) lowerNextSweep(expireAt time.Time) {
+	at := expireAt.UnixNano()
+	for {
+		next := f.nextSweep.Load()
+		if at >= next || f.nextSweep.CompareAndSwap(next, at) {
+			return
+		}
+	}
+}
+
+// expireClosingInvoker removes entry, unless a newer mark replaced it, and
+// makes its invoker available again unless it has been destroyed.
+func (f *consumerGracefulShutdownFilter) expireClosingInvoker(key string, entry *closingEntry) {
+	if !f.closingInvokers.CompareAndDelete(key, entry) {
+		return
+	}
+	f.closingCount.Add(-1)
+	if restoreAvailability(entry.invoker) {
+		logger.Infof("[Filter][GracefulShutdown] recovered invoker availability after closing TTL, key=%s", key)
+	}
+}
+
+// restoreAvailability makes invoker available again, unless it is destroyed,
+// and reports whether it did. Destroy marks an invoker destroyed before it
+// makes it unavailable, so checking again after the store keeps a concurrent
+// Destroy final.
+func restoreAvailability(invoker base.Invoker) bool {
+	setter, ok := invoker.(base.AvailabilitySetter)
+	if !ok {
+		return false
+	}
+	destroyed, _ := invoker.(interface{ IsDestroyed() bool })
+	if destroyed != nil && destroyed.IsDestroyed() {
+		return false
+	}
+	setter.SetAvailable(true)
+	if destroyed != nil && destroyed.IsDestroyed() {
+		setter.SetAvailable(false)
+		return false
+	}
+	return true
 }
 
 // isClosingResponse checks if response contains closing flag
@@ -161,8 +252,11 @@ func (f *consumerGracefulShutdownFilter) isClosingResponse(result result.Result)
 // markClosingInvoker marks invoker as closing and sets available=false
 func (f *consumerGracefulShutdownFilter) markClosingInvoker(invoker base.Invoker) {
 	key := invoker.GetURL().String()
-	expireTime := time.Now().Add(f.getClosingInvokerExpireTime())
-	f.closingInvokers.Store(key, expireTime)
+	expireTime := f.currentTime().Add(f.getClosingInvokerExpireTime())
+	if _, replaced := f.closingInvokers.Swap(key, &closingEntry{expireAt: expireTime, invoker: invoker}); !replaced {
+		f.closingCount.Add(1)
+	}
+	f.lowerNextSweep(expireTime)
 
 	logger.Infof("[Filter][GracefulShutdown] marked invoker as closing, key=%s expireTime=%v isAvailable=%v",
 		key, expireTime, invoker.IsAvailable())
