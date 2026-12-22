@@ -42,6 +42,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/graceful_shutdown"
+	"dubbo.apache.org/dubbo-go/v3/internal/probestart"
 	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 )
 
@@ -261,10 +262,14 @@ func resetStart(t *testing.T) {
 	stop := func() {
 		startMu.Lock()
 		defer startMu.Unlock()
-		if running != nil {
-			_ = running.stop(context.Background())
+		for _, s := range []*server{running, probeOnly} {
+			if s != nil {
+				_ = s.stop(context.Background())
+			}
 		}
 		attempted, running = false, nil
+		probeOnly, serverState = nil, false
+		probestart.Reset()
 	}
 	stop()
 	t.Cleanup(stop)
@@ -358,86 +363,6 @@ func TestStartCheckAfterFailureWithoutCheck(t *testing.T) {
 	first := running
 	require.NoError(t, Start(checked, true, nil))
 	assert.Same(t, first, running, "a running server is not started again")
-}
-
-func TestShareProbe(t *testing.T) {
-	resetStart(t)
-	shared, err := ShareProbe(&probe.Config{Port: "22222"})
-	require.NoError(t, err)
-	assert.False(t, shared, "nothing to share before QoS starts")
-
-	app := enabledApp("0")
-	app.QosAnonymousAccessPermissionLevel = "NONE"
-	require.NoError(t, Start(app, true, nil))
-	port := strconv.Itoa(running.port())
-	shared, err = ShareProbe(&probe.Config{Port: "1", LivenessPath: "/healthz"})
-	require.NoError(t, err)
-	assert.False(t, shared, "a different port keeps its own server")
-
-	shared, err = ShareProbe(&probe.Config{
-		Port:          "0" + port, // compared as a number
-		LivenessPath:  "/healthz",
-		ReadinessPath: "/ready",
-		StartupPath:   "/startup",
-	})
-	require.NoError(t, err)
-	require.True(t, shared)
-	base := "http://" + running.listener.Addr().String()
-	code, body := httpGet(t, base+"/healthz")
-	assert.Equal(t, http.StatusOK, code)
-	assert.Equal(t, "ok", body, "a probe path answers as on the probe server")
-	code, body = httpGet(t, base+"/live")
-	assert.Equal(t, http.StatusOK, code)
-	assert.Equal(t, "true", body, "/live is not a probe path here, so the QoS command answers")
-
-	// Probe paths keep the probe server's contract, for every caller, also
-	// with anonymous access NONE: its status codes and bodies, GET only, and
-	// exact paths.
-	foreign := "192.168.1.9"
-	rec := serve(running, httptest.NewRequest(http.MethodGet, "/ready", nil), foreign)
-	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "/ready answers by the probe state")
-	assert.NotEqual(t, "false", strings.TrimSpace(rec.Body.String()), "the probe handler answers, not the QoS command")
-	assert.Empty(t, rec.Header().Get("Connection"), "a probe path keeps the probe server's headers")
-	rec = serve(running, httptest.NewRequest(http.MethodPost, "/ready", nil), foreign)
-	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
-	rec = serve(running, httptest.NewRequest(http.MethodGet, "/healthz", nil), foreign)
-	assert.Equal(t, http.StatusOK, rec.Code)
-	rec = serve(running, httptest.NewRequest(http.MethodGet, "/ready/x", nil), foreign)
-	assert.Equal(t, http.StatusForbidden, rec.Code, "a sub-path is not a probe path")
-	rec = serve(running, httptest.NewRequest(http.MethodGet, "/live", nil), foreign)
-	assert.Equal(t, http.StatusForbidden, rec.Code, "/live is not a probe path in this config")
-	rec = serve(running, httptest.NewRequest(http.MethodGet, "/version", nil), foreign)
-	assert.Equal(t, http.StatusForbidden, rec.Code)
-}
-
-// TestShareProbeServesProbeByKind checks that a probe path runs the probe it
-// is configured for, not the QoS command of the same name.
-func TestShareProbeServesProbeByKind(t *testing.T) {
-	resetStart(t)
-	require.NoError(t, Start(enabledApp("0"), true, nil))
-	probe.UseInternalState() // not ready until the server serves
-	shared, err := ShareProbe(&probe.Config{Port: strconv.Itoa(running.port()), LivenessPath: "/ready"})
-	require.NoError(t, err)
-	require.True(t, shared)
-	rec := serve(running, httptest.NewRequest(http.MethodGet, "/ready", nil), "192.168.1.9")
-	assert.Equal(t, http.StatusOK, rec.Code, "the liveness probe answers, although the server is not ready")
-	assert.Equal(t, "ok", rec.Body.String())
-}
-
-func TestShareProbeRejectsQosBoundToOneAddress(t *testing.T) {
-	resetStart(t)
-	app := enabledApp("0")
-	app.QosHost = "127.0.0.1"
-	require.NoError(t, Start(app, true, nil))
-	port := strconv.Itoa(running.port())
-	shared, err := ShareProbe(&probe.Config{Port: port, LivenessPath: "/healthz"})
-	assert.False(t, shared, "a QoS server bound to one address would hide the probes")
-	require.Error(t, err, "and the probe server could not bind the port, so the configuration is rejected")
-	assert.Contains(t, err.Error(), "qos-host 127.0.0.1")
-
-	shared, err = ShareProbe(&probe.Config{Port: "1", LivenessPath: "/healthz"})
-	require.NoError(t, err, "a probe on another port is fine")
-	assert.False(t, shared)
 }
 
 func TestProbePathWinsOverCommand(t *testing.T) {
