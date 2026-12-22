@@ -96,12 +96,18 @@ func newSendTimeoutServer(t *testing.T, transport, procedure string, handler htt
 		t.Cleanup(func() { _ = h3Transport.Close() })
 		return triple.NewClient(&http.Client{Transport: h3Transport}, "https://"+udpConn.LocalAddr().String()+"/connect.ping.v1.PingService", opts...)
 	default:
-		server := httptest.NewUnstartedServer(mux)
-		server.EnableHTTP2 = true
-		server.StartTLS()
-		t.Cleanup(server.Close)
+		server := newSendTimeoutTLSServer(t, mux)
 		return triple.NewClient(server.Client(), server.URL+"/connect.ping.v1.PingService", opts...)
 	}
+}
+
+func newSendTimeoutTLSServer(t *testing.T, mux *http.ServeMux) *httptest.Server {
+	t.Helper()
+	server := httptest.NewUnstartedServer(mux)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return server
 }
 
 // TestHandlerStreamSendTimeout covers a provider streaming to a consumer that
@@ -236,48 +242,89 @@ func TestClientStreamSendTimeout(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			handlerEnded := make(chan error, 1)
-			handler := triple.NewClientStreamHandler("/connect.ping.v1.PingService/Sum",
-				func(ctx context.Context, _ *triple.ClientStream) (*triple.Response, error) {
-					<-ctx.Done()
-					handlerEnded <- ctx.Err()
-					return nil, ctx.Err()
-				})
-			opts := []triple.ClientOption{triple.WithStreamSendTimeout(sendTimeoutTestTimeout)}
-			if !buffering {
-				opts = append(opts, triple.WithoutWriteBuffering())
-			}
-			client := newSendTimeoutServer(t, "tls", "/connect.ping.v1.PingService/Sum", handler, opts...)
-
-			// Canceling ctx when the test ends releases a stream left open by a
-			// failure, so the server can shut down.
-			ctx := t.Context()
-			stream, err := client.CallClientStream(ctx, "Sum")
-			assert.Nil(t, err)
-			sendErr := make(chan error, 1)
-			go func() {
-				for range 400 {
-					if err := stream.Send(&pingv1.PingRequest{Text: bigPingText}); err != nil {
-						sendErr <- err
-						return
-					}
-				}
-				sendErr <- nil
-			}()
-			select {
-			case err := <-sendErr:
-				assert.Equal(t, triple.CodeOf(err), triple.CodeDeadlineExceeded, assert.Sprintf("Send error: %v", err))
-			case <-time.After(sendTimeoutTestWait):
-				t.Fatal("Send did not time out")
-			}
-			select {
-			case err := <-handlerEnded:
-				assert.ErrorIs(t, err, context.Canceled)
-			case <-time.After(sendTimeoutTestWait):
-				t.Fatal("the provider's handler was not canceled")
-			}
+			testClientStreamSendTimeout(t, buffering)
 		})
 	}
+}
+
+func testClientStreamSendTimeout(t *testing.T, buffering bool) {
+	stream, handlerEnded := startBlockedUpload(t, buffering)
+	sendErr := make(chan error, 1)
+	go func() {
+		for range 400 {
+			if err := stream.Send(&pingv1.PingRequest{Text: bigPingText}); err != nil {
+				sendErr <- err
+				return
+			}
+		}
+		sendErr <- nil
+	}()
+	select {
+	case err := <-sendErr:
+		assert.Equal(t, triple.CodeOf(err), triple.CodeDeadlineExceeded, assert.Sprintf("Send error: %v", err))
+	case <-time.After(sendTimeoutTestWait):
+		t.Fatal("Send did not time out")
+	}
+	select {
+	case err := <-handlerEnded:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(sendTimeoutTestWait):
+		t.Fatal("the provider's handler was not canceled")
+	}
+}
+
+// startBlockedUpload opens a stream to a handler that never reads the request.
+func startBlockedUpload(t *testing.T, buffering bool) (*triple.ClientStreamForClient, <-chan error) {
+	t.Helper()
+	handlerStarted := make(chan struct{})
+	handlerEnded := make(chan error, 1)
+	const procedure = "/connect.ping.v1.PingService/Sum"
+	handler := triple.NewClientStreamHandler(procedure,
+		func(ctx context.Context, _ *triple.ClientStream) (*triple.Response, error) {
+			close(handlerStarted)
+			<-ctx.Done()
+			handlerEnded <- ctx.Err()
+			return nil, ctx.Err()
+		})
+	opts := []triple.ClientOption{triple.WithStreamSendTimeout(sendTimeoutTestTimeout)}
+	if !buffering {
+		opts = append(opts, triple.WithoutWriteBuffering())
+	}
+	mux := http.NewServeMux()
+	mux.Handle(procedure, handler)
+	server := newSendTimeoutTLSServer(t, mux)
+	warmUpHTTP2(t, server)
+	client := triple.NewClient(server.Client(), server.URL+"/connect.ping.v1.PingService", opts...)
+
+	// Canceling the test context releases a stream left open by a
+	// failure, so the server can shut down.
+	stream, err := client.CallClientStream(t.Context(), "Sum")
+	assert.Nil(t, err)
+
+	// Start the RPC with just the headers. Only fill the flow-control
+	// window once there is a running handler to cancel.
+	assert.Nil(t, stream.Send(nil))
+	select {
+	case <-handlerStarted:
+	case <-time.After(sendTimeoutTestWait):
+		t.Fatal("the provider's handler did not start")
+	}
+	return stream, handlerEnded
+}
+
+// The first Send includes dialing and TLS negotiation, which can outlast the
+// send timeout on a busy runner. HEAD / establishes the connection without
+// starting the RPC or consuming any of its flow-control window.
+func warmUpHTTP2(t *testing.T, server *httptest.Server) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), sendTimeoutTestWait)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, server.URL, nil)
+	assert.Nil(t, err)
+	resp, err := server.Client().Do(req)
+	assert.Nil(t, err)
+	assert.Nil(t, resp.Body.Close())
+	assert.Equal(t, resp.ProtoMajor, 2)
 }
 
 // TestStreamSendTimeoutIgnoresGapsBetweenSends verifies that only time spent
