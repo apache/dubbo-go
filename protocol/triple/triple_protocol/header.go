@@ -71,6 +71,32 @@ func mergeHeaders(into, from http.Header) {
 	}
 }
 
+// adoptHeaders is mergeHeaders for a from that belongs to the caller alone,
+// such as the header of a response: a key new to into takes the values of
+// from without a copy. The capacity is cut to the length, so appending to
+// either header later copies the values instead of overwriting the other's.
+func adoptHeaders(into, from http.Header) {
+	for k, vals := range from {
+		if existing, ok := into[k]; ok {
+			into[k] = append(existing, vals...)
+			continue
+		}
+		into[k] = vals[:len(vals):len(vals)]
+	}
+}
+
+// headerValues holds the values of several single-valued headers in one
+// array, so that setting them costs one allocation. Each value gets its own
+// slice with its capacity cut to one, so appending to one header copies it
+// instead of overwriting the next.
+type headerValues []string
+
+func (v *headerValues) add(value string) []string {
+	*v = append(*v, value)
+	n := len(*v)
+	return (*v)[n-1 : n : n]
+}
+
 // getCanonicalHeader is a shortcut for Header.Get() which
 // bypasses the CanonicalMIMEHeaderKey operation when we
 // know the key is already in canonical form.

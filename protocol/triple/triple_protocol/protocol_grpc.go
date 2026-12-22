@@ -144,6 +144,7 @@ func (g *protocolGRPC) NewClient(params *protocolClientParams) (protocolClient, 
 	return &grpcClient{
 		protocolClientParams: *params,
 		peer:                 peer,
+		contentType:          grpcContentTypeFromCodecName(getWireCodecName(params.Codec)),
 	}, nil
 }
 
@@ -290,6 +291,8 @@ type grpcClient struct {
 	protocolClientParams
 
 	peer Peer
+	// contentType is the request content type, set by NewClient.
+	contentType string
 }
 
 func (g *grpcClient) Peer() Peer {
@@ -298,24 +301,30 @@ func (g *grpcClient) Peer() Peer {
 
 func (g *grpcClient) WriteRequestHeader(_ StreamType, header http.Header) {
 	// We know these header keys are in canonical form, so we can bypass all the
-	// checks in Header.Set.
+	// checks in Header.Set. The values share one array; see headerValues.
+	values := make(headerValues, 0, 6)
 	if getHeaderCanonical(header, headerUserAgent) == "" {
-		header[headerUserAgent] = []string{defaultGrpcUserAgent}
+		header[headerUserAgent] = values.add(defaultGrpcUserAgent)
 	}
-	header[headerContentType] = []string{grpcContentTypeFromCodecName(getWireCodecName(g.Codec))}
+	contentType := g.contentType
+	if contentType == "" {
+		// A client built without NewClient.
+		contentType = grpcContentTypeFromCodecName(getWireCodecName(g.Codec))
+	}
+	header[headerContentType] = values.add(contentType)
 	// gRPC handles compression on a per-message basis, so we don't want to
 	// compress the whole stream. By default, http.Client will ask the server
 	// to gzip the stream if we don't set Accept-Encoding.
-	header["Accept-Encoding"] = []string{compressionIdentity}
+	header["Accept-Encoding"] = values.add(compressionIdentity)
 	if g.CompressionName != "" && g.CompressionName != compressionIdentity {
-		header[grpcHeaderCompression] = []string{g.CompressionName}
+		header[grpcHeaderCompression] = values.add(g.CompressionName)
 	}
 	if acceptCompression := g.CompressionPools.CommaSeparatedNames(); acceptCompression != "" {
-		header[grpcHeaderAcceptCompression] = []string{acceptCompression}
+		header[grpcHeaderAcceptCompression] = values.add(acceptCompression)
 	}
 	// The gRPC-HTTP2 specification requires this - it flushes out proxies that
 	// don't support HTTP trailers.
-	header["Te"] = []string{"trailers"}
+	header["Te"] = values.add("trailers")
 }
 
 func (g *grpcClient) NewConn(
@@ -380,13 +389,6 @@ func (g *grpcClient) NewConn(
 		conn.sendTimeout = g.StreamSendTimeout
 	}
 	call.SetValidateResponse(conn.validateResponse)
-	conn.readTrailers = func(_ *grpcUnmarshaler, call unaryClientCall) http.Header {
-		// To access HTTP trailers, we need to read the body to EOF.
-		if !conn.readToEOF {
-			_ = discard(call)
-		}
-		return call.ResponseTrailer()
-	}
 	return wrapClientConnWithCodedErrors(conn)
 }
 
@@ -405,8 +407,16 @@ type grpcClientConn struct {
 	responseTrailer  http.Header
 	// readToEOF records that receiving stopped at the end of the response
 	// body, which leaves nothing to discard before reading the trailers.
-	readToEOF    bool
-	readTrailers func(*grpcUnmarshaler, unaryClientCall) http.Header
+	readToEOF bool
+}
+
+// readTrailers returns the HTTP trailers of the response, which needs the
+// body read to its end.
+func (cc *grpcClientConn) readTrailers() http.Header {
+	if !cc.readToEOF {
+		_ = discard(cc.call)
+	}
+	return cc.call.ResponseTrailer()
 }
 
 func (cc *grpcClientConn) Spec() Spec {
@@ -456,10 +466,7 @@ func (cc *grpcClientConn) Receive(msg any) error {
 	}
 	// See if the server sent an explicit error in the HTTP or gRPC-Web trailers.
 	cc.readToEOF = err.err == io.EOF
-	mergeHeaders(
-		cc.responseTrailer,
-		cc.readTrailers(&cc.unmarshaler, cc.call),
-	)
+	adoptHeaders(cc.responseTrailer, cc.readTrailers())
 	serverErr := grpcErrorFromTrailer(cc.bufferPool, cc.protobuf, cc.responseTrailer)
 	if serverErr != nil && (errors.Is(err, io.EOF) || !errors.Is(serverErr, errTrailersWithoutGRPCStatus)) {
 		// We've either:
@@ -490,7 +497,7 @@ func (cc *grpcClientConn) receiveTriException(code Code) error {
 	}
 	mergeHeaders(
 		cc.responseTrailer,
-		cc.readTrailers(&cc.unmarshaler, cc.call),
+		cc.readTrailers(),
 	)
 	if trailerErr := grpcErrorFromTrailer(cc.bufferPool, cc.protobuf, cc.responseTrailer); trailerErr != nil &&
 		!errors.Is(trailerErr, errTrailersWithoutGRPCStatus) {
@@ -654,27 +661,32 @@ func (hc *grpcHandlerConn) ExportableHeader() http.Header {
 // reserved by gRPC protocol. Any other headers are classified as the
 // user-specified metadata.
 func IsReservedHeader(hdr string) bool {
-	hdr = strings.ToLower(hdr)
 	if hdr != "" && hdr[0] == ':' {
 		return true
 	}
-	switch hdr {
-	case "content-type",
-		"user-agent",
-		"grpc-message-type",
-		"grpc-encoding",
-		"grpc-message",
-		"grpc-status",
-		"grpc-timeout",
-		"grpc-status-details-bin",
-		// Intentionally exclude grpc-previous-rpc-attempts and
-		// grpc-retry-pushback-ms, which are "reserved", but their API
-		// intentionally works via metadata.
-		"te":
-		return true
-	default:
-		return false
+	// Compare without case, so that canonical keys such as Grpc-Status need
+	// no lower-cased copy.
+	for _, reserved := range reservedHeaders {
+		if strings.EqualFold(hdr, reserved) {
+			return true
+		}
 	}
+	return false
+}
+
+var reservedHeaders = []string{
+	"content-type",
+	"user-agent",
+	"grpc-message-type",
+	"grpc-encoding",
+	"grpc-message",
+	"grpc-status",
+	"grpc-timeout",
+	"grpc-status-details-bin",
+	// Intentionally exclude grpc-previous-rpc-attempts and
+	// grpc-retry-pushback-ms, which are "reserved", but their API
+	// intentionally works via metadata.
+	"te",
 }
 
 // isWhitelistedHeader checks whether hdr should be propagated into metadata
@@ -987,7 +999,7 @@ func grpcValidateResponse(
 	// in the HTTP headers.
 	if getHeaderCanonical(response.Header, grpcHeaderStatus) == "" {
 		// Not a trailers-only response, so the headers hold no error.
-		mergeHeaders(header, response.Header)
+		adoptHeaders(header, response.Header)
 		return nil
 	}
 	if err := grpcErrorFromTrailer(
@@ -1101,10 +1113,11 @@ func grpcEncodeTimeout(timeout time.Duration) (string, error) {
 	if timeout <= 0 {
 		return "0n", nil
 	}
+	var buf [24]byte
 	for _, pair := range grpcTimeoutUnits {
-		digits := strconv.FormatInt(int64(timeout/pair.size), 10 /* base */)
+		digits := strconv.AppendInt(buf[:0], int64(timeout/pair.size), 10 /* base */)
 		if len(digits) < grpcMaxTimeoutChars {
-			return digits + string(pair.char), nil
+			return string(append(digits, pair.char)), nil
 		}
 	}
 	// The max time.Duration is smaller than the maximum expressible gRPC
