@@ -211,19 +211,47 @@ func (l *EventListener) listenServiceNodeEventWithPrefix(prefix string, stopCh <
 	}
 }
 
+func (l *EventListener) registerKey(key string) (chan struct{}, bool) {
+	l.keyMapLock.Lock()
+	defer l.keyMapLock.Unlock()
+	if _, ok := l.keyMap[key]; ok {
+		logger.Warnf("[Remoting][Etcdv3] etcdv3 key %s has already been listened", key)
+		return nil, false
+	}
+	stopCh := make(chan struct{})
+	l.keyMap[key] = stopCh
+	return stopCh, true
+}
+
+// StartListenServiceEvent registers the key synchronously in keyMap and then
+// starts initial snapshot loading and watch goroutines asynchronously.
+// Because key registration completes before returning, a subsequent
+// StopListenServiceEvent is guaranteed to observe the entry and cancel it.
+func (l *EventListener) StartListenServiceEvent(key string, listener remoting.DataListener) {
+	stopCh, ok := l.registerKey(key)
+	if !ok {
+		return
+	}
+	go l.listenServiceEvent(key, stopCh, listener)
+}
+
 // ListenServiceEvent is invoked by etcdv3 ConsumerRegistry::Registe/ etcdv3 ConsumerRegistry::get/etcdv3 ConsumerRegistry::getListener
 // registry.go:Listen -> listenServiceEvent -> listenDirEvent -> listenServiceNodeEvent
 // registry.go:Listen -> listenServiceEvent -> listenServiceNodeEvent
 func (l *EventListener) ListenServiceEvent(key string, listener remoting.DataListener) {
-	l.keyMapLock.Lock()
-	if _, ok := l.keyMap[key]; ok {
-		l.keyMapLock.Unlock()
-		logger.Warnf("[Remoting][Etcdv3] etcdv3 key %s has already been listened", key)
+	stopCh, ok := l.registerKey(key)
+	if !ok {
 		return
 	}
-	stopCh := make(chan struct{})
-	l.keyMap[key] = stopCh
-	l.keyMapLock.Unlock()
+	l.listenServiceEvent(key, stopCh, listener)
+}
+
+func (l *EventListener) listenServiceEvent(key string, stopCh chan struct{}, listener remoting.DataListener) {
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
 
 	keyList, valueList, err := l.client.GetChildren(key)
 	if err != nil {
@@ -233,6 +261,11 @@ func (l *EventListener) ListenServiceEvent(key string, listener remoting.DataLis
 	logger.Debugf("[Remoting][Etcdv3] get key children list, key=%s keys=%v values=%v", key, keyList, valueList)
 
 	for i, k := range keyList {
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
 		logger.Infof("[Remoting][Etcdv3] got children list key=%s", k)
 		listener.DataChange(remoting.Event{
 			Path:    k,

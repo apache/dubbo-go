@@ -128,7 +128,7 @@ func (r *etcdV3Registry) InitListeners() {
 			oldEventListener.StopListenServiceEvent(servicePath)
 		}
 		newDataListener.SubscribeURL(subURL, NewConfigurationListener(r, subURL))
-		go newEventListener.ListenServiceEvent(servicePath, newDataListener)
+		newEventListener.StartListenServiceEvent(servicePath, newDataListener)
 	}
 }
 
@@ -247,7 +247,7 @@ func (r *etcdV3Registry) getListener(conf *common.URL) (*configurationListener, 
 
 	etcdListener := NewConfigurationListener(r, conf)
 	dataListener.SubscribeURL(conf, etcdListener)
-	go eventListener.ListenServiceEvent(
+	eventListener.StartListenServiceEvent(
 		fmt.Sprintf(providerPathTemplate, conf.Service()),
 		dataListener,
 	)

@@ -259,6 +259,26 @@ func TestDoUnsubscribeCancelsWatchers(t *testing.T) {
 	}
 }
 
+func TestDoSubscribeImmediateUnsubscribeNoWatcherLeak(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.ImmediateUnsubService?interface=com.example.ImmediateUnsubService")
+	for range 20 {
+		_, err := r.DoSubscribe(conf)
+		require.NoError(t, err)
+
+		// Unsubscribe immediately without waiting for async watch setup.
+		_, err = r.DoUnsubscribe(conf)
+		require.NoError(t, err)
+	}
+
+	// Give any already-scheduled goroutines a brief moment to settle, then verify zero leaked watchers.
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 0
+	}, 5*time.Second, 20*time.Millisecond)
+	assert.Zero(t, srv.activeWatcherCount())
+}
+
 func TestDoUnsubscribeAndResubscribe(t *testing.T) {
 	r := newTestEtcdV3Registry(t)
 
