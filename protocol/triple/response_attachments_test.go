@@ -45,6 +45,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	_ "dubbo.apache.org/dubbo-go/v3/filter/graceful_shutdown"
+	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"dubbo.apache.org/dubbo-go/v3/protocol/protocolwrapper"
@@ -401,6 +402,18 @@ type fixedProtocol struct {
 
 func (p fixedProtocol) Refer(*common.URL) base.Invoker { return p.invoker }
 
+// waitForPendingDestroy returns once Destroy of ti waits for a call in flight.
+func waitForPendingDestroy(t *testing.T, ti *TripleInvoker) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		if ti.clientGuard.TryRLock() {
+			ti.clientGuard.RUnlock()
+			return false
+		}
+		return true
+	}, 5*time.Second, time.Millisecond, "Destroy waits for the open call")
+}
+
 // TestClosingCallsDoNotWaitForOpenCall holds a call open while its provider
 // closes. Calls that finish with the closing flag return meanwhile, both the one
 // that removes the invoker from the directory and one that finds its Destroy
@@ -458,18 +471,72 @@ func TestClosingCallsDoNotWaitForOpenCall(t *testing.T) {
 
 	release["First"]()
 	finish("First")
-	require.Eventually(t, func() bool {
-		if ti.clientGuard.TryRLock() {
-			ti.clientGuard.RUnlock()
-			return false
-		}
-		return true
-	}, 5*time.Second, time.Millisecond, "Destroy waits for the open call")
+	waitForPendingDestroy(t, ti)
 	release["Second"]()
 	finish("Second")
 
 	release["Open"]()
 	finish("Open")
+}
+
+// TestExpiredClosingMarkDoesNotWaitForOpenCall lets a closing mark expire while
+// Destroy waits for an open call. The next call through the filter, here to
+// another provider, sweeps the mark: it returns before the open call does, and
+// leaves the destroyed invoker unavailable.
+func TestExpiredClosingMarkDoesNotWaitForOpenCall(t *testing.T) {
+	const expire = time.Millisecond
+	shutdownFilter, ok := extension.GetFilter(constant.GracefulShutdownConsumerFilterKey)
+	require.True(t, ok)
+	setConfig := func(conf *global.ShutdownConfig) {
+		shutdownFilter.(interface{ Set(string, any) }).Set(constant.GracefulShutdownFilterShutdownConfig, conf)
+	}
+	setConfig(&global.ShutdownConfig{ClosingInvokerExpireTime: expire.String()})
+	t.Cleanup(func() { setConfig(nil) })
+
+	entered, gate := make(chan struct{}, 1), make(chan struct{})
+	ti, closing := newShutdownTestInvoker(t, "closing.Expires", map[string]func(context.Context) error{
+		"Open": func(context.Context) error {
+			entered <- struct{}{}
+			<-gate
+			return nil
+		},
+		"Flagged": func(ctx context.Context) error {
+			tri.AppendToOutgoingContext(ctx, constant.GracefulShutdownClosingKey, "true")
+			return nil
+		},
+	})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	_, other := newShutdownTestInvoker(t, "healthy.Other", map[string]func(context.Context) error{
+		"Call": func(context.Context) error { return nil },
+	})
+	call := func(invoker base.Invoker, method string) <-chan result.Result {
+		done := make(chan result.Result, 1)
+		go func() { done <- invoker.Invoke(context.Background(), newUnaryInvocation(method)) }()
+		return done
+	}
+
+	open := call(closing, "Open")
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the open call did not reach the provider")
+	}
+	require.NoError(t, closing.Invoke(context.Background(), newUnaryInvocation("Flagged")).Error())
+	go ti.Destroy()
+	waitForPendingDestroy(t, ti)
+	time.Sleep(2 * expire) // the mark has expired
+
+	select {
+	case res := <-call(other, "Call"):
+		require.NoError(t, res.Error())
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "a call to another provider waits for the open call")
+	}
+	assert.False(t, ti.BaseInvoker.IsAvailable())
+
+	release()
+	require.NoError(t, (<-open).Error())
 }
 
 // TestDubbo3OutgoingMetadataDropsAdaptiveRemaining checks the request metadata of

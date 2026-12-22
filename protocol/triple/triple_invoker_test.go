@@ -338,6 +338,7 @@ func TestTripleInvoker_Destroy(t *testing.T) {
 		ti.Destroy()
 
 		assert.False(t, ti.IsAvailable())
+		assert.True(t, ti.IsDestroyed())
 		assert.Nil(t, ti.getClientManager())
 	})
 

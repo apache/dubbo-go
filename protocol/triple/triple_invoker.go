@@ -355,13 +355,10 @@ func (ti *TripleInvoker) IsAvailable() bool {
 	return false
 }
 
-// IsDestroyed get destroyed status
+// IsDestroyed get destroyed status. It doesn't take clientGuard, where it could
+// wait for a pending Destroy, which waits for the calls in flight.
 func (ti *TripleInvoker) IsDestroyed() bool {
-	if ti.getClientManager() != nil {
-		return ti.BaseInvoker.IsDestroyed()
-	}
-
-	return false
+	return ti.BaseInvoker.IsDestroyed()
 }
 
 // Destroy will destroy Triple's invoker and client, so it is only called once
