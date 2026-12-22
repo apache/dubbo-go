@@ -640,7 +640,9 @@ func (dir *RegistryDirectory) RemoveClosingInstance(instanceKey string) bool {
 	}()
 
 	if removed != nil {
-		removed.Destroy()
+		// Destroy can wait for the calls in flight, and the caller may be a call
+		// that has just finished.
+		go removed.Destroy()
 		return true
 	}
 	return false

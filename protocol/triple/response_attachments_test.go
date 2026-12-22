@@ -25,7 +25,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 )
 
 import (
@@ -41,11 +43,16 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	_ "dubbo.apache.org/dubbo-go/v3/filter/graceful_shutdown"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"dubbo.apache.org/dubbo-go/v3/protocol/protocolwrapper"
+	"dubbo.apache.org/dubbo-go/v3/protocol/result"
 	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
+	"dubbo.apache.org/dubbo-go/v3/registry"
+	"dubbo.apache.org/dubbo-go/v3/registry/directory"
+	"dubbo.apache.org/dubbo-go/v3/remoting"
 )
 
 // newAttachmentTestMux serves /test.Service/Check, which returns a value, and
@@ -384,6 +391,85 @@ func TestTripleInvokerForwardedErrorDropsClosing(t *testing.T) {
 	assert.Equal(t, tri.CodeBizError, tri.CodeOf(res.Error()))
 	assert.False(t, ti.IsAvailable())
 	assert.True(t, relayTi.IsAvailable())
+}
+
+// fixedProtocol refers every URL to invoker.
+type fixedProtocol struct {
+	base.Protocol
+	invoker base.Invoker
+}
+
+func (p fixedProtocol) Refer(*common.URL) base.Invoker { return p.invoker }
+
+// TestClosingCallsDoNotWaitForOpenCall holds a call open while its provider
+// closes. Calls that finish with the closing flag return meanwhile, both the one
+// that removes the invoker from the directory and one that finds its Destroy
+// waiting for the open call.
+func TestClosingCallsDoNotWaitForOpenCall(t *testing.T) {
+	entered := make(chan struct{}, 3)
+	release := map[string]func(){}
+	methods := map[string]func(context.Context) error{}
+	for _, method := range []string{"Open", "First", "Second"} {
+		gate := make(chan struct{})
+		release[method] = sync.OnceFunc(func() { close(gate) })
+		methods[method] = func(ctx context.Context) error {
+			entered <- struct{}{}
+			<-gate
+			tri.AppendToOutgoingContext(ctx, constant.GracefulShutdownClosingKey, "true")
+			return nil
+		}
+	}
+	ti, invoker := newShutdownTestInvoker(t, "closing.Drain", methods)
+	for _, open := range release {
+		t.Cleanup(open)
+	}
+
+	extension.SetProtocol(protocolwrapper.FILTER, func() base.Protocol { return fixedProtocol{invoker: invoker} })
+	t.Cleanup(func() { extension.SetProtocol(protocolwrapper.FILTER, protocolwrapper.GetProtocol) })
+	registryURL := common.NewURLWithOptions(common.WithProtocol("mock"))
+	registryURL.SubURL = ti.GetURL().Clone()
+	mockRegistry, err := registry.NewMockRegistry(registryURL)
+	require.NoError(t, err)
+	dir, err := directory.NewRegistryDirectory(registryURL, mockRegistry)
+	require.NoError(t, err)
+	dir.(*directory.RegistryDirectory).Notify(&registry.ServiceEvent{Action: remoting.EventTypeAdd, Service: ti.GetURL().Clone()})
+
+	done := map[string]chan result.Result{}
+	for method := range methods {
+		results := make(chan result.Result, 1)
+		done[method] = results
+		go func() { results <- invoker.Invoke(context.Background(), newUnaryInvocation(method)) }()
+	}
+	for range methods {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "a call did not reach the provider")
+		}
+	}
+	finish := func(method string) {
+		select {
+		case res := <-done[method]:
+			require.NoError(t, res.Error())
+		case <-time.After(5 * time.Second):
+			require.Fail(t, method+" waits for the open call")
+		}
+	}
+
+	release["First"]()
+	finish("First")
+	require.Eventually(t, func() bool {
+		if ti.clientGuard.TryRLock() {
+			ti.clientGuard.RUnlock()
+			return false
+		}
+		return true
+	}, 5*time.Second, time.Millisecond, "Destroy waits for the open call")
+	release["Second"]()
+	finish("Second")
+
+	release["Open"]()
+	finish("Open")
 }
 
 // TestDubbo3OutgoingMetadataDropsAdaptiveRemaining checks the request metadata of

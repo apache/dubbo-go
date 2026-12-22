@@ -261,13 +261,13 @@ func (f *consumerGracefulShutdownFilter) markClosingInvoker(invoker base.Invoker
 	}
 	f.lowerNextSweep(expireTime)
 
-	logger.Infof("[Filter][GracefulShutdown] marked invoker as closing, key=%s expireTime=%v isAvailable=%v",
-		key, expireTime, invoker.IsAvailable())
+	// IsAvailable is not logged: on a Triple invoker it can wait for a pending
+	// Destroy, which waits for the calls in flight.
+	logger.Infof("[Filter][GracefulShutdown] marked invoker as closing, key=%s expireTime=%v", key, expireTime)
 
 	if setter, ok := invoker.(base.AvailabilitySetter); ok {
 		setter.SetAvailable(false)
-		logger.Infof("[Filter][GracefulShutdown] set invoker unavailable, key=%s isAvailable=%v",
-			key, invoker.IsAvailable())
+		logger.Infof("[Filter][GracefulShutdown] set invoker unavailable, key=%s", key)
 	}
 }
 
