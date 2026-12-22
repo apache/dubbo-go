@@ -20,6 +20,7 @@
 package file
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"syscall"
@@ -78,6 +79,9 @@ func testCacheListenerWatcherInitFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected watcher initialization to fail")
 	}
+	if !errors.Is(err, syscall.EMFILE) {
+		t.Fatalf("expected EMFILE from watcher initialization, got %v", err)
+	}
 	if listener != nil {
 		t.Fatal("expected nil listener when watcher initialization fails")
 	}
@@ -89,6 +93,9 @@ func testCacheListenerWatcherInitFailure(t *testing.T) {
 	dynamicConfig, err := factory.GetDynamicConfiguration(url)
 	if err == nil {
 		t.Fatal("expected file config center initialization to fail")
+	}
+	if !errors.Is(err, syscall.EMFILE) {
+		t.Fatalf("expected EMFILE from file config center initialization, got %v", err)
 	}
 	if dynamicConfig != nil {
 		t.Fatal("expected nil dynamic configuration when watcher initialization fails")
