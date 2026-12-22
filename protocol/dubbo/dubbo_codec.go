@@ -19,6 +19,7 @@ package dubbo
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strconv"
@@ -224,6 +225,14 @@ func (c *DubboCodec) Decode(data []byte) (*remoting.DecodeResult, int, error) {
 	if dataLen < impl.HEADER_LENGTH { // check whether header bytes is enough or not
 		return nil, 0, nil
 	}
+
+	// Limit the reader's copy to the first frame. Keep only the header for partial frames.
+	frameLen := impl.HEADER_LENGTH + uint64(binary.BigEndian.Uint32(data[12:]))
+	if frameLen > uint64(dataLen) {
+		frameLen = impl.HEADER_LENGTH
+	}
+	data = data[:frameLen]
+
 	if c.isRequest(data) {
 		req, length, err := c.decodeRequest(data)
 		if err != nil {
