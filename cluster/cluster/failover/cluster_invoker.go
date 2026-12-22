@@ -51,11 +51,11 @@ func newFailoverClusterInvoker(directory directory.Directory) protocolbase.Invok
 
 func (invoker *failoverClusterInvoker) Invoke(ctx context.Context, invocation protocolbase.Invocation) result.Result {
 	var (
-		res       result.Result
-		retryErr  error
-		invoked   []protocolbase.Invoker
-		providers []string
-		ivk       protocolbase.Invoker
+		res      result.Result
+		retryErr error
+		invoked  []protocolbase.Invoker
+		failures int
+		ivk      protocolbase.Invoker
 	)
 
 	invokers := invoker.Directory.List(invocation)
@@ -100,10 +100,9 @@ func (invoker *failoverClusterInvoker) Invoke(ctx context.Context, invocation pr
 			attemptCtx = protocolbase.WithRetryAttempt(ctx, invocation)
 		}
 		// DO INVOKE
-		ivkURL := ivk.GetURL().Key()
 		res = ivk.Invoke(attemptCtx, invocation)
 		if res.Error() != nil && !isBizError(res.Error()) {
-			providers = append(providers, ivkURL)
+			failures++
 			retryErr = res.Error()
 			continue
 		}
@@ -127,10 +126,10 @@ func (invoker *failoverClusterInvoker) Invoke(ctx context.Context, invocation pr
 	// data, so the span gets the method, service and counts only. The log line
 	// keeps the rest.
 	spanErr := fmt.Errorf("[Cluster][Failover] invoke failed after retries, method=%s service=%s retries=%d providers=%d/%d",
-		methodName, invokerSvc, retries, len(providers), len(invokers))
+		methodName, invokerSvc, retries, failures, len(invokers))
 	logger.CtxErrorf(dubboLogger.WithSpanError(ctx, spanErr),
 		"[Cluster][Failover] invoke failed after retries, method=%s service=%s retries=%d providers=%d/%d registry=%s consumer=%s version=%s lastErr=%v",
-		methodName, invokerSvc, retries, len(providers), len(invokers), invokerUrl, ip, constant.Version, res.Error().Error())
+		methodName, invokerSvc, retries, failures, len(invokers), invokerUrl, ip, constant.Version, res.Error().Error())
 
 	return res
 }

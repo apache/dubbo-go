@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync/atomic"
 	"testing"
 )
 
@@ -30,6 +31,48 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol/internal/assert"
 	pingv1 "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol/internal/gen/proto/connect/ping/v1"
 )
+
+func TestWithTripleRejectsStreaming(t *testing.T) {
+	t.Parallel()
+	checkError := func(t *testing.T, err error) {
+		t.Helper()
+		assert.NotNil(t, err)
+		assert.Equal(t, CodeOf(err), CodeUnimplemented)
+		assert.Match(t, err.Error(), "WithTriple.*unary")
+	}
+	for _, test := range []struct {
+		name string
+		opts []ClientOption
+	}{
+		{"plain", []ClientOption{WithTriple()}},
+		{"gzip", []ClientOption{WithTriple(), WithSendGzip()}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var sent atomic.Bool
+			httpClient := &behaviorHTTPClient{do: func(*http.Request) (*http.Response, error) {
+				sent.Store(true)
+				return nil, errors.New("unexpected HTTP request")
+			}}
+			client := NewClient(httpClient, "http://example.com/ping", test.opts...)
+			t.Run("client", func(t *testing.T) {
+				stream, err := client.CallClientStream(t.Context(), "Sum")
+				checkError(t, err)
+				assert.ErrorIs(t, stream.Send(&pingv1.SumRequest{}), err)
+			})
+			t.Run("server", func(t *testing.T) {
+				stream, err := client.CallServerStream(t.Context(), NewRequest(&pingv1.CountUpRequest{}), "CountUp")
+				checkError(t, err)
+				assert.Nil(t, stream)
+			})
+			t.Run("bidi", func(t *testing.T) {
+				stream, err := client.CallBidiStream(t.Context(), "CumSum")
+				checkError(t, err)
+				assert.ErrorIs(t, stream.Send(&pingv1.CumSumRequest{}), err)
+			})
+			assert.False(t, sent.Load(), assert.Sprintf("streaming call reached the HTTP transport"))
+		})
+	}
+}
 
 func TestClientStreamForClient_NoPanics(t *testing.T) {
 	t.Parallel()

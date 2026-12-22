@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -221,4 +223,69 @@ func TestWrapIfUncoded(t *testing.T) {
 	result, ok = asError(err)
 	assert.True(t, ok)
 	assert.Equal(t, result.Code(), CodeUnknown)
+}
+
+// joinedErrors unwraps to several errors.
+type joinedErrors []error
+
+func (e joinedErrors) Error() string   { return "joined" }
+func (e joinedErrors) Unwrap() []error { return e }
+
+// asTripleError converts to *Error through an As method.
+type asTripleError struct{ target *Error }
+
+func (e asTripleError) Error() string { return "as" }
+func (e asTripleError) As(target any) bool {
+	if p, ok := target.(**Error); ok {
+		*p = e.target
+		return true
+	}
+	return false
+}
+
+func TestAsErrorMatchesErrorsAs(t *testing.T) {
+	t.Parallel()
+	coded := NewError(CodeNotFound, errors.New("missing"))
+	var nilCoded *Error
+	for _, err := range []error{
+		nil,
+		io.EOF,
+		errors.New("plain"),
+		coded,
+		nilCoded,
+		fmt.Errorf("wrapped: %w", coded),
+		fmt.Errorf("wrapped: %w", io.EOF),
+		joinedErrors{io.EOF, coded},
+		asTripleError{target: coded},
+		&url.Error{Op: "Post", URL: "http://x", Err: coded},
+	} {
+		var want *Error
+		wantOK := errors.As(err, &want)
+		got, ok := asError(err)
+		assert.Equal(t, ok, wantOK, assert.Sprintf("%#v", err))
+		assert.True(t, got == want, assert.Sprintf("%#v", err))
+	}
+}
+
+func TestWrapIfRSTErrorUnwrapsURLErrors(t *testing.T) {
+	t.Parallel()
+	rst := errors.New("stream error: stream ID 3; REFUSED_STREAM; received from peer")
+	for _, err := range []error{
+		&url.Error{Op: "Post", URL: "http://x", Err: rst},
+		fmt.Errorf("call: %w", &url.Error{Op: "Post", URL: "http://x", Err: rst}),
+	} {
+		tripleErr, ok := asError(wrapIfRSTError(err))
+		assert.True(t, ok)
+		assert.Equal(t, tripleErr.Code(), CodeUnavailable)
+	}
+	assert.True(t, wrapIfRSTError(io.EOF) == io.EOF)
+}
+
+func TestErrorHelpersDoNotAllocateForPlainErrors(t *testing.T) {
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = asError(io.EOF)
+		_ = wrapIfRSTError(io.EOF)
+		_ = wrapIfContextError(io.EOF)
+	})
+	assert.Equal(t, allocs, 0.0)
 }

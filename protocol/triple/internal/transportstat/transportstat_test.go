@@ -194,3 +194,28 @@ func TestRoundTripperWithDoneRequestContext(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 	assert.EqualValues(t, 0, g.Value())
 }
+
+// closingBody marks a request whose sender always closes the response body.
+type closingBody struct {
+	io.ReadCloser
+}
+
+func (closingBody) ClosesResponse() {}
+
+func TestRoundTripperCountsResponseCloserUntilBodyClose(t *testing.T) {
+	var g Gauge
+	rt := RoundTripper(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	}), &g)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+	req.Body = closingBody{ReadCloser: io.NopCloser(strings.NewReader("req"))}
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	// The end of the request context is not watched.
+	cancel()
+	assert.EqualValues(t, 1, g.Value())
+	require.NoError(t, resp.Body.Close())
+	assert.EqualValues(t, 0, g.Value())
+}

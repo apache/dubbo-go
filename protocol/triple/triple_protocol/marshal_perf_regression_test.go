@@ -36,9 +36,9 @@ import (
 
 // syncBuffer is an io.Writer whose individual Write calls are safe for
 // concurrent use. Each goroutine in the concurrency test writes to its own
-// syncBuffer: emitting an envelope frame takes two Write calls (5-byte prefix
-// then payload), so giving each writer its own buffer prevents frames from
-// interleaving.
+// syncBuffer: emitting an envelope frame can take two Write calls (5-byte
+// prefix then payload, for a large message from a codec without MarshalAppend),
+// so giving each writer its own buffer prevents frames from interleaving.
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
