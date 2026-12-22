@@ -18,6 +18,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -54,6 +55,11 @@ const (
 	MinConcurrency     = 1
 	MaxConcurrency     = 10000
 
+	// FrameworkGRPCServer drives the gRPC-Go server with the Dubbo-Go Triple
+	// client on the gRPC wire. Against the gRPC case, which drives the same
+	// server with the gRPC-Go client, it isolates the cost of the client.
+	FrameworkGRPCServer = "grpc-server"
+
 	ModeGenerate = "generate"
 	// MaxChunkSize is the payload limit, which leaves room under the message
 	// limit for the other fields of a chunk.
@@ -65,7 +71,7 @@ const (
 )
 
 var (
-	framework      = flag.String("framework", FrameworkDubboGo, "Framework: dubbo-go / dubbo-java / grpc")
+	framework      = flag.String("framework", FrameworkDubboGo, "Framework: dubbo-go / dubbo-java / grpc / grpc-server (the dubbo-go client against the gRPC-Go server)")
 	payloadSize    = flag.Int("payload", 1024, "Payload size (bytes)")
 	payloadDist    = flag.String("payload-dist", "", "Request size distribution: a preset (google-rpc-2023) or quantile:size anchors; overrides --payload")
 	responseDist   = flag.String("response-dist", "", "Response size distribution: a preset (google-rpc-2023) or quantile:size anchors; unset echoes the request")
@@ -115,7 +121,7 @@ type Caller interface {
 }
 
 var (
-	validFrameworks     = map[string]bool{FrameworkDubboGo: true, FrameworkDubboJava: true, FrameworkGRPC: true}
+	validFrameworks     = map[string]bool{FrameworkDubboGo: true, FrameworkDubboJava: true, FrameworkGRPC: true, FrameworkGRPCServer: true}
 	validSerializations = map[string]bool{"hessian2": true, "protobuf": true, "msgpack": true}
 	validCompressions   = map[string]bool{"none": true, "default": true, "fastest": true}
 	validCallModes      = map[string]bool{"unary": true, "streaming": true, ModeGenerate: true}
@@ -138,7 +144,7 @@ func validateParams() settings {
 // validateChoices checks the framework, payload and call settings.
 func validateChoices() {
 	if !validFrameworks[*framework] {
-		logger.Fatalf("Invalid framework: %s. Valid values: dubbo-go, dubbo-java, grpc", *framework)
+		logger.Fatalf("Invalid framework: %s. Valid values: dubbo-go, dubbo-java, grpc, grpc-server", *framework)
 	}
 	if *payloadDist == "" && (*payloadSize < MinPayloadSize || *payloadSize > MaxPayloadSize) {
 		logger.Fatalf("Invalid payload size: %d. Must be between %d and %d bytes", *payloadSize, MinPayloadSize, MaxPayloadSize)
@@ -163,6 +169,9 @@ func validateChoices() {
 	}
 	if *framework == FrameworkDubboJava {
 		validateDubboJava()
+	}
+	if *framework == FrameworkGRPCServer && *serialization != "protobuf" {
+		logger.Fatalf("Invalid serialization for grpc-server: %s. The gRPC-Go server only speaks protobuf", *serialization)
 	}
 }
 
@@ -755,24 +764,27 @@ func currentShape() genShape {
 }
 
 func createCaller() (Caller, error) {
-	addr := *serverAddr
-	if addr == "" {
-		switch *framework {
-		case FrameworkDubboJava:
-			addr = "127.0.0.1:20001"
-		case FrameworkGRPC:
-			addr = "127.0.0.1:50051"
-		default:
-			addr = "127.0.0.1:20000"
-		}
-	}
-
+	addr := cmp.Or(*serverAddr, defaultAddr(*framework))
 	switch *framework {
-	case FrameworkDubboGo, FrameworkDubboJava:
+	case FrameworkDubboGo, FrameworkDubboJava, FrameworkGRPCServer:
+		// The Triple client speaks the gRPC wire by default, which the
+		// gRPC-Go server of grpc-server answers as is.
 		return clients.NewDubboGoClient(addr, *serialization, *compression, *callMode)
 	case FrameworkGRPC:
 		return clients.NewGrpcClient(addr, *callMode)
 	default:
 		return nil, fmt.Errorf("unsupported framework: %s", *framework)
+	}
+}
+
+// defaultAddr is the address the server of a framework listens on by default.
+func defaultAddr(framework string) string {
+	switch framework {
+	case FrameworkDubboJava:
+		return "127.0.0.1:20001"
+	case FrameworkGRPC, FrameworkGRPCServer:
+		return "127.0.0.1:50051"
+	default:
+		return "127.0.0.1:20000"
 	}
 }
