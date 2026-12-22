@@ -100,12 +100,18 @@ func TestAdaptiveServiceProviderFilter_OnResponse(t *testing.T) {
 	})
 
 	t.Run("InterruptedErrorShouldSkip", func(t *testing.T) {
-		invoc := invocation.NewRPCInvocation(methodName, nil, nil)
+		invoc := invocation.NewRPCInvocation(methodName, nil, map[string]any{
+			constant.AdaptiveServiceEnabledKey: constant.AdaptiveServiceIsEnabled,
+		})
+		updater := &mockUpdater{}
+		invoc.SetAttribute(constant.AdaptiveServiceUpdaterKey, updater)
 		res := &result.RPCResult{Err: wrapErrAdaptiveSvcInterrupted("limit exceeded")}
 		invoker := mock.NewMockInvoker(ctrl)
 
 		ret := filter.OnResponse(context.Background(), res, invoker, invoc)
+		assert.Equal(t, res, ret)
 		assert.True(t, isErrAdaptiveSvcInterrupted(ret.Error()))
+		assert.False(t, updater.called)
 	})
 
 	t.Run("EnabledOnlyInResponseShouldSkip", func(t *testing.T) {
