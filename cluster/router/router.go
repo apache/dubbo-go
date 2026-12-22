@@ -43,6 +43,11 @@ type PriorityRouter interface {
 
 	// Priority Return Priority in router
 	// 0 to ^int(0) is better
+	//
+	// Routers run in ascending priority. Among routers of the same priority,
+	// routers that implement CacheAccessor run first, since only the first
+	// router of the chain can route from the address cache; the rest run in
+	// the order of the names their factories were registered with.
 	Priority() int64
 
 	// Notify the router the invoker list
