@@ -23,13 +23,15 @@ import (
 	"net"
 )
 
-const (
-	// http2ClientPreface starts every HTTP/2 connection.
-	http2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-	// h2cReadBufferSize is the read buffer of a cleartext HTTP/2 connection,
-	// the size gRPC-Go uses.
-	h2cReadBufferSize = 32 << 10
-)
+// http2ClientPreface starts every HTTP/2 connection.
+const http2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+func bufferH2CReads(ln net.Listener, size int) net.Listener {
+	if size == 0 {
+		return ln
+	}
+	return &h2cBufferedListener{Listener: ln, size: size}
+}
 
 // h2cBufferedListener buffers the reads of the cleartext HTTP/2 connections
 // it accepts. net/http's HTTP/2 server reads the connection directly, with one
@@ -38,6 +40,7 @@ const (
 // HTTP/2 client preface, such as HTTP/1.1 ones, are read as before.
 type h2cBufferedListener struct {
 	net.Listener
+	size int
 }
 
 func (l *h2cBufferedListener) Accept() (net.Conn, error) {
@@ -45,7 +48,7 @@ func (l *h2cBufferedListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &h2cBufferedConn{Conn: conn}, nil
+	return &h2cBufferedConn{Conn: conn, size: l.size}, nil
 }
 
 // h2cBufferedConn reads through a buffer once the bytes read so far are the
@@ -54,6 +57,7 @@ func (l *h2cBufferedListener) Accept() (net.Conn, error) {
 // read by one goroutine at a time.
 type h2cBufferedConn struct {
 	net.Conn
+	size int
 	// matched counts the preface bytes read so far; it is -1 once the
 	// connection turned out not to be HTTP/2.
 	matched int
@@ -80,7 +84,7 @@ func (c *h2cBufferedConn) matchPreface(read []byte) {
 	}
 	c.matched += len(read)
 	if c.matched == len(http2ClientPreface) {
-		c.reader = bufio.NewReaderSize(c.Conn, h2cReadBufferSize)
+		c.reader = bufio.NewReaderSize(c.Conn, c.size)
 	}
 }
 

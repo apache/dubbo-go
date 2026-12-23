@@ -34,6 +34,8 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/filter"
 	"dubbo.apache.org/dubbo-go/v3/global"
+	"dubbo.apache.org/dubbo-go/v3/protocol"
+	"dubbo.apache.org/dubbo-go/v3/protocol/triple"
 	"dubbo.apache.org/dubbo-go/v3/registry"
 )
 
@@ -695,6 +697,18 @@ func TestWithClientSticky(t *testing.T) {
 		},
 	}
 	processNewClientCases(t, cases)
+}
+
+func TestTripleMaxFrameSizeBeforeDiscovery(t *testing.T) {
+	_, err := NewClient(WithClientNoCheck(), WithClientProtocol(protocol.WithTriple(triple.WithMaxFrameSize(0))))
+	require.ErrorContains(t, err, "max-frame-size 0")
+
+	opts := defaultReferenceOptions()
+	size := int64(1<<32 + 16384)
+	opts.Reference.ProtocolClientConfig.TripleConfig.MaxFrameSize = &size
+	require.ErrorContains(t, opts.init(), "max-frame-size 4294983680")
+	opts.Reference.Protocol = constant.DubboProtocol
+	require.NoError(t, opts.init())
 }
 
 func TestWithClientProtocol(t *testing.T) {

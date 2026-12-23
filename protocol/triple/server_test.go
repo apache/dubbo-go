@@ -19,6 +19,7 @@ package triple
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -661,6 +662,65 @@ func (c *tripleServerTestConn) ResponseHeader() http.Header {
 
 func (c *tripleServerTestConn) ResponseTrailer() http.Header {
 	return c.respTrailer
+}
+
+func TestTripleHTTP2ServerSizes(t *testing.T) {
+	t.Parallel()
+	resolve := func(opts ...Option) (*transportSettings, error) {
+		return resolveServerTransport(common.NewURLWithOptions(
+			common.WithIp("localhost"), common.WithPort("20000"),
+			common.WithAttribute(constant.TripleConfigKey, NewOptions(opts...).Triple),
+		))
+	}
+	for _, test := range []struct {
+		option  Option
+		message string
+	}{
+		{WithInitialWindowSize(0), "initial-window-size 0: expected 1 to 2147483647"},
+		{WithInitialWindowSize(1 << 31), "initial-window-size 2147483648"},
+		{WithConnectionInitialWindowSize(65534), "connection-initial-window-size 65534: expected 65535 to 2147483647"},
+		{WithConnectionInitialWindowSize(1 << 31), "connection-initial-window-size 2147483648"},
+		{WithH2CReadBufferSize(-1), "h2c-read-buffer-size -1"},
+		{WithH2CReadBufferSize(1), "h2c-read-buffer-size 1: expected 0 or 16 to 1048576"},
+		{WithH2CReadBufferSize(15), "h2c-read-buffer-size 15"},
+		{WithH2CReadBufferSize(1<<20 + 1), "h2c-read-buffer-size 1048577"},
+	} {
+		_, err := resolve(test.option)
+		require.ErrorContains(t, err, test.message)
+	}
+	_, err := resolve(WithInitialWindowSize(1), WithConnectionInitialWindowSize(65535), WithH2CReadBufferSize(16))
+	require.NoError(t, err)
+	_, err = resolve(WithInitialWindowSize(1<<31-1), WithConnectionInitialWindowSize(1<<31-1), WithH2CReadBufferSize(1<<20))
+	require.NoError(t, err)
+
+	server := NewServer(nil)
+	server.transportSettings, err = resolve()
+	require.NoError(t, err)
+	defaults, err := resolve(
+		WithInitialWindowSize(4<<20), WithConnectionInitialWindowSize(4<<20),
+		WithH2CReadBufferSize(32<<10), WithMaxFrameSize(16384),
+	)
+	require.NoError(t, err)
+	require.NoError(t, server.validateTransportSettings(defaults))
+
+	for key, option := range map[string]Option{
+		"initial-window-size":            WithInitialWindowSize(1),
+		"connection-initial-window-size": WithConnectionInitialWindowSize(65535),
+		"h2c-read-buffer-size":           WithH2CReadBufferSize(0),
+	} {
+		next, err := resolve(option)
+		require.NoError(t, err)
+		err = server.validateTransportSettings(next)
+		require.ErrorContains(t, err, "localhost:20000")
+		require.ErrorContains(t, err, key)
+	}
+
+	// TLS listeners do not use the cleartext buffer.
+	noBuffer, err := resolve(WithH2CReadBufferSize(0))
+	require.NoError(t, err)
+	server.transportSettings.tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	noBuffer.tlsConfig = server.transportSettings.tlsConfig
+	require.NoError(t, server.validateTransportSettings(noBuffer))
 }
 
 func TestServerValidateTransportSettingsAllowsCompatibleSettings(t *testing.T) {
