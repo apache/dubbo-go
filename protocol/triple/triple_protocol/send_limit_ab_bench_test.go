@@ -98,15 +98,13 @@ func newCountingPingBenchmarkServer(b *testing.B) (*httptest.Server, *http.Clien
 func BenchmarkUnaryRejectedBySendLimit(b *testing.B) {
 	for _, variant := range sendLimitBenchVariants {
 		b.Run(variant.name, func(b *testing.B) {
-			server, httpClient, requests := newCountingPingBenchmarkServer(b)
-			opts := append(append([]triple.ClientOption{}, variant.opts...), triple.WithSendMaxBytes(16))
-			client := pingv1connect.NewPingServiceClient(httpClient, server.URL, opts...)
-
 			for _, size := range sendLimitBenchSizes {
 				// Vary the text so the compressed payload also exceeds the send limit.
 				payload := buildBenchPayload(size)
 				b.Run(sizeLabel(size), func(b *testing.B) {
-					requests.Store(0)
+					server, httpClient, requests := newCountingPingBenchmarkServer(b)
+					opts := append(append([]triple.ClientOption{}, variant.opts...), triple.WithSendMaxBytes(16))
+					client := pingv1connect.NewPingServiceClient(httpClient, server.URL, opts...)
 					b.ReportAllocs()
 					b.ResetTimer()
 					b.RunParallel(func(pb *testing.PB) {
@@ -125,6 +123,7 @@ func BenchmarkUnaryRejectedBySendLimit(b *testing.B) {
 						}
 					})
 					b.StopTimer()
+					server.Close()
 					b.ReportMetric(float64(requests.Load())/float64(b.N), "http_requests/op")
 				})
 			}
