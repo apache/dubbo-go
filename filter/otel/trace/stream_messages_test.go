@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -55,6 +56,27 @@ func requireNoStreamAttributes(t *testing.T, span tracetest.SpanStub) {
 		constant.DubboStreamTimeToFirstResponseKey} {
 		require.Equal(t, attribute.INVALID, spanValue(span, key).Type(), key)
 	}
+}
+
+func TestStreamFirstResponseWithinClockTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tp, exporter := traceTestProvider(t)
+		_, span := tp.Tracer("test").Start(t.Context(), "stream")
+		messages := newStreamMessages(span, false)
+		messages.observe(true)
+		// A later response must not replace the first, even when it took zero time.
+		time.Sleep(time.Second)
+		messages.observe(true)
+		messages.setAttributes(span)
+		span.End()
+
+		spans := exporter.GetSpans()
+		require.Len(t, spans, 1)
+		requireStreamMessages(t, spans[0], 0, 2)
+		first := spanValue(spans[0], constant.DubboStreamTimeToFirstResponseKey)
+		require.Equal(t, attribute.FLOAT64, first.Type())
+		require.Zero(t, first.AsFloat64())
+	})
 }
 
 func TestClientSpanCountsStreamMessages(t *testing.T) {
