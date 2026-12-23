@@ -30,6 +30,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 import (
@@ -641,8 +642,15 @@ func TestUnaryFastPathCloseReadAbandonsUnsentRequest(t *testing.T) {
 	if _, writeErr := call.Write([]byte("partial")); writeErr != nil {
 		t.Fatalf("write: %v", writeErr)
 	}
-	if closeErr := call.CloseRead(); closeErr != nil {
-		t.Fatalf("close response before send: %v", closeErr)
+	closed := make(chan error, 1)
+	go func() { closed <- call.CloseRead() }()
+	select {
+	case closeErr := <-closed:
+		if closeErr != nil {
+			t.Fatalf("close response before send: %v", closeErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloseRead blocked on an unsent request")
 	}
 	if call.body != nil {
 		t.Fatal("abandoned request body buffer was not returned to the pool")

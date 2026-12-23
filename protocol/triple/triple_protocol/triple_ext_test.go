@@ -1607,17 +1607,14 @@ func TestClientSendMaxBytesDoesNotDispatchRequest(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var handlerCalls atomic.Int32
-			pingServer := &pluggablePingServer{
-				ping: func(_ context.Context, req *triple.Request) (*triple.Response, error) {
-					handlerCalls.Add(1)
-					pingReq := req.Any().(*pingv1.PingRequest)
-					return triple.NewResponse(&pingv1.PingResponse{Text: pingReq.Text}), nil
-				},
-			}
+			var requests atomic.Int32
 			mux := http.NewServeMux()
-			mux.Handle(pingv1connect.NewPingServiceHandler(pingServer))
-			server := httptest.NewUnstartedServer(mux)
+			mux.Handle(pingv1connect.NewPingServiceHandler(pingServer{}))
+			// gRPC may reject an empty body before the RPC handler runs.
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				mux.ServeHTTP(w, r)
+			}))
 			server.EnableHTTP2 = true
 			server.StartTLS()
 			t.Cleanup(server.Close)
@@ -1632,7 +1629,7 @@ func TestClientSendMaxBytesDoesNotDispatchRequest(t *testing.T) {
 			)
 			assert.NotNil(t, err)
 			assert.Equal(t, triple.CodeOf(err), triple.CodeResourceExhausted)
-			assert.Equal(t, handlerCalls.Load(), int32(0))
+			assert.Equal(t, requests.Load(), int32(0))
 
 			resp := &pingv1.PingResponse{}
 			err = client.Ping(
@@ -1642,7 +1639,7 @@ func TestClientSendMaxBytesDoesNotDispatchRequest(t *testing.T) {
 			)
 			assert.Nil(t, err)
 			assert.Equal(t, resp.Text, "ok")
-			assert.Equal(t, handlerCalls.Load(), int32(1))
+			assert.Equal(t, requests.Load(), int32(1))
 		})
 	}
 }
