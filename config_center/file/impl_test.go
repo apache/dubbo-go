@@ -161,3 +161,20 @@ type mockDataListener struct{}
 func (l *mockDataListener) Process(configType *config_center.ConfigChangeEvent) {
 	fmt.Printf("process!!!!! %v", configType)
 }
+
+func TestGetConfigKeysByGroupReadError(t *testing.T) {
+	file, err := initFileData(t)
+	require.NoError(t, err)
+	defer destroy(file.rootPath, file)
+
+	// a group that has nothing published yet is empty
+	gs, err := file.GetConfigKeysByGroup("unpublished")
+	require.NoError(t, err)
+	assert.Equal(t, 0, gs.Size())
+
+	// a group path that cannot be listed is an error
+	require.NoError(t, os.WriteFile(file.GetPath("", "broken"), []byte("not a directory"), 0o600))
+	gs, err = file.GetConfigKeysByGroup("broken")
+	require.Error(t, err)
+	assert.Nil(t, gs)
+}
