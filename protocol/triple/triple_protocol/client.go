@@ -39,7 +39,7 @@ type TimeoutKey struct{}
 // CallServerStream, or CallBidiStream method.
 //
 // By default, clients use the gRPC protocol with the binary Protobuf Codec,
-// ask for gzipped responses, and send uncompressed requests. To use the Triple,
+// accept gzipped responses, and send uncompressed requests. To use the Triple,
 // use the [WithTriple] options.
 type Client struct {
 	config         *clientConfig

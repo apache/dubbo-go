@@ -230,6 +230,19 @@ func WithRequireTripleProtocolHeader() HandlerOption {
 	return &requireTripleProtocolHeaderOption{}
 }
 
+// WithCompressAcceptedResponses makes a handler compress responses with the
+// first algorithm the client accepts (Grpc-Accept-Encoding on the gRPC wire,
+// Accept-Encoding on the Triple wire), also when the request itself is
+// uncompressed. Without it, a response uses the compression of its request,
+// so an uncompressed request gets an uncompressed response, as in grpc-go,
+// grpc-java and Dubbo Java. Clients list the algorithms they can decompress
+// whether or not they need compression, so only the server knows when it
+// pays off. Responses smaller than [WithCompressMinBytes] stay uncompressed
+// either way.
+func WithCompressAcceptedResponses() HandlerOption {
+	return &compressAcceptedResponsesOption{}
+}
+
 // WithCORS configures CORS for the handler.
 func WithCORS(cors *CorsConfig) HandlerOption {
 	return &corsOption{cors: cors}
@@ -523,6 +536,12 @@ type requireTripleProtocolHeaderOption struct{}
 
 func (o *requireTripleProtocolHeaderOption) applyToHandler(config *handlerConfig) {
 	config.RequireTripleProtocolHeader = true
+}
+
+type compressAcceptedResponsesOption struct{}
+
+func (o *compressAcceptedResponsesOption) applyToHandler(config *handlerConfig) {
+	config.CompressAcceptedResponses = true
 }
 
 type corsOption struct {

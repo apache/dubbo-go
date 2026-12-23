@@ -192,6 +192,7 @@ func (g *grpcHandler) NewConn(
 		g.CompressionPools,
 		getHeaderCanonical(request.Header, grpcHeaderCompression),
 		getHeaderCanonical(request.Header, grpcHeaderAcceptCompression),
+		g.CompressAcceptedResponses,
 	)
 	if failed == nil {
 		failed = checkServerStreamsCanFlush(g.Spec, responseWriter)

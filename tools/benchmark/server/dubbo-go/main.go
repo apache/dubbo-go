@@ -22,7 +22,6 @@ import (
 	"errors"
 	"flag"
 	"io"
-	"math"
 	"os"
 	"os/signal"
 	"syscall"
@@ -48,7 +47,7 @@ const separator = "========================================"
 
 var (
 	serialization = flag.String("serialization", "protobuf", "Serialization protocol: hessian2 / protobuf / msgpack")
-	compression   = flag.String("compression", "none", "Response compression: none turns it off; default and fastest keep Triple's default (gzip for responses of 512 B or more)")
+	compression   = flag.String("compression", "none", "Response compression: none answers uncompressed requests uncompressed (the Triple default); default and fastest gzip responses of 512 B or more whenever the client accepts gzip")
 	port          = flag.Int("port", 20000, "Server port")
 	pprofAddr     = flag.String("pprof", "", "Expose pprof and runtime stats on this address, e.g. 127.0.0.1:6060")
 	mutexFraction = flag.Int("mutex-profile-fraction", 0, "Sample one in N mutex contention events for the pprof mutex profile (0: off)")
@@ -103,11 +102,16 @@ func main() {
 		triple.WithMaxServerRecvMsgSize("16MiB"),
 		triple.WithMaxServerSendMsgSize("16MiB"),
 	}
-	if *compression == "none" {
-		// Triple gzips responses of 512 B or more whenever the client accepts
-		// gzip, which dubbo-go clients always do. A threshold above the send
-		// limit leaves every response uncompressed.
-		tripleOpts = append(tripleOpts, triple.WithServerCompressMinBytes(math.MaxInt32))
+	switch *compression {
+	case "none", "default", "fastest":
+	default:
+		logger.Fatalf("Invalid compression: %s. Valid values: none, default, fastest", *compression)
+	}
+	if *compression != "none" {
+		// The benchmark sends uncompressed requests, which Triple answers
+		// uncompressed by default. Compressing accepted responses gzips those
+		// of 512 B or more, since dubbo-go clients always accept gzip.
+		tripleOpts = append(tripleOpts, triple.WithServerCompressOnAccept())
 	}
 	if *sendTimeout > 0 {
 		tripleOpts = append(tripleOpts, triple.WithStreamSendTimeout(*sendTimeout))

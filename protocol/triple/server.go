@@ -428,6 +428,13 @@ func resolveHandlerOptions(url *common.URL) ([]tri.HandlerOption, error) {
 		logger.Debugf("[Triple][Server] gzip compression minimum reduced from %d to %d for sendMaxBytes=%d", minBytes, effectiveMinBytes, sendMaxBytes)
 	}
 	handlerOpts = append(handlerOpts, tri.WithCompressMinBytes(effectiveMinBytes))
+	compressOnAccept, err := resolveServerCompressOnAccept(url, tripleConf)
+	if err != nil {
+		return nil, err
+	}
+	if compressOnAccept {
+		handlerOpts = append(handlerOpts, tri.WithCompressAcceptedResponses())
+	}
 	// Without a stream send timeout, Send waits under backpressure.
 	sendTimeout, err := resolveStreamSendTimeout(tripleConf)
 	if err != nil {
@@ -440,6 +447,21 @@ func resolveHandlerOptions(url *common.URL) ([]tri.HandlerOption, error) {
 	// Relay the messages of each served stream to the provider filters.
 	handlerOpts = append(handlerOpts, tri.WithInterceptors(streamMessageInterceptor{}))
 	return handlerOpts, nil
+}
+
+// resolveServerCompressOnAccept reports whether responses are compressed
+// whenever the caller accepts it. The service parameter takes
+// precedence over TripleConfig.ServerCompressOnAccept; both default to false,
+// so a response uses the compression of its request.
+func resolveServerCompressOnAccept(url *common.URL, tripleConf *global.TripleConfig) (bool, error) {
+	if raw := url.GetParam(ServerCompressOnAcceptParam, ""); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return false, fmt.Errorf("invalid service parameter %s %q: expected true or false", ServerCompressOnAcceptParam, raw)
+		}
+		return enabled, nil
+	}
+	return tripleConf != nil && tripleConf.ServerCompressOnAccept != nil && *tripleConf.ServerCompressOnAccept, nil
 }
 
 // resolveStreamSendTimeout parses TripleConfig.StreamSendTimeout. Unset, it
