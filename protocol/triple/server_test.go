@@ -708,11 +708,11 @@ func TestTripleHTTP2ServerSizes(t *testing.T) {
 		"connection-initial-window-size": WithConnectionInitialWindowSize(65535),
 		"h2c-read-buffer-size":           WithH2CReadBufferSize(0),
 	} {
-		next, err := resolve(option)
-		require.NoError(t, err)
-		err = server.validateTransportSettings(next)
-		require.ErrorContains(t, err, "localhost:20000")
-		require.ErrorContains(t, err, key)
+		next, resolveErr := resolve(option)
+		require.NoError(t, resolveErr)
+		conflictErr := server.validateTransportSettings(next)
+		require.ErrorContains(t, conflictErr, "localhost:20000")
+		require.ErrorContains(t, conflictErr, key)
 	}
 
 	// TLS listeners do not use the cleartext buffer.
