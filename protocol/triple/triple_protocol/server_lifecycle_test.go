@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -102,10 +103,13 @@ func runServer(srv *Server, protocol string, tlsConf *tls.Config) chan error {
 	return errCh
 }
 
-// isAddrInUse reports whether the error is a port conflict, i.e. the error
-// chain unwraps to syscall.EADDRINUSE.
+// isAddrInUse reports a port conflict even when the bind error is wrapped.
 func isAddrInUse(err error) bool {
-	return errors.Is(err, syscall.EADDRINUSE)
+	// Winsock returns WSAEADDRINUSE. Go's syscall.EADDRINUSE on Windows
+	// is a different, synthetic errno.
+	const wsaEAddrInUse = syscall.Errno(10048)
+	return errors.Is(err, syscall.EADDRINUSE) ||
+		(runtime.GOOS == "windows" && errors.Is(err, wsaEAddrInUse))
 }
 
 // startTestServer creates a server on a free port and starts it in a
@@ -482,12 +486,11 @@ func TestServer_Run_HTTP3WithoutTLS(t *testing.T) {
 // fast with a bind error when the TCP port is occupied, instead of hanging on
 // errgroup.Wait while the UDP side keeps listening.
 func TestServer_HTTP2AndHTTP3_StartFailsOnOccupiedTCP(t *testing.T) {
-	addr := getFreeAddr(t)
-	tcpLn, err := net.Listen("tcp", addr)
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer tcpLn.Close()
 
-	srv := NewServer(addr, nil)
+	srv := NewServer(tcpLn.Addr().String(), nil)
 	errCh := runServer(srv, constant.CallHTTP2AndHTTP3, newTestTLSConfig(t))
 
 	select {
@@ -503,7 +506,9 @@ func TestServer_HTTP2AndHTTP3_StartFailsOnOccupiedTCP(t *testing.T) {
 // Run must fail fast with a bind error when the UDP port is occupied, instead
 // of hanging while the HTTP/2 side keeps listening.
 func TestServer_HTTP2AndHTTP3_StartFailsOnOccupiedUDP(t *testing.T) {
-	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	// The server binds TCP first. A port assigned by UDP can be reserved
+	// for TCP on Windows, so start with an available TCP port.
+	udpConn, err := net.ListenPacket("udp", getFreeAddr(t))
 	require.NoError(t, err)
 	defer udpConn.Close()
 	addr := udpConn.LocalAddr().String()
