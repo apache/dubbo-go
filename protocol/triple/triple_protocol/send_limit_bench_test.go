@@ -21,7 +21,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -125,40 +124,6 @@ func BenchmarkUnaryRejectedBySendLimit(b *testing.B) {
 					b.StopTimer()
 					server.Close()
 					b.ReportMetric(float64(requests.Load())/float64(b.N), "http_requests/op")
-				})
-			}
-		})
-	}
-}
-
-// BenchmarkUnaryAcceptedNormalPath measures latency and allocations for
-// successful calls across wire protocols, transport paths, codecs,
-// compression, and payload sizes.
-func BenchmarkUnaryAcceptedNormalPath(b *testing.B) {
-	for _, variant := range sendLimitBenchVariants {
-		b.Run(variant.name, func(b *testing.B) {
-			server, httpClient, _ := newCountingPingBenchmarkServer(b)
-			client := pingv1connect.NewPingServiceClient(httpClient, server.URL, variant.opts...)
-
-			for _, size := range sendLimitBenchSizes {
-				payload := strings.Repeat("a", size)
-				b.Run(sizeLabel(size), func(b *testing.B) {
-					b.ReportAllocs()
-					b.ResetTimer()
-					b.RunParallel(func(pb *testing.PB) {
-						for pb.Next() {
-							req := pingv1.PingRequest{Text: payload}
-							res := pingv1.PingResponse{}
-							if err := client.Ping(
-								context.Background(),
-								triple.NewRequest(&req),
-								triple.NewResponse(&res),
-							); err != nil {
-								b.Errorf("ping: %v", err)
-								return
-							}
-						}
-					})
 				})
 			}
 		})
