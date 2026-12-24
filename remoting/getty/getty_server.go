@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"sync"
 )
 
 import (
@@ -44,10 +45,17 @@ import (
 )
 
 var (
-	srvConf = GetDefaultServerConfig()
+	srvConfMu sync.RWMutex
+	srvConf   = GetDefaultServerConfig()
 )
 
 func initServer(url *common.URL) {
+	srvConfMu.Lock()
+	defer srvConfMu.Unlock()
+	initServerLocked(url)
+}
+
+func initServerLocked(url *common.URL) {
 	if url.Protocol == "" {
 		return
 	}
@@ -112,6 +120,8 @@ func initServer(url *common.URL) {
 
 // SetServerConfig set dubbo server config.
 func SetServerConfig(s ServerConfig) {
+	srvConfMu.Lock()
+	defer srvConfMu.Unlock()
 	srvConf = &s
 	err := srvConf.CheckValidity()
 	if err != nil {
@@ -122,6 +132,8 @@ func SetServerConfig(s ServerConfig) {
 
 // GetServerConfig get getty server config.
 func GetServerConfig() ServerConfig {
+	srvConfMu.RLock()
+	defer srvConfMu.RUnlock()
 	return *srvConf
 }
 
@@ -154,11 +166,14 @@ func NewServerWithError(url *common.URL, handlers func(*invocation.RPCInvocation
 		return nil, err
 	}
 
-	// init
-	initServer(url)
+	srvConfMu.Lock()
+	initServerLocked(url)
+	conf := *srvConf
+	srvConfMu.Unlock()
+
 	s := &Server{
 		codecURL:       url.Clone(),
-		conf:           *srvConf,
+		conf:           conf,
 		addr:           url.Location,
 		codec:          selectedCodec,
 		requestHandler: handlers,
@@ -243,7 +258,7 @@ func (s *Server) Start() {
 	serverOpts := []getty.ServerOption{getty.WithLocalAddress(addr)}
 	if s.conf.SSLEnabled {
 		serverOpts = append(serverOpts, getty.WithServerSslEnabled(s.conf.SSLEnabled),
-			getty.WithServerTlsConfigBuilder(srvConf.TLSBuilder))
+			getty.WithServerTlsConfigBuilder(s.conf.TLSBuilder))
 		logger.Info("[Remoting][Getty] getty server initialized the TLSConfig configuration")
 	}
 

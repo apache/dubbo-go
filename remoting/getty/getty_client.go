@@ -54,13 +54,20 @@ var (
 	// No response arrived within the request timeout.
 	errClientReadTimeout = rpcerror.NewKindError(rpcerror.KindTimeout, "maybe the client read timeout or fail to decode tcp stream in Writer.Write")
 
-	clientConf = GetDefaultClientConfig()
+	clientConfMu sync.RWMutex
+	clientConf   = GetDefaultClientConfig()
 
 	clientGrPool gxsync.GenericTaskPool
 )
 
 // it is init client for single protocol.
 func initClient(url *common.URL) {
+	clientConfMu.Lock()
+	defer clientConfMu.Unlock()
+	initClientLocked(url)
+}
+
+func initClientLocked(url *common.URL) {
 	if url.Protocol == "" {
 		return
 	}
@@ -120,24 +127,38 @@ func initClient(url *common.URL) {
 		logger.Warnf("[Remoting][Getty] checkValidity error, err=%v", err)
 		return
 	}
-	setClientGrPool()
+	setClientGrPoolLocked()
 
 	rand.Seed(time.Now().UnixNano())
 }
 
 // SetClientConf ClientConf
 func SetClientConf(c ClientConfig) {
+	clientConfMu.Lock()
+	defer clientConfMu.Unlock()
 	clientConf = &c
 	err := clientConf.CheckValidity()
 	if err != nil {
 		logger.Warnf("[Remoting][Getty] clientConfig checkValidity error, err=%v", err)
 		return
 	}
-	setClientGrPool()
+	setClientGrPoolLocked()
 }
 
-func setClientGrPool() {
+func setClientGrPoolLocked() {
 	clientGrPool = gxsync.NewTaskPoolSimple(clientConf.GrPoolSize)
+}
+
+func getClientGrPool() gxsync.GenericTaskPool {
+	clientConfMu.RLock()
+	defer clientConfMu.RUnlock()
+	return clientGrPool
+}
+
+func getClientConf() ClientConfig {
+	clientConfMu.RLock()
+	defer clientConfMu.RUnlock()
+	return *clientConf
 }
 
 // Options : param config
@@ -190,8 +211,10 @@ func (c *Client) Connect(url *common.URL) error {
 	if c.closed.Load() {
 		return errClientClosed
 	}
-	initClient(url)
+	clientConfMu.Lock()
+	initClientLocked(url)
 	c.conf = *clientConf
+	clientConfMu.Unlock()
 	c.sslEnabled = c.conf.SSLEnabled
 	// codec
 	if c.releaseCodec == nil {

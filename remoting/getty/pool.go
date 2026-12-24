@@ -64,8 +64,8 @@ func newGettyRPCClientConn(rpcClient *Client, addr string) (*gettyRPCClient, err
 		clientOpts = append(clientOpts, getty.WithClientSslEnabled(sslEnabled), getty.WithClientTlsConfigBuilder(rpcClient.conf.TLSBuilder))
 	}
 
-	if clientGrPool != nil {
-		clientOpts = append(clientOpts, getty.WithClientTaskPool(clientGrPool))
+	if pool := getClientGrPool(); pool != nil {
+		clientOpts = append(clientOpts, getty.WithClientTaskPool(pool))
 	}
 
 	gettyClient = getty.NewTCPClient(clientOpts...)
