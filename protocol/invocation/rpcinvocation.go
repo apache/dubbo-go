@@ -19,8 +19,10 @@ package invocation
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -75,6 +77,50 @@ func NewRPCInvocationWithOptions(opts ...option) *RPCInvocation {
 		invo.attributes = make(map[string]any)
 	}
 	return invo
+}
+
+// Clone returns a copy of r with its own lock, attachments map (including
+// cloned []string values), attributes map, parameterTypeNames slice, and
+// parameterRawValues slice so concurrent calls can mutate per-call metadata
+// without racing on r. Shared reference fields such as reply, arguments, and
+// attribute values are kept as-is; callers running invocations concurrently
+// must isolate mutable response targets themselves.
+func (r *RPCInvocation) Clone() *RPCInvocation {
+	if r == nil {
+		return nil
+	}
+	r.lock.RLock()
+	defer r.lock.RUnlock()
+
+	var attachments map[string]any
+	if r.attachments != nil {
+		attachments = make(map[string]any, len(r.attachments))
+		for k, v := range r.attachments {
+			if ss, ok := v.([]string); ok {
+				attachments[k] = slices.Clone(ss)
+				continue
+			}
+			attachments[k] = v
+		}
+	}
+
+	attributes := make(map[string]any, len(r.attributes))
+	maps.Copy(attributes, r.attributes)
+
+	return &RPCInvocation{
+		methodName:         r.methodName,
+		parameterTypeNames: slices.Clone(r.parameterTypeNames),
+		parameterTypes:     r.parameterTypes,
+		parameterValues:    r.parameterValues,
+		parameterRawValues: slices.Clone(r.parameterRawValues),
+		arguments:          r.arguments,
+		reply:              r.reply,
+		callBack:           r.callBack,
+		ctx:                r.ctx,
+		attachments:        attachments,
+		attributes:         attributes,
+		invoker:            r.invoker,
+	}
 }
 
 // MethodName gets RPC invocation method name.
