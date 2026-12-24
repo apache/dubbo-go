@@ -22,6 +22,7 @@ import (
 )
 
 import (
+	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 )
@@ -53,7 +54,7 @@ func GetWeightAt(invoker base.Invoker, invocation base.Invocation, now int64) in
 
 	// Warm‑up adjustment (same logic as before).
 	if weight > 0 {
-		ts := url.GetParamInt(constant.RemoteTimestampKey, now)
+		ts := providerStartTime(url, now)
 		if uptime := now - ts; uptime > 0 {
 			warm := url.GetParamInt(constant.WarmupKey, constant.DefaultWarmup)
 			if uptime < warm {
@@ -71,4 +72,12 @@ func GetWeightAt(invoker base.Invoker, invocation base.Invocation, now int64) in
 		weight = 0
 	}
 	return weight
+}
+
+func providerStartTime(url *common.URL, now int64) int64 {
+	if url.GetParam(constant.RemoteTimestampKey, "") != "" {
+		return url.GetParamInt(constant.RemoteTimestampKey, now)
+	}
+	registeredAtMilli := url.GetParamInt(constant.InstanceTimestampKey, time.Unix(now, 0).UnixMilli())
+	return time.UnixMilli(registeredAtMilli).Unix()
 }
