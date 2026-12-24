@@ -252,9 +252,10 @@ func mergeAttachmentToOutgoing(ctx context.Context, inv base.Invocation) (contex
 
 // responseOnlyAttachmentKeys are attachments a provider reports to the consumer
 // with its result, and the consumer acts on: the remaining capacity read by the
-// adaptive service cluster.
+// adaptive service cluster and the graceful shutdown closing flag.
 var responseOnlyAttachmentKeys = []string{
 	constant.AdaptiveServiceRemainingKey,
+	constant.GracefulShutdownClosingKey,
 }
 
 // isResponseOnlyAttachment reports whether key, in any case, is one of
@@ -353,13 +354,10 @@ func (ti *TripleInvoker) IsAvailable() bool {
 	return false
 }
 
-// IsDestroyed get destroyed status
+// IsDestroyed get destroyed status. It doesn't take clientGuard, where it could
+// wait for a pending Destroy, which waits for the calls in flight.
 func (ti *TripleInvoker) IsDestroyed() bool {
-	if ti.getClientManager() != nil {
-		return ti.BaseInvoker.IsDestroyed()
-	}
-
-	return false
+	return ti.BaseInvoker.IsDestroyed()
 }
 
 // Destroy will destroy Triple's invoker and client, so it is only called once

@@ -417,6 +417,49 @@ func TestExpiredClosingTombstoneAllowsRebuild(t *testing.T) {
 	assert.Len(t, registryDirectory.snapshotCacheInvokers(), 1)
 }
 
+// TestSecondClosingEventKeepsTombstone checks that a second closing event for an
+// instance that is already gone leaves the tombstone as it is, so that a restart
+// on the same address is still told from a stale snapshot.
+func TestSecondClosingEventKeepsTombstone(t *testing.T) {
+	registryDirectory, _ := normalRegistryDir(true)
+	add := func(timestamp string) *registry.ServiceEvent {
+		service := mustURL(t, "dubbo://0.0.0.0:20000/org.apache.dubbo-go.mockService?group=group&version=1.0.0")
+		service.SetParam(constant.TimestampKey, timestamp)
+		return &registry.ServiceEvent{Action: remoting.EventTypeAdd, Service: service}
+	}
+	key := registryDirectory.invokerCacheKey(add("1000"))
+	require.Equal(t, key, registryDirectory.invokerCacheKey(add("2000")))
+	registryDirectory.refreshInvokers(add("1000"))
+	require.Len(t, registryDirectory.snapshotCacheInvokers(), 1)
+
+	require.True(t, registryDirectory.RemoveClosingInstance(key))
+	first, ok := registryDirectory.activeClosingTombstone(key)
+	require.True(t, ok)
+	require.False(t, registryDirectory.RemoveClosingInstance(key))
+	second, ok := registryDirectory.activeClosingTombstone(key)
+	require.True(t, ok)
+	assert.Equal(t, first, second)
+
+	registryDirectory.refreshInvokers(add("1000"))
+	assert.Empty(t, registryDirectory.snapshotCacheInvokers())
+	registryDirectory.refreshInvokers(add("2000"))
+	assert.Len(t, registryDirectory.snapshotCacheInvokers(), 1)
+}
+
+// TestClosingEventMarksUnknownInstance checks that a closing event for an
+// instance the directory doesn't have sets a tombstone, also after an earlier
+// one has expired.
+func TestClosingEventMarksUnknownInstance(t *testing.T) {
+	registryDirectory, _ := normalRegistryDir(true)
+	ttl := registryDirectory.closingTombstoneTTL
+
+	registryDirectory.closingTombstoneTTL = -time.Second
+	require.False(t, registryDirectory.RemoveClosingInstance("unknown"))
+	registryDirectory.closingTombstoneTTL = ttl
+	require.False(t, registryDirectory.RemoveClosingInstance("unknown"))
+	assert.True(t, hasActiveClosingTombstone(registryDirectory, "unknown"))
+}
+
 // TestClosingTombstoneAllowsRebuildAfterGenuineRestart verifies the tombstone
 // only vetoes stale pre-shutdown snapshots: a re-add with a new export
 // timestamp is a genuine same-address restart and must rebuild immediately.

@@ -114,6 +114,24 @@ func TestMarkClosingInvokerSetsEmbeddedInvokerUnavailable(t *testing.T) {
 	assert.Equal(t, int64(1), filter.closingCount.Load())
 }
 
+func TestMarkClosingInvokerIgnoresDestroyedInvoker(t *testing.T) {
+	handler := &testClosingEventHandler{}
+	filter := &consumerGracefulShutdownFilter{
+		shutdownConfig:      graceful_shutdown.NewOptions().Shutdown,
+		closingEventHandler: handler,
+	}
+	invoker := newPathInvoker("destroyed")
+	invoker.Destroy()
+
+	filter.markClosingInvoker(invoker)
+	filter.handleClosingEvent(invoker, "closing-event")
+
+	assert.Equal(t, int64(0), filter.closingCount.Load())
+	assert.Equal(t, int64(0), closingEntries(filter))
+	assert.False(t, invoker.IsAvailable())
+	assert.Empty(t, handler.events)
+}
+
 func TestConsumerFilterDoesNotDecrementWithoutIncrement(t *testing.T) {
 	filter := &consumerGracefulShutdownFilter{
 		shutdownConfig: graceful_shutdown.NewOptions().Shutdown,
@@ -188,6 +206,156 @@ func TestClosingResponseDispatchesClosingEvent(t *testing.T) {
 		assert.Equal(t, invokerURL.ServiceKey(), handler.events[0].ServiceKey)
 		assert.Equal(t, invokerURL.Location, handler.events[0].Address)
 		assert.Equal(t, "passive-attachment", handler.events[0].Source)
+	}
+}
+
+func resultWithAttachments(attrs map[string]any) result.Result {
+	return &result.RPCResult{Attrs: attrs}
+}
+
+func TestIsClosingResponseAttachmentValues(t *testing.T) {
+	filter := &consumerGracefulShutdownFilter{}
+	var nilStrings []string
+	for _, tc := range []struct {
+		name   string
+		result result.Result
+		want   bool
+	}{
+		{name: "nil result", result: nil},
+		{name: "nil attachments", result: &result.RPCResult{}},
+		{name: "missing key", result: resultWithAttachments(map[string]any{"x-mark": "true"})},
+		{name: "nil value", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: nil})},
+		{name: "string true", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: "true"}), want: true},
+		{name: "string false", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: "false"})},
+		{name: "string empty", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: ""})},
+		{name: "string upper TRUE", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: "TRUE"})},
+		{name: "string title True", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: "True"})},
+		{name: "string whitespace", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: " true "})},
+		{name: "string one", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: "1"})},
+		{name: "string yes", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: "yes"})},
+		{name: "string slice true", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: []string{"true"}}), want: true},
+		{name: "string slice false then true", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: []string{"false", "true"}}), want: true},
+		{name: "string slice true then false", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: []string{"true", "false"}}), want: true},
+		{name: "string slice empty", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: []string{}})},
+		{name: "string slice false", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: []string{"false"}})},
+		{name: "string slice empty element", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: []string{""}})},
+		{name: "string slice nil", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: nilStrings})},
+		{name: "string slice upper TRUE", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: []string{"TRUE"}})},
+		{name: "string slice whitespace", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: []string{" true "}})},
+		{name: "bool true", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: true})},
+		{name: "int one", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: 1})},
+		{name: "any slice true", result: resultWithAttachments(map[string]any{constant.GracefulShutdownClosingKey: []any{"true"}})},
+		{name: "key Closing string true", result: resultWithAttachments(map[string]any{"Closing": "true"})},
+		{name: "key CLOSING string slice true", result: resultWithAttachments(map[string]any{"CLOSING": []string{"true"}})},
+		{name: "key Closing false and lowercase true", result: resultWithAttachments(map[string]any{"Closing": "false", constant.GracefulShutdownClosingKey: "true"}), want: true},
+		{name: "similar key", result: resultWithAttachments(map[string]any{"x-closing": "true"})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, filter.isClosingResponse(tc.result))
+		})
+	}
+}
+
+type testDirectoryClosingRemover struct {
+	removed []string
+}
+
+func (r *testDirectoryClosingRemover) RemoveClosingInstance(instanceKey string) bool {
+	r.removed = append(r.removed, instanceKey)
+	return true
+}
+
+func TestClosingArrayResponseMarksInvokerAndRemovesDirectoryInstance(t *testing.T) {
+	handler := graceful_shutdown.DefaultClosingEventHandler()
+	filter := &consumerGracefulShutdownFilter{closingEventHandler: handler}
+	invokerURL, err := common.NewURL(
+		"tri://127.0.0.1:20000/test.Service?interface=test.Service&group=group-array&version=1.0.0",
+	)
+	require.NoError(t, err)
+	invoker := newTestEmbeddedInvoker(invokerURL)
+	remover := &testDirectoryClosingRemover{}
+	graceful_shutdown.DefaultClosingDirectoryRegistry().Register(invokerURL.ServiceKey(), remover)
+	t.Cleanup(func() {
+		graceful_shutdown.DefaultClosingDirectoryRegistry().Unregister(invokerURL.ServiceKey(), remover)
+	})
+
+	res := resultWithAttachments(map[string]any{
+		constant.GracefulShutdownClosingKey: []string{"false", "true"},
+	})
+	rpcInvocation := invocation.NewRPCInvocation("GetUser", []any{"OK"}, map[string]any{})
+	filter.OnResponse(context.Background(), res, invoker, rpcInvocation)
+
+	assert.False(t, invoker.IsAvailable())
+	assert.Equal(t, []string{invokerURL.GetCacheInvokerMapKey()}, remover.removed)
+	assert.Equal(t, int64(1), filter.closingCount.Load())
+
+	next := filter.Invoke(context.Background(), invoker, rpcInvocation)
+	require.Error(t, next.Error())
+	assert.Equal(t, "provider is closing", next.Error().Error())
+}
+
+func TestClosingResponseNonTrueValuesDoNotMarkInvoker(t *testing.T) {
+	handler := &testClosingEventHandler{}
+	filter := &consumerGracefulShutdownFilter{closingEventHandler: handler}
+	rpcInvocation := invocation.NewRPCInvocation("GetUser", []any{"OK"}, map[string]any{})
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{name: "string-false", value: "false"},
+		{name: "string-one", value: "1"},
+		{name: "bool", value: true},
+		{name: "int", value: 1},
+		{name: "slice-false", value: []string{"false", "TRUE"}},
+		{name: "slice-empty", value: []string{}},
+		{name: "nil", value: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invoker := newPathInvoker("not-closing-" + tc.name)
+			res := resultWithAttachments(map[string]any{
+				constant.GracefulShutdownClosingKey: tc.value,
+			})
+			filter.OnResponse(context.Background(), res, invoker, rpcInvocation)
+
+			assert.True(t, invoker.IsAvailable())
+			assert.Equal(t, int64(0), filter.closingCount.Load())
+		})
+	}
+	assert.Empty(t, handler.events)
+	assert.Equal(t, int64(0), closingEntries(filter))
+}
+
+func TestClosingResponseConcurrentMarks(t *testing.T) {
+	filter := &consumerGracefulShutdownFilter{}
+	invokers := make([]*testEmbeddedInvoker, 4)
+	for i := range invokers {
+		invokers[i] = newPathInvoker("concurrent-" + string(rune('a'+i)))
+	}
+	rpcInvocation := invocation.NewRPCInvocation("GetUser", []any{"OK"}, map[string]any{})
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		for i := range len(invokers) {
+			wg.Go(func() {
+				invoker := invokers[(g+i)%len(invokers)]
+				value := any("true")
+				if g%2 == 1 {
+					value = []string{"false", "true"}
+				}
+				res := resultWithAttachments(map[string]any{
+					constant.GracefulShutdownClosingKey: value,
+				})
+				filter.OnResponse(context.Background(), res, invoker, rpcInvocation)
+			})
+		}
+	}
+	wg.Wait()
+
+	assert.Equal(t, int64(len(invokers)), filter.closingCount.Load())
+	assert.Equal(t, int64(len(invokers)), closingEntries(filter))
+	for _, invoker := range invokers {
+		assert.False(t, invoker.IsAvailable())
+		assert.True(t, filter.isClosingInvoker(invoker))
 	}
 }
 
