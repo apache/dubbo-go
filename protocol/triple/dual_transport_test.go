@@ -404,3 +404,101 @@ func TestDualTransport_CooldownExpiryStartsProbeAndPromotesH3Healthy(t *testing.
 	}, time.Second, 10*time.Millisecond)
 	assert.Equal(t, int32(1), h3Calls.Load())
 }
+
+type closableRoundTripper struct {
+	roundTripFn func(*http.Request) (*http.Response, error)
+	closeIdleFn func()
+	closeFn     func() error
+}
+
+func (c *closableRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return c.roundTripFn(req)
+}
+
+func (c *closableRoundTripper) CloseIdleConnections() {
+	if c.closeIdleFn != nil {
+		c.closeIdleFn()
+	}
+}
+
+func (c *closableRoundTripper) Close() error {
+	if c.closeFn != nil {
+		return c.closeFn()
+	}
+	return nil
+}
+
+func TestDualTransport_CloseCancelsProbeAndClosesTransports(t *testing.T) {
+	t.Parallel()
+
+	probeCtx, probeCancel := context.WithCancel(context.Background())
+	probeStarted := make(chan struct{})
+	probeExited := make(chan struct{})
+	var h2Closed atomic.Int32
+	var h3Closed atomic.Int32
+	var h3Calls atomic.Int32
+
+	dt := &dualTransport{
+		rawHTTP2Transport: &closableRoundTripper{
+			closeIdleFn: func() { h2Closed.Add(1) },
+		},
+		http2Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			headers := make(http.Header)
+			headers.Set("Alt-Svc", `h3=":443"; ma=86400`)
+			return newTestResponse(http.StatusOK, headers), nil
+		}),
+		http3Transport: &closableRoundTripper{
+			roundTripFn: func(req *http.Request) (*http.Response, error) {
+				h3Calls.Add(1)
+				close(probeStarted)
+				<-req.Context().Done()
+				close(probeExited)
+				return nil, req.Context().Err()
+			},
+			closeFn: func() error {
+				h3Closed.Add(1)
+				return nil
+			},
+		},
+		altSvcCache:  tri.NewAltSvcCache(),
+		probeTimeout: 5 * time.Second,
+		baseCooldown: 4 * time.Second,
+		maxCooldown:  1 * time.Minute,
+		probeCtx:     probeCtx,
+		probeCancel:  probeCancel,
+	}
+
+	req, err := http.NewRequest(http.MethodPost, "https://example.com/service", nil)
+	require.NoError(t, err)
+	resp, err := dt.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	select {
+	case <-probeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("probe did not start")
+	}
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			assert.NoError(t, dt.Close())
+		})
+	}
+	wg.Wait()
+
+	select {
+	case <-probeExited:
+	default:
+		t.Fatal("Close returned before probe exited")
+	}
+
+	assert.Equal(t, int32(1), h2Closed.Load())
+	assert.Equal(t, int32(1), h3Closed.Load())
+
+	resp, err = dt.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, int32(1), h3Calls.Load())
+}
