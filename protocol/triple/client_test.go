@@ -20,6 +20,8 @@ package triple
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -44,6 +46,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/global"
 	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
 	"dubbo.apache.org/dubbo-go/v3/serialization"
+	dubbotls "dubbo.apache.org/dubbo-go/v3/tls"
 )
 
 func TestClientManager_HTTP2AndHTTP3(t *testing.T) {
@@ -112,6 +115,125 @@ func TestClientManager_Close(t *testing.T) {
 
 	err := cm.close()
 	require.NoError(t, err)
+}
+
+func TestClientManager_CloseJoinsCodecAndTransportErrors(t *testing.T) {
+	codecErr := errors.New("codec close failed")
+	transportErr := errors.New("transport close failed")
+	var transportClosed bool
+	cm := &clientManager{
+		releaseCodec: func() error { return codecErr },
+		closeTransport: func() error {
+			transportClosed = true
+			return transportErr
+		},
+	}
+
+	err := cm.close()
+	assert.True(t, transportClosed)
+	require.ErrorIs(t, err, codecErr)
+	require.ErrorIs(t, err, transportErr)
+}
+
+func TestBuildClientTransport_CloseHTTP1(t *testing.T) {
+	closed := make(chan struct{}, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	transport, closeTransport, opts, err := buildClientTransport(constant.CallHTTP, nil, nil, 30*time.Second, 5*time.Second)
+	require.NoError(t, err)
+	require.NotNil(t, closeTransport)
+	require.Len(t, opts, 1)
+
+	req, err := http.NewRequest(http.MethodGet, server.URL, nil)
+	require.NoError(t, err)
+	resp, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	select {
+	case <-closed:
+		t.Fatal("connection closed before closeTransport")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	require.NoError(t, closeTransport())
+
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for HTTP/1.1 connection to close")
+	}
+}
+
+func TestBuildClientTransport_CloseHTTP3(t *testing.T) {
+	certFile, serverTLS := generateLoopbackTLSConfig(t)
+	h3ServerTLS := serverTLS.Clone()
+	h3ServerTLS.NextProtos = []string{http3.NextProtoH3}
+
+	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer udpConn.Close()
+
+	h3Server := &http3.Server{
+		TLSConfig: h3ServerTLS,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go func() {
+		_ = h3Server.Serve(udpConn)
+	}()
+	defer h3Server.Close()
+
+	clientTLS, err := dubbotls.GetClientTlSConfig(&global.TLSConfig{CACertFile: certFile})
+	require.NoError(t, err)
+
+	transport, closeTransport, _, err := buildClientTransport(constant.CallHTTP3, clientTLS, nil, 30*time.Second, 5*time.Second)
+	require.NoError(t, err)
+	require.NotNil(t, closeTransport)
+
+	req, err := http.NewRequest(http.MethodGet, "https://"+udpConn.LocalAddr().String()+"/", nil)
+	require.NoError(t, err)
+	resp, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.NoError(t, closeTransport())
+	require.NoError(t, closeTransport())
+
+	_, err = transport.RoundTrip(req)
+	require.ErrorIs(t, err, http3.ErrTransportClosed)
+}
+
+func TestNewClientManager_CloseHTTP2AndHTTP3(t *testing.T) {
+	certFile, _ := generateLoopbackTLSConfig(t)
+	url := common.NewURLWithOptions(
+		common.WithLocation("127.0.0.1:20000"),
+		common.WithPath("com.example.TestService"),
+		common.WithMethods([]string{"TestMethod"}),
+	)
+	url.SetAttribute(constant.TLSConfigKey, &global.TLSConfig{CACertFile: certFile})
+	url.SetAttribute(constant.TripleConfigKey, &global.TripleConfig{
+		Http3: &global.Http3Config{Enable: true},
+	})
+
+	cm, err := newClientManager(url)
+	require.NoError(t, err)
+	require.NotNil(t, cm.closeTransport)
+
+	require.NoError(t, cm.close())
 }
 
 func TestClientManagerCallUnaryCopiesResponseMetadata(t *testing.T) {

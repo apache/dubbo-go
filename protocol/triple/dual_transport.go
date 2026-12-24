@@ -92,6 +92,13 @@ type dualTransport struct {
 	probeTimeout time.Duration
 	baseCooldown time.Duration
 	maxCooldown  time.Duration
+
+	probeCtx    context.Context
+	probeCancel context.CancelFunc
+	probeWG     sync.WaitGroup
+	closeOnce   sync.Once
+	closeErr    error
+	closed      bool
 }
 
 // newDualTransport creates a new dual transport that supports both HTTP/2 and HTTP/3
@@ -122,6 +129,8 @@ func newDualTransport(
 		QUICConfig:      quicConfig,
 	}
 
+	probeCtx, probeCancel := context.WithCancel(context.Background())
+
 	return &dualTransport{
 		rawHTTP2Transport: http2Transport,
 		http2Transport:    transportstat.RoundTripper(http2Transport, &transportstat.ConsumerStreams),
@@ -130,6 +139,8 @@ func newDualTransport(
 		probeTimeout:      defaultH3ProbeTimeout,
 		baseCooldown:      defaultH3BaseCooldown,
 		maxCooldown:       defaultH3MaxCooldown,
+		probeCtx:          probeCtx,
+		probeCancel:       probeCancel,
 	}, nil
 }
 
@@ -252,6 +263,10 @@ func (dt *dualTransport) observeH2Response(u *url.URL, headers http.Header) {
 	now := time.Now()
 
 	dt.mu.Lock()
+	if dt.closed {
+		dt.mu.Unlock()
+		return
+	}
 	switch dt.state.mode {
 	case originUnknown:
 		dt.state.mode = originCandidate
@@ -286,6 +301,10 @@ func (dt *dualTransport) maybeStartProbe(u *url.URL) {
 	now := time.Now()
 
 	dt.mu.Lock()
+	if dt.closed {
+		dt.mu.Unlock()
+		return
+	}
 	switch dt.state.mode {
 	case originH3Healthy, originProbing:
 		dt.mu.Unlock()
@@ -309,6 +328,7 @@ func (dt *dualTransport) maybeStartProbe(u *url.URL) {
 	// Validate HTTP/3 readiness out of band so the current business request
 	// can stay on HTTP/2.
 	dt.state.mode = originProbing
+	dt.probeWG.Add(1)
 	dt.mu.Unlock()
 
 	logger.Debugf("[Triple] start HTTP/3 probe for %s via %s", host, probeURL.String())
@@ -316,12 +336,17 @@ func (dt *dualTransport) maybeStartProbe(u *url.URL) {
 }
 
 func (dt *dualTransport) runProbe(probeURL *url.URL) {
+	defer dt.probeWG.Done()
 	if probeURL == nil || probeURL.Host == "" {
 		return
 	}
 	host := probeURL.Host
 
-	ctx, cancel := context.WithTimeout(context.Background(), dt.probeTimeout)
+	baseCtx := dt.probeCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, dt.probeTimeout)
 	defer cancel()
 
 	// Probe with an independent request so business request bodies never need
@@ -334,6 +359,9 @@ func (dt *dualTransport) runProbe(probeURL *url.URL) {
 	}
 	resp, err := dt.http3Transport.RoundTrip(req)
 	if err != nil {
+		if dt.probeCtx != nil && dt.probeCtx.Err() != nil {
+			return
+		}
 		logger.Debugf("[Triple] HTTP/3 probe failed for %s, err=%v", host, err)
 		dt.markH3Failure(host)
 		return
@@ -343,6 +371,32 @@ func (dt *dualTransport) runProbe(probeURL *url.URL) {
 	_, _ = io.Copy(io.Discard, resp.Body)
 
 	dt.markH3Success(host)
+}
+
+func (dt *dualTransport) Close() error {
+	dt.closeOnce.Do(func() {
+		dt.mu.Lock()
+		dt.closed = true
+		cancel := dt.probeCancel
+		dt.mu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+		dt.probeWG.Wait()
+
+		h2 := dt.rawHTTP2Transport
+		if h2 == nil {
+			h2 = dt.http2Transport
+		}
+		if closer, ok := h2.(interface{ CloseIdleConnections() }); ok {
+			closer.CloseIdleConnections()
+		}
+		if closer, ok := dt.http3Transport.(io.Closer); ok {
+			dt.closeErr = closer.Close()
+		}
+	})
+	return dt.closeErr
 }
 
 func (dt *dualTransport) nextCooldown(failures int) time.Duration {
