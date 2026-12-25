@@ -632,7 +632,12 @@ func (dir *RegistryDirectory) RemoveClosingInstance(instanceKey string) bool {
 		if cacheInvoker, ok := dir.cacheInvokersMap.Load(instanceKey); ok {
 			removed, _ = cachedInvoker(instanceKey, cacheInvoker)
 		}
-		dir.markClosingTombstone(instanceKey, removed, "closing-event")
+		// Several calls can report the same closing instance. The later ones find
+		// no invoker, and must not replace the tombstone with one that has no
+		// timestamps: a restarted instance couldn't be told from the old one.
+		if _, marked := dir.activeClosingTombstone(instanceKey); removed != nil || !marked {
+			dir.markClosingTombstone(instanceKey, removed, "closing-event")
+		}
 		removed = dir.uncacheInvokerWithKey(instanceKey)
 		if removed != nil {
 			dir.setNewInvokers()
@@ -640,7 +645,9 @@ func (dir *RegistryDirectory) RemoveClosingInstance(instanceKey string) bool {
 	}()
 
 	if removed != nil {
-		removed.Destroy()
+		// Destroy can wait for the calls in flight, and the caller may be a call
+		// that has just finished.
+		go removed.Destroy()
 		return true
 	}
 	return false
