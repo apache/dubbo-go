@@ -290,7 +290,7 @@ func TestDoUnsubscribeCancelsWatchers(t *testing.T) {
 		require.NoError(t, err)
 
 		require.Eventually(t, func() bool {
-			return srv.activeWatcherCount() == 2
+			return srv.activeWatcherCount() == 1
 		}, 5*time.Second, 20*time.Millisecond)
 
 		_, err = r.DoUnsubscribe(conf)
@@ -454,7 +454,7 @@ func TestReconnectPreservesSubscriber(t *testing.T) {
 
 	// 1. Wait for initial watch to be established.
 	require.Eventually(t, func() bool {
-		return srv.activeWatcherCount() >= 2
+		return srv.activeWatcherCount() >= 1
 	}, 5*time.Second, 10*time.Millisecond)
 
 	// 2. Register Provider A and verify original NotifyListener receives Add A.
@@ -468,9 +468,9 @@ func TestReconnectPreservesSubscriber(t *testing.T) {
 	createsBefore := srv.totalWatchCreateCount()
 	r.InitListeners()
 
-	// 4. Wait for new watches to be established and old ones canceled.
+	// 4. Wait for new watch to be established and old one canceled.
 	require.Eventually(t, func() bool {
-		return srv.totalWatchCreateCount() >= createsBefore+2 && srv.activeWatcherCount() == 2
+		return srv.totalWatchCreateCount() >= createsBefore+1 && srv.activeWatcherCount() == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
 	// Verify the original Subscribe goroutine is still alive.
@@ -567,7 +567,7 @@ func TestReconnectSharedServiceWatch(t *testing.T) {
 	evA := notifyA.waitEvent(t, 5*time.Second)
 	assert.Equal(t, "20001", evA.Service.Port)
 	require.Eventually(t, func() bool {
-		return srv.activeWatcherCount() == 2
+		return srv.activeWatcherCount() == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
 	// Subscribe groupB after watch is already established: must receive providerB from snapshot
@@ -578,13 +578,13 @@ func TestReconnectSharedServiceWatch(t *testing.T) {
 
 	evB := notifyB.waitEvent(t, 5*time.Second)
 	assert.Equal(t, "20002", evB.Service.Port)
-	assert.Equal(t, int32(2), srv.activeWatcherCount())
+	assert.Equal(t, int32(1), srv.activeWatcherCount())
 
-	// Reconnect: still only 1 shared watch pair (2 watchers), and both consumers remain alive.
+	// Reconnect: still only 1 shared watch, and both consumers remain alive.
 	createsBefore := srv.totalWatchCreateCount()
 	r.InitListeners()
 	require.Eventually(t, func() bool {
-		return srv.totalWatchCreateCount() >= createsBefore+2 && srv.activeWatcherCount() == 2
+		return srv.totalWatchCreateCount() >= createsBefore+1 && srv.activeWatcherCount() == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
 	providerB2 := "/dubbo/com.example.SharedService/providers/dubbo%3A%2F%2F127.0.0.1%3A20003%2Fcom.example.SharedService%3Fgroup%3DgroupB%26interface%3Dcom.example.SharedService"
@@ -604,7 +604,7 @@ func TestReconnectSharedServiceWatch(t *testing.T) {
 
 	require.NoError(t, r.UnSubscribe(confA, notifyA))
 	// groupB is still subscribed, so shared watch remains active.
-	assert.Equal(t, int32(2), srv.activeWatcherCount())
+	assert.Equal(t, int32(1), srv.activeWatcherCount())
 	require.NoError(t, r.UnSubscribe(confB, notifyB))
 	require.Eventually(t, func() bool {
 		return srv.activeWatcherCount() == 0
@@ -657,7 +657,7 @@ func TestReconnectRecreatesInvalidClient(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		cur := r.clientSnapshot()
-		return cur != nil && cur != oldClient && cur.Valid() && srv.totalWatchCreateCount() >= createsBefore+2
+		return cur != nil && cur != oldClient && cur.Valid() && srv.totalWatchCreateCount() >= createsBefore+1
 	}, 5*time.Second, 20*time.Millisecond)
 
 	// New provider published after client rebuild must be delivered to the original NotifyListener.
@@ -712,7 +712,7 @@ func TestReconnectRetriesIncompleteRecovery(t *testing.T) {
 	go func() { subDone <- r.Subscribe(conf, notify) }()
 
 	require.Eventually(t, func() bool {
-		return srv.activeWatcherCount() == 2
+		return srv.activeWatcherCount() == 1
 	}, 5*time.Second, 10*time.Millisecond)
 
 	// Record leased puts before reconnect (2 from initial registration).
@@ -726,7 +726,7 @@ func TestReconnectRetriesIncompleteRecovery(t *testing.T) {
 	srv.expireSessions()
 
 	require.Eventually(t, func() bool {
-		return srv.totalWatchCreateCount() >= createsBefore+2 && srv.leasedPutCount() >= putsBefore+2
+		return srv.totalWatchCreateCount() >= createsBefore+1 && srv.leasedPutCount() >= putsBefore+2
 	}, 5*time.Second, 20*time.Millisecond)
 
 	// Verify both providers are present in etcd and no extra duplicate leased puts occurred.
@@ -769,6 +769,274 @@ func TestDestroyDuringReconnect(t *testing.T) {
 		t.Fatal("Destroy deadlocked during reconnect recovery")
 	}
 	assert.Nil(t, r.clientSnapshot())
+}
+
+func TestUnregisterNotifiesSubscriber(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	providerURL, err := common.NewURL(
+		"dubbo://127.0.0.1:20021/com.example.UnregNotifyService",
+		common.WithParamsValue(constant.InterfaceKey, "com.example.UnregNotifyService"),
+		common.WithParamsValue(constant.RegistryRoleKey, "3"),
+		common.WithMethods([]string{"SayHello"}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, r.Register(providerURL))
+
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.UnregNotifyService?interface=com.example.UnregNotifyService")
+	require.NoError(t, err)
+	notify := newRecordingNotifyListener()
+	subDone := make(chan error, 1)
+	go func() { subDone <- r.Subscribe(conf, notify) }()
+
+	evAdd := notify.waitEvent(t, 5*time.Second)
+	assert.Equal(t, remoting.EventTypeAdd, evAdd.Action)
+	assert.Equal(t, "20021", evAdd.Service.Port)
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// UnRegister deletes the etcd key; subscriber must receive EventTypeDel.
+	require.NoError(t, r.UnRegister(providerURL))
+	evDel := notify.waitEvent(t, 5*time.Second)
+	assert.Equal(t, remoting.EventTypeDel, evDel.Action)
+	assert.Equal(t, "20021", evDel.Service.Port)
+
+	require.NoError(t, r.UnSubscribe(conf, notify))
+	select {
+	case err := <-subDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for Subscribe goroutine to exit")
+	}
+}
+
+func TestReconnectReconcilesProviders(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	prefix := "/dubbo/com.example.ReconcileService/providers"
+	provA := prefix + "/dubbo%3A%2F%2F127.0.0.1%3A20031%2Fcom.example.ReconcileService%3Finterface%3Dcom.example.ReconcileService"
+	provB := prefix + "/dubbo%3A%2F%2F127.0.0.1%3A20032%2Fcom.example.ReconcileService%3Finterface%3Dcom.example.ReconcileService"
+	provC := prefix + "/dubbo%3A%2F%2F127.0.0.1%3A20033%2Fcom.example.ReconcileService%3Finterface%3Dcom.example.ReconcileService"
+	srv.serverPut(provA, "")
+	srv.serverPut(provB, "")
+
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.ReconcileService?interface=com.example.ReconcileService")
+	require.NoError(t, err)
+	notify := newRecordingNotifyListener()
+	subDone := make(chan error, 1)
+	go func() { subDone <- r.Subscribe(conf, notify) }()
+
+	// Track active ports via NotifyListener (mirrors RegistryDirectory's incremental state).
+	activePorts := make(map[string]bool)
+	for range 2 {
+		ev := notify.waitEvent(t, 5*time.Second)
+		assert.Equal(t, remoting.EventTypeAdd, ev.Action)
+		activePorts[ev.Service.Port] = true
+	}
+	assert.Equal(t, map[string]bool{"20031": true, "20032": true}, activePorts)
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Stop current watch to simulate disconnect window where B disappears and C appears.
+	r.listenerLock.Lock()
+	r.listener.StopListenServiceEvent(prefix)
+	r.listenerLock.Unlock()
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	srv.serverDelete(provB)
+	srv.serverPut(provC, "")
+
+	// Reconnect: snapshot reconciliation must emit Del B and Add C (leaving A, C).
+	r.InitListeners()
+
+	for range 2 {
+		ev := notify.waitEvent(t, 5*time.Second)
+		switch ev.Action {
+		case remoting.EventTypeDel:
+			delete(activePorts, ev.Service.Port)
+		case remoting.EventTypeAdd, remoting.EventTypeUpdate:
+			activePorts[ev.Service.Port] = true
+		}
+	}
+	assert.Equal(t, map[string]bool{"20031": true, "20033": true}, activePorts)
+
+	require.NoError(t, r.UnSubscribe(conf, notify))
+	select {
+	case err := <-subDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for Subscribe goroutine to exit")
+	}
+}
+
+func TestReconnectReconcilesSameInvokerKeyParamChange(t *testing.T) {
+	dl := NewRegistryDataListener()
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.WeightService?interface=com.example.WeightService")
+	require.NoError(t, err)
+
+	mock := &mockConfigListener{}
+	servicePath := "/dubbo/com.example.WeightService/providers"
+
+	dl.mutex.Lock()
+	dl.SubscribeURL(conf, mock)
+	scoped := dl.activateWatch(servicePath)
+	dl.mutex.Unlock()
+
+	oldKey := servicePath + "/dubbo://127.0.0.1:20041/com.example.WeightService?interface=com.example.WeightService&weight=100"
+	newKey := servicePath + "/dubbo://127.0.0.1:20041/com.example.WeightService?interface=com.example.WeightService&weight=200"
+
+	scoped.ReconcileSnapshot([]remoting.Event{{Path: oldKey, Action: remoting.EventTypeAdd}})
+	require.Len(t, mock.events, 1)
+	assert.Equal(t, remoting.EventTypeAdd, mock.events[0].ConfigType)
+
+	// Reconnect snapshot replaces weight=100 key with weight=200 key (same GetCacheInvokerMapKey).
+	// Must emit EventTypeUpdate without emitting EventTypeDel that would delete the updated invoker.
+	scoped.ReconcileSnapshot([]remoting.Event{{Path: newKey, Action: remoting.EventTypeAdd}})
+	require.Len(t, mock.events, 2)
+	assert.Equal(t, remoting.EventTypeUpdate, mock.events[1].ConfigType)
+	updatedURL := mock.events[1].Value.(*common.URL)
+	assert.Equal(t, "200", updatedURL.GetParam("weight", ""))
+}
+
+func TestReconnectSnapshotWatchGap(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	prefix := "/dubbo/com.example.GapService/providers"
+	provA := prefix + "/dubbo%3A%2F%2F127.0.0.1%3A20051%2Fcom.example.GapService%3Finterface%3Dcom.example.GapService"
+	provB := prefix + "/dubbo%3A%2F%2F127.0.0.1%3A20052%2Fcom.example.GapService%3Finterface%3Dcom.example.GapService"
+	srv.serverPut(provA, "")
+
+	// Inject mutations right after Range returns and BEFORE Watch is created.
+	srv.setAfterRangeHook(func() {
+		srv.serverDelete(provA)
+		srv.serverPut(provB, "")
+	})
+
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.GapService?interface=com.example.GapService")
+	require.NoError(t, err)
+	notify := newRecordingNotifyListener()
+	subDone := make(chan error, 1)
+	go func() { subDone <- r.Subscribe(conf, notify) }()
+
+	// Must receive Add A (from snapshot), then Del A and Add B (replayed from revision+1).
+	activePorts := make(map[string]bool)
+	for range 3 {
+		ev := notify.waitEvent(t, 5*time.Second)
+		switch ev.Action {
+		case remoting.EventTypeAdd, remoting.EventTypeUpdate:
+			activePorts[ev.Service.Port] = true
+		case remoting.EventTypeDel:
+			delete(activePorts, ev.Service.Port)
+		}
+	}
+	assert.Equal(t, map[string]bool{"20052": true}, activePorts)
+
+	require.NoError(t, r.UnSubscribe(conf, notify))
+	select {
+	case err := <-subDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for Subscribe goroutine to exit")
+	}
+}
+
+func TestReconnectSnapshotFailure(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	prefix := "/dubbo/com.example.SnapFailService/providers"
+	provA := prefix + "/dubbo%3A%2F%2F127.0.0.1%3A20061%2Fcom.example.SnapFailService%3Finterface%3Dcom.example.SnapFailService"
+	provB := prefix + "/dubbo%3A%2F%2F127.0.0.1%3A20062%2Fcom.example.SnapFailService%3Finterface%3Dcom.example.SnapFailService"
+	srv.serverPut(provA, "")
+
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.SnapFailService?interface=com.example.SnapFailService")
+	require.NoError(t, err)
+	notify := newRecordingNotifyListener()
+	subDone := make(chan error, 1)
+	go func() { subDone <- r.Subscribe(conf, notify) }()
+
+	evA := notify.waitEvent(t, 5*time.Second)
+	assert.Equal(t, remoting.EventTypeAdd, evA.Action)
+	assert.Equal(t, "20061", evA.Service.Port)
+
+	// Fail the first 2 snapshot Range calls on reconnect: existing provider A must NOT be deleted.
+	srv.setFailNextRanges(2)
+	createsBefore := srv.totalWatchCreateCount()
+	r.InitListeners()
+
+	require.Eventually(t, func() bool {
+		return srv.totalWatchCreateCount() >= createsBefore+1 && srv.activeWatcherCount() == 1
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Publish B after recovery succeeds; verify no spurious Del A was emitted.
+	srv.serverPut(provB, "")
+	evB := notify.waitEvent(t, 5*time.Second)
+	assert.Equal(t, remoting.EventTypeAdd, evB.Action)
+	assert.Equal(t, "20062", evB.Service.Port)
+
+	require.NoError(t, r.UnSubscribe(conf, notify))
+	select {
+	case err := <-subDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for Subscribe goroutine to exit")
+	}
+}
+
+func TestReconnectCompactedRevision(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	prefix := "/dubbo/com.example.CompactService/providers"
+	provA := prefix + "/dubbo%3A%2F%2F127.0.0.1%3A20071%2Fcom.example.CompactService%3Finterface%3Dcom.example.CompactService"
+	provB := prefix + "/dubbo%3A%2F%2F127.0.0.1%3A20072%2Fcom.example.CompactService%3Finterface%3Dcom.example.CompactService"
+	provC := prefix + "/dubbo%3A%2F%2F127.0.0.1%3A20073%2Fcom.example.CompactService%3Finterface%3Dcom.example.CompactService"
+	srv.serverPut(provA, "")
+
+	// After the first Range returns, advance revision and compact past rev+1 so Watch gets ErrCompacted.
+	srv.setAfterRangeHook(func() {
+		srv.serverPut(provB, "")
+		srv.serverDelete(provA)
+		srv.compact(srv.currentRevision() + 1)
+	})
+
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.CompactService?interface=com.example.CompactService")
+	require.NoError(t, err)
+	notify := newRecordingNotifyListener()
+	subDone := make(chan error, 1)
+	go func() { subDone <- r.Subscribe(conf, notify) }()
+
+	// Initial snapshot adds A, compacted watch forces resync which emits Del A and Add B.
+	activePorts := make(map[string]bool)
+	for range 3 {
+		ev := notify.waitEvent(t, 5*time.Second)
+		switch ev.Action {
+		case remoting.EventTypeAdd, remoting.EventTypeUpdate:
+			activePorts[ev.Service.Port] = true
+		case remoting.EventTypeDel:
+			delete(activePorts, ev.Service.Port)
+		}
+	}
+	assert.Equal(t, map[string]bool{"20072": true}, activePorts)
+
+	// Watch must now be active on the post-compaction revision and deliver subsequent events.
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	srv.serverPut(provC, "")
+	evC := notify.waitEvent(t, 5*time.Second)
+	assert.Equal(t, remoting.EventTypeAdd, evC.Action)
+	assert.Equal(t, "20073", evC.Service.Port)
+
+	require.NoError(t, r.UnSubscribe(conf, notify))
+	select {
+	case err := <-subDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for Subscribe goroutine to exit")
+	}
 }
 
 // ---------- CloseListener tests ----------

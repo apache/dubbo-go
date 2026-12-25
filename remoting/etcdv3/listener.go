@@ -20,7 +20,9 @@ package etcdv3
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
+	"time"
 )
 
 import (
@@ -35,6 +37,18 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/remoting"
 )
+
+const (
+	watchRetryInitialBackoff = 50 * time.Millisecond
+	watchRetryMaxBackoff     = time.Second
+)
+
+// SnapshotDataListener is an optional extension of remoting.DataListener that
+// supports full snapshot reconciliation for revision-based watch recovery.
+type SnapshotDataListener interface {
+	remoting.DataListener
+	ReconcileSnapshot(events []remoting.Event)
+}
 
 // EventListener watches etcd keys and forwards events to DataListener.
 type EventListener struct {
@@ -153,6 +167,13 @@ func (l *EventListener) handleEvents(event *clientv3.Event, listeners ...remotin
 		return false
 	case mvccpb.DELETE:
 		logger.Warnf("[Remoting][Etcdv3] etcd get event, key=%s action=deleted", event.Kv.Key)
+		for _, listener := range listeners {
+			listener.DataChange(remoting.Event{
+				Path:    string(event.Kv.Key),
+				Action:  remoting.EventTypeDel,
+				Content: string(event.Kv.Value),
+			})
+		}
 		return true
 
 	default:
@@ -223,6 +244,131 @@ func (l *EventListener) registerKey(key string) (chan struct{}, bool) {
 	return stopCh, true
 }
 
+func (l *EventListener) newStoppableContext(stopCh <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := l.newWatchContext()
+	if stopCh == nil {
+		return ctx, cancel
+	}
+	go func() {
+		select {
+		case <-stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+func waitWatchRetry(ctx context.Context, clientDone <-chan struct{}, backoff time.Duration) bool {
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-clientDone:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (l *EventListener) fetchSnapshot(ctx context.Context, rawClient *clientv3.Client, prefix string) ([]remoting.Event, int64, error) {
+	resp, err := rawClient.Get(ctx, prefix, clientv3.WithPrefix())
+	if err != nil {
+		return nil, 0, err
+	}
+	childPrefix := strings.TrimSuffix(prefix, "/") + "/"
+	events := make([]remoting.Event, 0, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		k := string(kv.Key)
+		if !strings.HasPrefix(k, childPrefix) {
+			continue
+		}
+		events = append(events, remoting.Event{
+			Path:    k,
+			Action:  remoting.EventTypeAdd,
+			Content: string(kv.Value),
+		})
+	}
+	return events, resp.Header.Revision, nil
+}
+
+func (l *EventListener) watchFromRevision(
+	ctx context.Context,
+	rawClient *clientv3.Client,
+	prefix string,
+	startRev int64,
+	listener remoting.DataListener,
+) bool {
+	childPrefix := strings.TrimSuffix(prefix, "/") + "/"
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	wc := rawClient.Watch(watchCtx, prefix, clientv3.WithPrefix(), clientv3.WithRev(startRev))
+	for {
+		select {
+		case <-watchCtx.Done():
+			return false
+		case <-l.client.Done():
+			return false
+		case resp, ok := <-wc:
+			if !ok {
+				return ctx.Err() == nil && l.client.Valid()
+			}
+			if resp.Canceled || resp.CompactRevision != 0 || resp.Err() != nil {
+				logger.Warnf("[Remoting][Etcdv3] watch ended for key=%s compactRev=%d err=%v, resyncing",
+					prefix, resp.CompactRevision, resp.Err())
+				return ctx.Err() == nil && l.client.Valid()
+			}
+			for _, event := range resp.Events {
+				if !strings.HasPrefix(string(event.Kv.Key), childPrefix) {
+					continue
+				}
+				l.handleEvents(event, listener)
+			}
+		}
+	}
+}
+
+func (l *EventListener) listenServiceEventWithRevision(key string, stopCh chan struct{}, listener SnapshotDataListener) {
+	defer l.wg.Done()
+	if l.client == nil {
+		return
+	}
+	rawClient := l.client.GetRawClient()
+	if rawClient == nil {
+		logger.Warnf("[Remoting][Etcdv3] raw etcd client is nil for key=%s", key)
+		return
+	}
+	ctx, cancel := l.newStoppableContext(stopCh)
+	defer cancel()
+
+	backoff := watchRetryInitialBackoff
+	for {
+		if ctx.Err() != nil || !l.client.Valid() {
+			return
+		}
+		events, rev, err := l.fetchSnapshot(ctx, rawClient, key)
+		if err != nil {
+			logger.Warnf("[Remoting][Etcdv3] get snapshot key=%s err=%v", key, err)
+			if !waitWatchRetry(ctx, l.client.Done(), backoff) {
+				return
+			}
+			backoff = min(backoff*2, watchRetryMaxBackoff)
+			continue
+		}
+		backoff = watchRetryInitialBackoff
+		if ctx.Err() != nil {
+			return
+		}
+		listener.ReconcileSnapshot(events)
+
+		if !l.watchFromRevision(ctx, rawClient, key, rev+1, listener) {
+			return
+		}
+	}
+}
+
 // StartListenServiceEvent registers the key synchronously in keyMap and then
 // starts initial snapshot loading and watch goroutines asynchronously.
 // Because key registration completes before returning, a subsequent
@@ -230,6 +376,11 @@ func (l *EventListener) registerKey(key string) (chan struct{}, bool) {
 func (l *EventListener) StartListenServiceEvent(key string, listener remoting.DataListener) {
 	stopCh, ok := l.registerKey(key)
 	if !ok {
+		return
+	}
+	if snapshotListener, ok := listener.(SnapshotDataListener); ok {
+		l.wg.Add(1)
+		go l.listenServiceEventWithRevision(key, stopCh, snapshotListener)
 		return
 	}
 	go l.listenServiceEvent(key, stopCh, listener)

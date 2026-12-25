@@ -66,6 +66,10 @@ func (s *scopedDataListener) DataChange(eventType remoting.Event) bool {
 	return s.owner.dataChangeScoped(s.servicePath, s.generation, eventType)
 }
 
+func (s *scopedDataListener) ReconcileSnapshot(events []remoting.Event) {
+	s.owner.reconcileSnapshotScoped(s.servicePath, s.generation, events)
+}
+
 // NewRegistryDataListener creates a data listener for etcd
 func NewRegistryDataListener() *dataListener {
 	return &dataListener{
@@ -241,6 +245,95 @@ func (l *dataListener) dispatchEventLocked(eventPath string, serviceURL *common.
 	return match
 }
 
+func countInvokerKeys(providers map[string]providerEntry) map[string]int {
+	counts := make(map[string]int, len(providers))
+	for _, entry := range providers {
+		counts[entry.url.GetCacheInvokerMapKey()]++
+	}
+	return counts
+}
+
+func sortedProviderKeys(providers map[string]providerEntry) []string {
+	keys := make([]string, 0, len(providers))
+	for k := range providers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func parseSnapshotProviders(events []remoting.Event) map[string]providerEntry {
+	current := make(map[string]providerEntry, len(events))
+	for _, ev := range events {
+		serviceURL, ok := parseProviderURL(ev.Path)
+		if !ok {
+			continue
+		}
+		current[ev.Path] = providerEntry{
+			url:   serviceURL,
+			value: ev.Content,
+		}
+	}
+	return current
+}
+
+func (l *dataListener) findReplacementByInvokerKey(providers map[string]providerEntry, invokerKey string) (string, providerEntry, bool) {
+	for _, k := range sortedProviderKeys(providers) {
+		entry := providers[k]
+		if entry.url.GetCacheInvokerMapKey() == invokerKey {
+			return k, entry, true
+		}
+	}
+	return "", providerEntry{}, false
+}
+
+func (l *dataListener) reconcileSnapshotScoped(servicePath string, gen uint64, events []remoting.Event) {
+	current := parseSnapshotProviders(events)
+
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	if l.closed {
+		return
+	}
+	w := l.watches[servicePath]
+	if w == nil || w.generation != gen {
+		return
+	}
+
+	previous := w.providers
+	prevInvokerCounts := countInvokerKeys(previous)
+	curInvokerCounts := countInvokerKeys(current)
+
+	// Emit deletions first (only when no replacement entry shares the same Invoker key).
+	for _, key := range sortedProviderKeys(previous) {
+		if _, exists := current[key]; exists {
+			continue
+		}
+		prevEntry := previous[key]
+		if curInvokerCounts[prevEntry.url.GetCacheInvokerMapKey()] == 0 {
+			l.dispatchEventLocked(key, prevEntry.url, remoting.EventTypeDel)
+		}
+	}
+
+	// Emit additions and updates in deterministic key order.
+	for _, key := range sortedProviderKeys(current) {
+		curEntry := current[key]
+		if prevEntry, existed := previous[key]; existed {
+			if curEntry.value != prevEntry.value {
+				l.dispatchEventLocked(key, curEntry.url, remoting.EventTypeUpdate)
+			}
+			continue
+		}
+		if prevInvokerCounts[curEntry.url.GetCacheInvokerMapKey()] > 0 {
+			l.dispatchEventLocked(key, curEntry.url, remoting.EventTypeUpdate)
+		} else {
+			l.dispatchEventLocked(key, curEntry.url, remoting.EventTypeAdd)
+		}
+	}
+
+	w.providers = current
+}
+
 func (l *dataListener) dataChangeScoped(servicePath string, gen uint64, eventType remoting.Event) bool {
 	serviceURL, ok := parseProviderURL(eventType.Path)
 	if !ok {
@@ -257,11 +350,14 @@ func (l *dataListener) dataChangeScoped(servicePath string, gen uint64, eventTyp
 	}
 	if eventType.Action == remoting.EventTypeDel {
 		delete(w.providers, eventType.Path)
-	} else {
-		w.providers[eventType.Path] = providerEntry{
-			url:   serviceURL.Clone(),
-			value: eventType.Content,
+		if repKey, repEntry, found := l.findReplacementByInvokerKey(w.providers, serviceURL.GetCacheInvokerMapKey()); found {
+			return l.dispatchEventLocked(repKey, repEntry.url, remoting.EventTypeUpdate)
 		}
+		return l.dispatchEventLocked(eventType.Path, serviceURL, remoting.EventTypeDel)
+	}
+	w.providers[eventType.Path] = providerEntry{
+		url:   serviceURL.Clone(),
+		value: eventType.Content,
 	}
 	return l.dispatchEventLocked(eventType.Path, serviceURL, eventType.Action)
 }
@@ -333,14 +429,6 @@ func (l *configurationListener) Next() (*registry.ServiceEvent, error) {
 		case val := <-l.events.Out():
 			e, _ := val.(*config_center.ConfigChangeEvent)
 			logger.Infof("[Registry][Etcdv3] got etcd event %#v", e)
-			if client := l.registry.clientSnapshot(); e.ConfigType == remoting.EventTypeDel && client != nil && client.Valid() {
-				select {
-				case <-l.registry.Done():
-					logger.Warnf("[Registry][Etcdv3] update @result{%s}. But its connection to registry is invalid", e.Value)
-				default:
-				}
-				continue
-			}
 			return &registry.ServiceEvent{Action: e.ConfigType, Service: e.Value.(*common.URL)}, nil
 		}
 	}

@@ -56,15 +56,22 @@ func (w *fakeWatcher) matches(key []byte) bool {
 	return bytes.Compare(key, w.key) >= 0 && bytes.Compare(key, w.rangeEnd) < 0
 }
 
+type fakeHistoryEntry struct {
+	rev   int64
+	event *mvccpb.Event
+}
+
 type fakeEtcdServer struct {
 	etcdserverpb.UnimplementedKVServer
 	etcdserverpb.UnimplementedWatchServer
 	etcdserverpb.UnimplementedLeaseServer
 
-	mu       sync.RWMutex
-	kvs      map[string]*mvccpb.KeyValue
-	revision int64
-	nextID   atomic.Int64
+	mu         sync.RWMutex
+	kvs        map[string]*mvccpb.KeyValue
+	revision   int64
+	compactRev int64
+	history    []fakeHistoryEntry
+	nextID     atomic.Int64
 
 	watchMu           sync.Mutex
 	watchers          map[int64]*fakeWatcher
@@ -75,6 +82,10 @@ type fakeEtcdServer struct {
 	leaseCancels     map[int64]chan struct{}
 	failLeasedPuts   atomic.Int32
 	leasedPutCounter atomic.Int32
+	failNextRanges   atomic.Int32
+
+	hookMu         sync.Mutex
+	afterRangeHook func()
 
 	addr     string
 	lis      net.Listener
@@ -121,6 +132,51 @@ func (s *fakeEtcdServer) setFailLeasedPuts(n int32) {
 	s.failLeasedPuts.Store(n)
 }
 
+func (s *fakeEtcdServer) setFailNextRanges(n int32) {
+	s.failNextRanges.Store(n)
+}
+
+func (s *fakeEtcdServer) setAfterRangeHook(fn func()) {
+	s.hookMu.Lock()
+	s.afterRangeHook = fn
+	s.hookMu.Unlock()
+}
+
+func (s *fakeEtcdServer) takeAfterRangeHook() func() {
+	s.hookMu.Lock()
+	fn := s.afterRangeHook
+	s.afterRangeHook = nil
+	s.hookMu.Unlock()
+	return fn
+}
+
+func (s *fakeEtcdServer) compact(rev int64) {
+	s.mu.Lock()
+	if rev > s.compactRev {
+		s.compactRev = rev
+	}
+	s.mu.Unlock()
+}
+
+func (s *fakeEtcdServer) currentRevision() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.revision
+}
+
+func (s *fakeEtcdServer) serverPut(key, val string) {
+	_, _ = s.Put(context.Background(), &etcdserverpb.PutRequest{
+		Key:   []byte(key),
+		Value: []byte(val),
+	})
+}
+
+func (s *fakeEtcdServer) serverDelete(key string) {
+	_, _ = s.DeleteRange(context.Background(), &etcdserverpb.DeleteRangeRequest{
+		Key: []byte(key),
+	})
+}
+
 func (s *fakeEtcdServer) leasedPutCount() int32 {
 	return s.leasedPutCounter.Load()
 }
@@ -148,10 +204,16 @@ func (s *fakeEtcdServer) expireSessions() {
 		s.revision++
 	}
 	rev := s.revision
+	events := make([]*mvccpb.Event, 0, len(deleted))
+	for _, kv := range deleted {
+		ev := &mvccpb.Event{Type: mvccpb.DELETE, Kv: kv}
+		s.history = append(s.history, fakeHistoryEntry{rev: rev, event: ev})
+		events = append(events, ev)
+	}
 	s.mu.Unlock()
 
-	for _, kv := range deleted {
-		s.notifyWatchers(rev, &mvccpb.Event{Type: mvccpb.DELETE, Kv: kv})
+	for _, ev := range events {
+		s.notifyWatchers(rev, ev)
 	}
 }
 
@@ -225,13 +287,19 @@ func (s *fakeEtcdServer) Put(_ context.Context, req *etcdserverpb.PutRequest) (*
 		Lease:          req.Lease,
 	}
 	s.kvs[keyStr] = kv
+	ev := &mvccpb.Event{Type: mvccpb.PUT, Kv: kv}
+	s.history = append(s.history, fakeHistoryEntry{rev: rev, event: ev})
 	s.mu.Unlock()
 
-	s.notifyWatchers(rev, &mvccpb.Event{Type: mvccpb.PUT, Kv: kv})
+	s.notifyWatchers(rev, ev)
 	return &etcdserverpb.PutResponse{Header: s.header(rev)}, nil
 }
 
 func (s *fakeEtcdServer) Range(_ context.Context, req *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
+	if s.failNextRanges.Add(-1) >= 0 {
+		return nil, status.Error(codes.Unavailable, "injected transient range failure")
+	}
+
 	s.mu.RLock()
 	rev := s.revision
 	matched := make([]*mvccpb.KeyValue, 0)
@@ -241,6 +309,10 @@ func (s *fakeEtcdServer) Range(_ context.Context, req *etcdserverpb.RangeRequest
 		}
 	}
 	s.mu.RUnlock()
+
+	if hook := s.takeAfterRangeHook(); hook != nil {
+		hook()
+	}
 
 	sort.Slice(matched, func(i, j int) bool {
 		return bytes.Compare(matched[i].Key, matched[j].Key) < 0
@@ -265,10 +337,16 @@ func (s *fakeEtcdServer) DeleteRange(_ context.Context, req *etcdserverpb.Delete
 		s.revision++
 	}
 	rev := s.revision
+	events := make([]*mvccpb.Event, 0, len(deleted))
+	for _, kv := range deleted {
+		ev := &mvccpb.Event{Type: mvccpb.DELETE, Kv: kv}
+		s.history = append(s.history, fakeHistoryEntry{rev: rev, event: ev})
+		events = append(events, ev)
+	}
 	s.mu.Unlock()
 
-	for _, kv := range deleted {
-		s.notifyWatchers(rev, &mvccpb.Event{Type: mvccpb.DELETE, Kv: kv})
+	for _, ev := range events {
+		s.notifyWatchers(rev, ev)
 	}
 	return &etcdserverpb.DeleteRangeResponse{
 		Header:  s.header(rev),
@@ -467,7 +545,7 @@ func (s *fakeEtcdServer) LeaseRevoke(_ context.Context, _ *etcdserverpb.LeaseRev
 	return &etcdserverpb.LeaseRevokeResponse{Header: s.header(rev)}, nil
 }
 
-func (s *fakeEtcdServer) addWatcher(cr *etcdserverpb.WatchCreateRequest, sendCh chan *etcdserverpb.WatchResponse) int64 {
+func (s *fakeEtcdServer) addWatcher(cr *etcdserverpb.WatchCreateRequest, sendCh chan *etcdserverpb.WatchResponse) (int64, *fakeWatcher) {
 	id := s.nextID.Add(1)
 	w := &fakeWatcher{
 		id:       id,
@@ -480,7 +558,7 @@ func (s *fakeEtcdServer) addWatcher(cr *etcdserverpb.WatchCreateRequest, sendCh 
 	s.watchMu.Unlock()
 	s.activeWatchers.Add(1)
 	s.totalWatchCreates.Add(1)
-	return id
+	return id, w
 }
 
 func (s *fakeEtcdServer) removeWatcher(id int64) bool {
@@ -534,20 +612,13 @@ func (s *fakeEtcdServer) handleWatchRequest(
 	sendCh chan *etcdserverpb.WatchResponse,
 	owned map[int64]struct{},
 ) {
-	s.mu.RLock()
-	rev := s.revision
-	s.mu.RUnlock()
-
 	switch u := req.RequestUnion.(type) {
 	case *etcdserverpb.WatchRequest_CreateRequest:
-		id := s.addWatcher(u.CreateRequest, sendCh)
-		owned[id] = struct{}{}
-		sendCh <- &etcdserverpb.WatchResponse{
-			Header:  s.header(rev),
-			WatchId: id,
-			Created: true,
-		}
+		s.handleWatchCreate(u.CreateRequest, sendCh, owned)
 	case *etcdserverpb.WatchRequest_CancelRequest:
+		s.mu.RLock()
+		rev := s.revision
+		s.mu.RUnlock()
 		id := u.CancelRequest.WatchId
 		if s.removeWatcher(id) {
 			delete(owned, id)
@@ -556,6 +627,59 @@ func (s *fakeEtcdServer) handleWatchRequest(
 			Header:   s.header(rev),
 			WatchId:  id,
 			Canceled: true,
+		}
+	}
+}
+
+func (s *fakeEtcdServer) handleWatchCreate(
+	cr *etcdserverpb.WatchCreateRequest,
+	sendCh chan *etcdserverpb.WatchResponse,
+	owned map[int64]struct{},
+) {
+	s.mu.RLock()
+	rev := s.revision
+	compactRev := s.compactRev
+	if compactRev > 0 && cr.StartRevision > 0 && cr.StartRevision < compactRev {
+		s.mu.RUnlock()
+		id := s.nextID.Add(1)
+		s.totalWatchCreates.Add(1)
+		sendCh <- &etcdserverpb.WatchResponse{
+			Header:  s.header(rev),
+			WatchId: id,
+			Created: true,
+		}
+		sendCh <- &etcdserverpb.WatchResponse{
+			Header:          s.header(rev),
+			WatchId:         id,
+			Canceled:        true,
+			CompactRevision: compactRev,
+		}
+		return
+	}
+
+	id, w := s.addWatcher(cr, sendCh)
+	owned[id] = struct{}{}
+
+	var replay []fakeHistoryEntry
+	if cr.StartRevision > 0 {
+		for _, entry := range s.history {
+			if entry.rev >= cr.StartRevision && w.matches(entry.event.Kv.Key) {
+				replay = append(replay, entry)
+			}
+		}
+	}
+	s.mu.RUnlock()
+
+	sendCh <- &etcdserverpb.WatchResponse{
+		Header:  s.header(rev),
+		WatchId: id,
+		Created: true,
+	}
+	for _, entry := range replay {
+		sendCh <- &etcdserverpb.WatchResponse{
+			Header:  s.header(entry.rev),
+			WatchId: id,
+			Events:  []*mvccpb.Event{entry.event},
 		}
 	}
 }
