@@ -72,6 +72,40 @@ func TestUnSubscribeClosedDataListener(t *testing.T) {
 
 	listener, err := r.DoUnsubscribe(u)
 	require.NoError(t, err)
-	require.True(t, listener == nil, "expected a nil interface, got %T", listener)
+	// require.Nil also accepts an interface holding a typed nil pointer.
+	if listener != nil {
+		t.Fatalf("expected a nil interface, got %T", listener)
+	}
 	require.NoError(t, r.UnSubscribe(u, nil))
+}
+
+func TestUnSubscribeListenerErrors(t *testing.T) {
+	u, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name   string
+		closed bool
+		want   string
+	}{
+		{"closed subscription", true, "already been closed"},
+		{"missing event listener", false, "zookeeper event listener is null"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := NewRegistryDataListener()
+			r := &zkRegistry{dataListener: data}
+			r.InitBaseRegistry(u, r)
+			listener := NewRegistryConfigurationListener(nil, r, u)
+			defer close(listener.events.In())
+			data.SubscribeURL(u, listener)
+			if tt.closed {
+				r.listener = &zookeeper.ZkEventListener{}
+				listener.Close()
+			}
+
+			require.ErrorContains(t, r.UnSubscribe(u, nil), tt.want)
+			require.True(t, data.mutex.TryLock(), "unsubscribe left the data listener locked")
+			data.mutex.Unlock()
+		})
+	}
 }
