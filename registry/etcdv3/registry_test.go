@@ -60,6 +60,13 @@ func newInMemoryEtcdV3Registry() *etcdV3Registry {
 	}
 }
 
+func assertNilListener(t *testing.T, listener registry.Listener) {
+	t.Helper()
+	if listener != nil {
+		t.Fatalf("expected a nil Listener interface, got %T", listener)
+	}
+}
+
 // ---------- DoRegister tests ----------
 
 func TestDoRegister(t *testing.T) {
@@ -202,7 +209,7 @@ func TestDoSubscribeErrorDoesNotLeakWaitGroup(t *testing.T) {
 	r1 := &etcdV3Registry{dataListener: NewRegistryDataListener()}
 	listener, err := r1.DoSubscribe(conf)
 	require.Error(t, err)
-	assert.True(t, listener == nil, "expected a nil Listener interface")
+	assertNilListener(t, listener)
 	assert.Contains(t, err.Error(), "etcd client broken")
 	r1.WaitGroup().Wait()
 
@@ -341,7 +348,7 @@ func TestDoUnsubscribeNilEventListener(t *testing.T) {
 
 	listener, err := r.DoUnsubscribe(conf)
 	require.Error(t, err)
-	assert.True(t, listener == nil, "expected a nil Listener interface")
+	assertNilListener(t, listener)
 	assert.Contains(t, err.Error(), "etcd event listener is null")
 	// Should not have closed or removed the subscribed listener when failing pre-check
 	assert.False(t, cl.isClosed.Load())
@@ -359,7 +366,7 @@ func TestDoUnsubscribeNotSubscribed(t *testing.T) {
 	listener, err := r.DoUnsubscribe(conf)
 	require.NoError(t, err)
 	// BaseRegistry.UnSubscribe uses this comparison before calling Close.
-	assert.True(t, listener == nil, "expected a nil Listener interface")
+	assertNilListener(t, listener)
 }
 
 func TestUnsubscribeTwice(t *testing.T) {
