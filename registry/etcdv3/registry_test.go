@@ -67,6 +67,40 @@ func assertNilListener(t *testing.T, listener registry.Listener) {
 	}
 }
 
+type recordingNotifyListener struct {
+	events chan *registry.ServiceEvent
+}
+
+func newRecordingNotifyListener() *recordingNotifyListener {
+	return &recordingNotifyListener{
+		events: make(chan *registry.ServiceEvent, 32),
+	}
+}
+
+func (l *recordingNotifyListener) Notify(event *registry.ServiceEvent) {
+	l.events <- event
+}
+
+func (l *recordingNotifyListener) NotifyAll(events []*registry.ServiceEvent, callback func()) {
+	for _, event := range events {
+		l.Notify(event)
+	}
+	if callback != nil {
+		callback()
+	}
+}
+
+func (l *recordingNotifyListener) waitEvent(t *testing.T, timeout time.Duration) *registry.ServiceEvent {
+	t.Helper()
+	select {
+	case ev := <-l.events:
+		return ev
+	case <-time.After(timeout):
+		t.Fatal("timeout waiting for NotifyListener event")
+		return nil
+	}
+}
+
 // ---------- DoRegister tests ----------
 
 func TestDoRegister(t *testing.T) {
@@ -405,44 +439,187 @@ func TestInitListeners(t *testing.T) {
 	assert.NotNil(t, r.dataListener.subscribed)
 }
 
-func TestInitListenersRecoversSubscriptions(t *testing.T) {
-	r := newTestEtcdV3Registry(t)
+func TestReconnectPreservesSubscriber(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
 
-	conf, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.RecoverService?interface=com.example.RecoverService")
-	providerKey := "/dubbo/com.example.RecoverService/providers/dubbo%3A%2F%2F127.0.0.1%3A20000%2Fcom.example.RecoverService%3Finterface%3Dcom.example.RecoverService"
-	err := r.client.Put(providerKey, "")
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.RecoverService?interface=com.example.RecoverService")
 	require.NoError(t, err)
-	defer r.client.Delete(providerKey)
 
-	oldListener, err := r.DoSubscribe(conf)
-	require.NoError(t, err)
-	oldCL := oldListener.(*configurationListener)
+	notify := newRecordingNotifyListener()
+	subDone := make(chan error, 1)
+	go func() {
+		subDone <- r.Subscribe(conf, notify)
+	}()
 
-	// Simulate reconnect callback calling InitListeners
+	// 1. Wait for initial watch to be established.
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() >= 2
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// 2. Register Provider A and verify original NotifyListener receives Add A.
+	providerA := "/dubbo/com.example.RecoverService/providers/dubbo%3A%2F%2F127.0.0.1%3A20001%2Fcom.example.RecoverService%3Finterface%3Dcom.example.RecoverService"
+	require.NoError(t, r.client.Put(providerA, ""))
+	evA := notify.waitEvent(t, 5*time.Second)
+	assert.Equal(t, remoting.EventTypeAdd, evA.Action)
+	assert.Equal(t, "20001", evA.Service.Port)
+
+	// 3. Simulate reconnect recovery via InitListeners without re-subscribing.
+	createsBefore := srv.totalWatchCreateCount()
 	r.InitListeners()
 
-	// Old listener must be closed
-	assert.True(t, oldCL.isClosed.Load())
+	// 4. Wait for new watches to be established and old ones canceled.
+	require.Eventually(t, func() bool {
+		return srv.totalWatchCreateCount() >= createsBefore+2 && srv.activeWatcherCount() == 2
+	}, 5*time.Second, 10*time.Millisecond)
 
-	// Subscription must be recovered on the new dataListener
-	newListener, err := r.DoSubscribe(conf)
-	require.NoError(t, err)
-	assert.NotEqual(t, oldListener, newListener)
-
-	done := make(chan struct{})
-	var se *registry.ServiceEvent
-	var nextErr error
-	go func() {
-		se, nextErr = newListener.Next()
-		close(done)
-	}()
+	// Verify the original Subscribe goroutine is still alive.
 	select {
-	case <-done:
-		require.NoError(t, nextErr)
-		assert.NotNil(t, se)
-		assert.Equal(t, remoting.EventTypeAdd, se.Action)
+	case err := <-subDone:
+		t.Fatalf("expected Subscribe goroutine to remain active across reconnect, exited with: %v", err)
+	default:
+	}
+
+	// 5. Register Provider B and verify the SAME NotifyListener receives Add B.
+	providerB := "/dubbo/com.example.RecoverService/providers/dubbo%3A%2F%2F127.0.0.1%3A20002%2Fcom.example.RecoverService%3Finterface%3Dcom.example.RecoverService"
+	require.NoError(t, r.client.Put(providerB, ""))
+	require.Eventually(t, func() bool {
+		for {
+			select {
+			case ev := <-notify.events:
+				if ev.Action == remoting.EventTypeAdd && ev.Service.Port == "20002" {
+					return true
+				}
+			default:
+				return false
+			}
+		}
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// 6. UnSubscribe should cleanly terminate the original Subscribe goroutine.
+	require.NoError(t, r.UnSubscribe(conf, notify))
+	select {
+	case err := <-subDone:
+		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("timeout waiting for recovered subscription event")
+		t.Fatal("timeout waiting for Subscribe goroutine to exit after UnSubscribe")
+	}
+}
+
+func TestReconnectIgnoresStaleEvents(t *testing.T) {
+	dl := NewRegistryDataListener()
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.StaleService?interface=com.example.StaleService")
+	require.NoError(t, err)
+
+	mock := &mockConfigListener{}
+	servicePath := "/dubbo/com.example.StaleService/providers"
+	providerEvent := remoting.Event{
+		Path:   servicePath + "/dubbo://127.0.0.1:20001/com.example.StaleService?interface=com.example.StaleService",
+		Action: remoting.EventTypeAdd,
+	}
+
+	dl.mutex.Lock()
+	dl.SubscribeURL(conf, mock)
+	staleScoped := dl.activateWatch(servicePath)
+	// Simulate reconnect incrementing generation.
+	newScoped := dl.activateWatch(servicePath)
+	dl.mutex.Unlock()
+
+	// Stale watch event must be dropped.
+	assert.False(t, staleScoped.DataChange(providerEvent))
+	assert.Empty(t, mock.events)
+
+	// Active watch event must be delivered.
+	assert.True(t, newScoped.DataChange(providerEvent))
+	assert.Len(t, mock.events, 1)
+
+	// Simulate unsubscribe + re-subscribe (ABA check): old generations must never be reused.
+	dl.mutex.Lock()
+	dl.deactivateWatch(servicePath)
+	resubScoped := dl.activateWatch(servicePath)
+	dl.mutex.Unlock()
+
+	assert.Greater(t, resubScoped.generation, newScoped.generation)
+	assert.False(t, staleScoped.DataChange(providerEvent))
+	assert.False(t, newScoped.DataChange(providerEvent))
+	assert.Len(t, mock.events, 1)
+	assert.True(t, resubScoped.DataChange(providerEvent))
+	assert.Len(t, mock.events, 2)
+}
+
+func TestReconnectSharedServiceWatch(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	confA, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.SharedService?interface=com.example.SharedService&group=groupA")
+	require.NoError(t, err)
+	confB, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.SharedService?interface=com.example.SharedService&group=groupB")
+	require.NoError(t, err)
+
+	providerA := "/dubbo/com.example.SharedService/providers/dubbo%3A%2F%2F127.0.0.1%3A20001%2Fcom.example.SharedService%3Fgroup%3DgroupA%26interface%3Dcom.example.SharedService"
+	providerB := "/dubbo/com.example.SharedService/providers/dubbo%3A%2F%2F127.0.0.1%3A20002%2Fcom.example.SharedService%3Fgroup%3DgroupB%26interface%3Dcom.example.SharedService"
+	require.NoError(t, r.client.Put(providerA, ""))
+	require.NoError(t, r.client.Put(providerB, ""))
+
+	notifyA := newRecordingNotifyListener()
+	doneA := make(chan error, 1)
+	go func() { doneA <- r.Subscribe(confA, notifyA) }()
+
+	evA := notifyA.waitEvent(t, 5*time.Second)
+	assert.Equal(t, "20001", evA.Service.Port)
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 2
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Subscribe groupB after watch is already established: must receive providerB from snapshot
+	// without spawning duplicate watches.
+	notifyB := newRecordingNotifyListener()
+	doneB := make(chan error, 1)
+	go func() { doneB <- r.Subscribe(confB, notifyB) }()
+
+	evB := notifyB.waitEvent(t, 5*time.Second)
+	assert.Equal(t, "20002", evB.Service.Port)
+	assert.Equal(t, int32(2), srv.activeWatcherCount())
+
+	// Reconnect: still only 1 shared watch pair (2 watchers), and both consumers remain alive.
+	createsBefore := srv.totalWatchCreateCount()
+	r.InitListeners()
+	require.Eventually(t, func() bool {
+		return srv.totalWatchCreateCount() >= createsBefore+2 && srv.activeWatcherCount() == 2
+	}, 5*time.Second, 10*time.Millisecond)
+
+	providerB2 := "/dubbo/com.example.SharedService/providers/dubbo%3A%2F%2F127.0.0.1%3A20003%2Fcom.example.SharedService%3Fgroup%3DgroupB%26interface%3Dcom.example.SharedService"
+	require.NoError(t, r.client.Put(providerB2, ""))
+	require.Eventually(t, func() bool {
+		for {
+			select {
+			case ev := <-notifyB.events:
+				if ev.Action == remoting.EventTypeAdd && ev.Service.Port == "20003" {
+					return true
+				}
+			default:
+				return false
+			}
+		}
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, r.UnSubscribe(confA, notifyA))
+	// groupB is still subscribed, so shared watch remains active.
+	assert.Equal(t, int32(2), srv.activeWatcherCount())
+	require.NoError(t, r.UnSubscribe(confB, notifyB))
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	select {
+	case err := <-doneA:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for groupA Subscribe goroutine to exit")
+	}
+	select {
+	case err := <-doneB:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for groupB Subscribe goroutine to exit")
 	}
 }
 

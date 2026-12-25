@@ -64,9 +64,10 @@ type fakeEtcdServer struct {
 	revision int64
 	nextID   atomic.Int64
 
-	watchMu        sync.Mutex
-	watchers       map[int64]*fakeWatcher
-	activeWatchers atomic.Int32
+	watchMu           sync.Mutex
+	watchers          map[int64]*fakeWatcher
+	activeWatchers    atomic.Int32
+	totalWatchCreates atomic.Int32
 
 	addr   string
 	server *grpc.Server
@@ -101,6 +102,10 @@ func startFakeEtcdServer(t *testing.T) *fakeEtcdServer {
 
 func (s *fakeEtcdServer) activeWatcherCount() int32 {
 	return s.activeWatchers.Load()
+}
+
+func (s *fakeEtcdServer) totalWatchCreateCount() int32 {
+	return s.totalWatchCreates.Load()
 }
 
 func (s *fakeEtcdServer) header(rev int64) *etcdserverpb.ResponseHeader {
@@ -351,6 +356,7 @@ func (s *fakeEtcdServer) addWatcher(cr *etcdserverpb.WatchCreateRequest, sendCh 
 	s.watchers[id] = w
 	s.watchMu.Unlock()
 	s.activeWatchers.Add(1)
+	s.totalWatchCreates.Add(1)
 	return id
 }
 

@@ -19,6 +19,8 @@ package etcdv3
 
 import (
 	"errors"
+	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,15 +39,38 @@ import (
 )
 
 type dataListener struct {
-	subscribed map[string]config_center.ConfigurationListener
 	mutex      sync.Mutex
+	subscribed map[string]config_center.ConfigurationListener
+	watches    map[string]*serviceWatch
+	nextGen    uint64
 	closed     bool
+}
+
+type serviceWatch struct {
+	generation uint64
+	providers  map[string]providerEntry
+}
+
+type providerEntry struct {
+	url   *common.URL
+	value string
+}
+
+type scopedDataListener struct {
+	owner       *dataListener
+	servicePath string
+	generation  uint64
+}
+
+func (s *scopedDataListener) DataChange(eventType remoting.Event) bool {
+	return s.owner.dataChangeScoped(s.servicePath, s.generation, eventType)
 }
 
 // NewRegistryDataListener creates a data listener for etcd
 func NewRegistryDataListener() *dataListener {
 	return &dataListener{
 		subscribed: make(map[string]config_center.ConfigurationListener),
+		watches:    make(map[string]*serviceWatch),
 	}
 }
 
@@ -87,33 +112,127 @@ func (l *dataListener) hasService(service string) bool {
 	return false
 }
 
-// DataChange processes the data change event from registry center of etcd
-func (l *dataListener) DataChange(eventType remoting.Event) bool {
-	index := strings.Index(eventType.Path, "/providers/")
+// hasWatch reports whether an active watch exists for servicePath.
+// Caller must hold l.mutex.
+func (l *dataListener) hasWatch(servicePath string) bool {
+	_, ok := l.watches[servicePath]
+	return ok
+}
+
+// activateWatch assigns a strictly monotonic generation to servicePath and returns
+// a scopedDataListener bound to that generation. Any existing provider snapshot is
+// preserved so reconnects can reconcile against prior state.
+// Caller must hold l.mutex.
+func (l *dataListener) activateWatch(servicePath string) *scopedDataListener {
+	l.nextGen++
+	gen := l.nextGen
+	w := l.watches[servicePath]
+	if w == nil {
+		w = &serviceWatch{
+			generation: gen,
+			providers:  make(map[string]providerEntry),
+		}
+		l.watches[servicePath] = w
+	} else {
+		w.generation = gen
+	}
+	return &scopedDataListener{
+		owner:       l,
+		servicePath: servicePath,
+		generation:  gen,
+	}
+}
+
+// deactivateWatch invalidates and removes the watch state for servicePath.
+// Because nextGen is monotonic across the dataListener, a subsequent re-subscribe
+// will never reuse a prior generation.
+// Caller must hold l.mutex.
+func (l *dataListener) deactivateWatch(servicePath string) {
+	delete(l.watches, servicePath)
+}
+
+// activeServicePaths returns the sorted unique provider paths for all active subscriptions.
+// Caller must hold l.mutex.
+func (l *dataListener) activeServicePaths() []string {
+	seen := make(map[string]struct{}, len(l.subscribed))
+	paths := make([]string, 0, len(l.subscribed))
+	for serviceKey, listener := range l.subscribed {
+		if cl, ok := listener.(*configurationListener); ok && cl.isClosed.Load() {
+			continue
+		}
+		intf, _, _ := common.ParseServiceKey(serviceKey)
+		if intf == "" {
+			continue
+		}
+		servicePath := fmt.Sprintf(providerPathTemplate, intf)
+		if _, ok := seen[servicePath]; ok {
+			continue
+		}
+		seen[servicePath] = struct{}{}
+		paths = append(paths, servicePath)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+// replayProviders replays cached provider entries matching subURL to a newly attached listener.
+// Caller must hold l.mutex.
+func (l *dataListener) replayProviders(servicePath string, subURL *common.URL, listener config_center.ConfigurationListener) {
+	w := l.watches[servicePath]
+	if w == nil || len(w.providers) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(w.providers))
+	for k := range w.providers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	serviceKey := subURL.ServiceKey()
+	for _, key := range keys {
+		entry := w.providers[key]
+		if matchesServiceKey(serviceKey, entry.url) {
+			listener.Process(&config_center.ConfigChangeEvent{
+				Key:        key,
+				Value:      entry.url.Clone(),
+				ConfigType: remoting.EventTypeAdd,
+			})
+		}
+	}
+}
+
+func parseProviderURL(eventPath string) (*common.URL, bool) {
+	index := strings.Index(eventPath, "/providers/")
 	if index == -1 {
-		logger.Warnf("[Registry][Etcdv3] listen with no url, event.path=%v", eventType.Path)
-		return false
+		logger.Warnf("[Registry][Etcdv3] listen with no url, event.path=%v", eventPath)
+		return nil, false
 	}
-	url := eventType.Path[index+len("/providers/"):]
-	serviceURL, err := common.NewURL(url)
+	rawURL := eventPath[index+len("/providers/"):]
+	serviceURL, err := common.NewURL(rawURL)
 	if err != nil {
-		logger.Warnf("[Registry][Etcdv3] listen NewURL, path=%s err=%v", eventType.Path, err)
-		return false
+		logger.Warnf("[Registry][Etcdv3] listen NewURL, path=%s err=%v", eventPath, err)
+		return nil, false
 	}
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-	if l.closed {
-		return false
+	return serviceURL, true
+}
+
+func matchesServiceKey(serviceKey string, serviceURL *common.URL) bool {
+	if serviceURL.ServiceKey() == serviceKey {
+		return true
 	}
+	intf, group, version := common.ParseServiceKey(serviceKey)
+	return common.IsAnyCondition(intf, group, version, serviceURL)
+}
+
+func (l *dataListener) dispatchEventLocked(eventPath string, serviceURL *common.URL, action remoting.EventType) bool {
 	match := false
 	for serviceKey, listener := range l.subscribed {
-		intf, group, version := common.ParseServiceKey(serviceKey)
-		if serviceURL.ServiceKey() == serviceKey || common.IsAnyCondition(intf, group, version, serviceURL) {
+		if matchesServiceKey(serviceKey, serviceURL) {
 			listener.Process(
 				&config_center.ConfigChangeEvent{
-					Key:        eventType.Path,
+					Key:        eventPath,
 					Value:      serviceURL.Clone(),
-					ConfigType: eventType.Action,
+					ConfigType: action,
 				},
 			)
 			match = true
@@ -122,11 +241,51 @@ func (l *dataListener) DataChange(eventType remoting.Event) bool {
 	return match
 }
 
+func (l *dataListener) dataChangeScoped(servicePath string, gen uint64, eventType remoting.Event) bool {
+	serviceURL, ok := parseProviderURL(eventType.Path)
+	if !ok {
+		return false
+	}
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	if l.closed {
+		return false
+	}
+	w := l.watches[servicePath]
+	if w == nil || w.generation != gen {
+		return false
+	}
+	if eventType.Action == remoting.EventTypeDel {
+		delete(w.providers, eventType.Path)
+	} else {
+		w.providers[eventType.Path] = providerEntry{
+			url:   serviceURL.Clone(),
+			value: eventType.Content,
+		}
+	}
+	return l.dispatchEventLocked(eventType.Path, serviceURL, eventType.Action)
+}
+
+// DataChange processes the data change event from registry center of etcd
+func (l *dataListener) DataChange(eventType remoting.Event) bool {
+	serviceURL, ok := parseProviderURL(eventType.Path)
+	if !ok {
+		return false
+	}
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	if l.closed {
+		return false
+	}
+	return l.dispatchEventLocked(eventType.Path, serviceURL, eventType.Action)
+}
+
 // Close all subscribed listeners
 func (l *dataListener) Close() {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
 	l.closed = true
+	l.watches = make(map[string]*serviceWatch)
 	for _, listener := range l.subscribed {
 		if cl, ok := listener.(*configurationListener); ok {
 			cl.Close()
