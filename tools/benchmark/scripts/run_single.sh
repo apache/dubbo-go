@@ -16,6 +16,12 @@
 # limitations under the License.
 #
 
+# Usage: run_single.sh [framework] [payload] [serialization] [compression]
+#                      [concurrency] [call mode]
+#
+# SERVER_GOGC, SERVER_GOMEMLIMIT, SERVER_PGO, CLIENT_GOGC, CLIENT_GOMEMLIMIT
+# and CLIENT_PGO set the Go runtime and build knobs, see tuning.sh.
+
 set -e
 
 BASE_DIR=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,6 +29,9 @@ LOG_DIR="$BASE_DIR/logs"
 SEPARATOR="========================================"
 
 mkdir -p "$LOG_DIR"
+
+# shellcheck source=SCRIPTDIR/tuning.sh
+source "$(dirname "$0")/tuning.sh"
 
 cleanup() {
     echo "[INFO] Cleaning up resources..."
@@ -48,7 +57,7 @@ wait_for_port() {
     local port=$1
     local timeout=${2:-30}
     local elapsed=0
-    while [ $elapsed -lt $timeout ]; do
+    while [ $elapsed -lt "$timeout" ]; do
         if nc -z localhost "$port" 2>/dev/null; then
             return 0
         fi
@@ -73,7 +82,7 @@ echo "[INFO] Compiling server..."
 case "$FRAMEWORK" in
     dubbo-go)
         cd "$BASE_DIR/server/dubbo-go"
-        go build -o benchmark-dubbo-go .
+        go build ${SERVER_BUILD_FLAGS[@]+"${SERVER_BUILD_FLAGS[@]}"} -o benchmark-dubbo-go .
         SERVER_BIN="$BASE_DIR/server/dubbo-go/benchmark-dubbo-go"
         SERVER_PORT=20000
         ;;
@@ -97,7 +106,7 @@ esac
 
 echo "[INFO] Compiling client..."
 cd "$BASE_DIR/client"
-go build -o benchmark-client .
+go build ${CLIENT_BUILD_FLAGS[@]+"${CLIENT_BUILD_FLAGS[@]}"} -o benchmark-client .
 
 LOG_FILE="$LOG_DIR/${FRAMEWORK}_${PAYLOAD}_${SERIALIZATION}_${COMPRESSION}_${CONCURRENCY}_${CALL_MODE}.log"
 
@@ -105,10 +114,10 @@ echo ""
 echo "[INFO] Starting server..."
 case "$FRAMEWORK" in
     dubbo-go)
-        "$SERVER_BIN" --serialization "$SERIALIZATION" --compression "$COMPRESSION" --port "$SERVER_PORT" > "$LOG_FILE.server.log" 2>&1 &
+        ${SERVER_ENV[@]+"${SERVER_ENV[@]}"} "$SERVER_BIN" --serialization "$SERIALIZATION" --compression "$COMPRESSION" --port "$SERVER_PORT" > "$LOG_FILE.server.log" 2>&1 &
         ;;
     grpc)
-        "$SERVER_BIN" --port "$SERVER_PORT" > "$LOG_FILE.server.log" 2>&1 &
+        ${SERVER_ENV[@]+"${SERVER_ENV[@]}"} "$SERVER_BIN" --port "$SERVER_PORT" > "$LOG_FILE.server.log" 2>&1 &
         ;;
     dubbo-java)
         java -jar "$SERVER_BIN" > "$LOG_FILE.server.log" 2>&1 &
@@ -131,7 +140,7 @@ echo "[INFO] Server is ready"
 
 echo ""
 echo "[INFO] Starting benchmark..."
-"$BASE_DIR/client/benchmark-client" \
+${CLIENT_ENV[@]+"${CLIENT_ENV[@]}"} "$BASE_DIR/client/benchmark-client" \
     --framework "$FRAMEWORK" \
     --payload "$PAYLOAD" \
     --serialization "$SERIALIZATION" \

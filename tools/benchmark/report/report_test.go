@@ -189,6 +189,100 @@ func TestPinnedSentence(t *testing.T) {
 	assert.Contains(t, md, "| unary 1 | "+amd+" | 4 | go1.25.0 | – | – |")
 }
 
+func TestTuningSentenceAndConfig(t *testing.T) {
+	c := unaryCase{fw: "dubbo-go", size: 128, conc: 50, qps: 1, p99: 1}
+	plain := unaryJob(t, "1", amd, c)
+	tuned := unaryJob(t, "2", amd, c)
+	doc := c.json(amd)
+	doc["env"].(map[string]any)["client_tuning"] = map[string]any{"gogc": "400"}
+	doc["env"].(map[string]any)["server_tuning"] = map[string]any{"gogc": "off", "gomemlimit": "1GiB", "pgo": "server.pgo"}
+	writeJSON(t, filepath.Join(tuned, "data", c.name()+".json"), doc)
+
+	_, md := render(t, loadAll(t, "unary", plain), nil)
+	assert.NotContains(t, md, "Go runtime settings")
+	_, md = render(t, loadAll(t, "unary", plain, tuned), nil)
+	assert.Contains(t, md, "Go runtime settings of unary 2: client GOGC=400, server GOGC=off GOMEMLIMIT=1GiB PGO server.pgo.")
+
+	base := buildSummary(loadAll(t, "unary", plain, plain), "0000000000000000", "2026-12-15", "")
+	assert.Empty(t, base.Unary[0].Config.Tuning)
+	cur := buildSummary(loadAll(t, "unary", tuned, tuned), "0123456789abcdef", "2026-12-16", "")
+	assert.Equal(t, "client GOGC=400, server GOGC=off GOMEMLIMIT=1GiB PGO server.pgo", cur.Unary[0].Config.Tuning)
+	got := compare(cur, cands(base))
+	require.Len(t, got.Baselines, 1)
+	assert.Equal(t, 1, got.Baselines[0].ConfigChanged, "tuned cells are not compared with default ones")
+
+	same := compare(cur, cands(cur))
+	require.Len(t, same.Baselines, 1)
+	assert.Equal(t, 0, same.Baselines[0].ConfigChanged, "identically tuned cells compare cleanly")
+
+	other := unaryJob(t, "3", amd, c)
+	otherDoc := c.json(amd)
+	otherDoc["env"].(map[string]any)["client_tuning"] = map[string]any{"gogc": "200"}
+	writeJSON(t, filepath.Join(other, "data", c.name()+".json"), otherDoc)
+	otherSum := buildSummary(loadAll(t, "unary", other, other), "fedcba9876543210", "2026-12-17", "")
+	diff := compare(otherSum, cands(cur))
+	require.Len(t, diff.Baselines, 1)
+	assert.Equal(t, 1, diff.Baselines[0].ConfigChanged, "differently tuned cells are not compared")
+}
+
+func TestTuningMixedAcrossRuns(t *testing.T) {
+	c := unaryCase{fw: "dubbo-go", size: 128, conc: 50, qps: 1, p99: 1}
+	plain := unaryJob(t, "1", amd, c)
+	tuned := unaryJob(t, "2", amd, c)
+	doc := c.json(amd)
+	doc["env"].(map[string]any)["server_tuning"] = map[string]any{"gogc": "400"}
+	writeJSON(t, filepath.Join(tuned, "data", c.name()+".json"), doc)
+
+	base := buildSummary(loadAll(t, "unary", plain, plain), "0000000000000000", "2026-12-15", "")
+	require.True(t, base.Complete)
+	cur := buildSummary(loadAll(t, "unary", plain, tuned), "0123456789abcdef", "2026-12-16", "")
+	assert.False(t, cur.Complete, "a cell whose runs disagree on tuning makes the run incomplete")
+	assert.Equal(t, mixedTuning, cur.Unary[0].Config.Tuning)
+
+	got := compare(cur, cands(base))
+	require.Len(t, got.Baselines, 1)
+	assert.Equal(t, 1, got.Baselines[0].ConfigChanged, "a mixed cell is not compared with a default one")
+	assert.Empty(t, got.Baselines[0].QPS)
+	again := compare(cur, cands(cur))
+	require.Len(t, again.Baselines, 1)
+	assert.Equal(t, 1, again.Baselines[0].ConfigChanged, "a mixed cell is not compared with another mixed one")
+
+	_, md := render(t, loadAll(t, "unary", plain, tuned), nil)
+	assert.Contains(t, md, "- The runs of "+mdText(unaryKey{Framework: "dubbo-go", Size: 128, Concurrency: 50}.String())+
+		" used different Go runtime settings")
+	_, md = render(t, loadAll(t, "unary", tuned, tuned), nil)
+	assert.NotContains(t, md, "different Go runtime settings")
+}
+
+func TestTuningSentenceScopesFrameworks(t *testing.T) {
+	goCase := unaryCase{fw: "dubbo-go", size: 128, conc: 50, qps: 1, p99: 1}
+	grpcCase := unaryCase{fw: "grpc", size: 128, conc: 50, qps: 1, p99: 1}
+	javaCase := unaryCase{fw: "dubbo-java", size: 128, conc: 50, qps: 1, p99: 1}
+
+	makeJob := func(runID string) string {
+		dir := unaryJob(t, runID, amd, goCase, grpcCase, javaCase)
+		goDoc := goCase.json(amd)
+		goDoc["env"].(map[string]any)["client_tuning"] = map[string]any{"gogc": "400"}
+		goDoc["env"].(map[string]any)["server_tuning"] = map[string]any{"gogc": "400", "pgo": "server_v1.pgo"}
+		writeJSON(t, filepath.Join(dir, "data", goCase.name()+".json"), goDoc)
+
+		grpcDoc := grpcCase.json(amd)
+		grpcDoc["env"].(map[string]any)["client_tuning"] = map[string]any{"gogc": "400"}
+		grpcDoc["env"].(map[string]any)["server_tuning"] = map[string]any{"gogc": "400"}
+		writeJSON(t, filepath.Join(dir, "data", grpcCase.name()+".json"), grpcDoc)
+
+		javaDoc := javaCase.json(amd)
+		javaDoc["env"].(map[string]any)["client_tuning"] = map[string]any{"gogc": "400"}
+		writeJSON(t, filepath.Join(dir, "data", javaCase.name()+".json"), javaDoc)
+		return dir
+	}
+
+	_, md := render(t, loadAll(t, "unary", makeJob("1"), makeJob("2")), nil)
+	assert.Contains(t, md, "Go runtime settings of unary 1, unary 2 (dubbo-go): client GOGC=400, server GOGC=400 PGO server\\_v1.pgo.")
+	assert.Contains(t, md, "Go runtime settings of unary 1, unary 2 (grpc): client GOGC=400, server GOGC=400.")
+	assert.Contains(t, md, "Go runtime settings of unary 1, unary 2 (dubbo-java): client GOGC=400.")
+}
+
 func TestUnaryFailures(t *testing.T) {
 	runs := loadAll(t, "unary",
 		unaryJob(t, "1", amd,

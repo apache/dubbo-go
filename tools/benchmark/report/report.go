@@ -300,8 +300,63 @@ func (r *report) environment() {
 		pinned = pinned && run.Machine.Pinned != nil && *run.Machine.Pinned
 	}
 	r.printf("\n")
+	r.tunings(runs)
 	if pinned {
 		r.printf("In every job `scripts/common.sh` pinned the server and the client to separate halves of the physical cores; the servers ran one after another.\n\n")
+	}
+}
+
+// tunings names the GC settings and PGO profiles the jobs ran with, when
+// some job left the Go defaults. When a tuning applies to only some frameworks
+// in a job, those frameworks are named alongside the jobs.
+func (r *report) tunings(runs []*run) {
+	type groupKey struct {
+		tuning     string
+		frameworks string
+	}
+	var order []groupKey
+	jobs := map[groupKey][]string{}
+	for _, run := range runs {
+		allFws := map[string]bool{}
+		byTuning := map[string][]string{}
+		var runTunings []string
+		for _, res := range run.Results {
+			if res.Params.Framework != "" {
+				allFws[res.Params.Framework] = true
+			}
+			t := res.tuning()
+			if t == "" {
+				continue
+			}
+			if !slices.Contains(runTunings, t) {
+				runTunings = append(runTunings, t)
+			}
+			if res.Params.Framework != "" && !slices.Contains(byTuning[t], res.Params.Framework) {
+				byTuning[t] = append(byTuning[t], res.Params.Framework)
+			}
+		}
+		for _, t := range runTunings {
+			fws := byTuning[t]
+			fwLabel := ""
+			if len(allFws) > 1 && len(fws) > 0 && len(fws) < len(allFws) {
+				slices.SortFunc(fws, frameworkOrder)
+				fwLabel = strings.Join(fws, ", ")
+			}
+			k := groupKey{tuning: t, frameworks: fwLabel}
+			if !slices.Contains(order, k) {
+				order = append(order, k)
+			}
+			if !slices.Contains(jobs[k], run.Label) {
+				jobs[k] = append(jobs[k], run.Label)
+			}
+		}
+	}
+	for _, k := range order {
+		scope := strings.Join(jobs[k], ", ")
+		if k.frameworks != "" {
+			scope += " (" + k.frameworks + ")"
+		}
+		r.printf("Go runtime settings of %s: %s.\n\n", mdText(scope), mdText(k.tuning))
 	}
 }
 
@@ -351,6 +406,7 @@ func buildSummary(runs []*run, commit, date, runURL string) *summary {
 				cell.Config = cellConfig{
 					Load: p.Load, Serialization: p.Serialization, Compression: p.Compression,
 					Warmup: p.Warmup, Duration: p.Duration, ResultSchemaVersion: res.SchemaVersion,
+					Tuning: res.tuning(),
 				}
 			}
 			sr := summaryRun{
@@ -363,9 +419,31 @@ func buildSummary(runs []*run, commit, date, runURL string) *summary {
 			s.Complete = s.Complete && sr.clean()
 			cell.Runs = append(cell.Runs, sr)
 		}
+		if tuningMixed(idx, k) {
+			cell.Config.Tuning = mixedTuning
+			s.Complete = false
+		}
 		s.Unary = append(s.Unary, cell)
 	}
 	return s
+}
+
+// tuningMixed reports whether the runs of a cell used different Go runtime
+// settings.
+func tuningMixed(idx []map[unaryKey]*result, k unaryKey) bool {
+	var first *result
+	for _, m := range idx {
+		res := m[k]
+		if res == nil {
+			continue
+		}
+		if first == nil {
+			first = res
+		} else if res.tuning() != first.tuning() {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *report) unary() {
@@ -466,6 +544,16 @@ func (r *report) unaryNotes(idx []map[unaryKey]*result, keys []unaryKey, dups []
 	}
 	for _, d := range dups {
 		notes = append(notes, "- "+mdText(d)+".")
+	}
+	var mixed []string
+	for _, k := range keys {
+		if tuningMixed(idx, k) {
+			mixed = append(mixed, k.String())
+		}
+	}
+	if len(mixed) > 0 {
+		notes = append(notes, "- The runs of "+mdText(strings.Join(mixed, ", "))+
+			" used different Go runtime settings; their means mix them, and later runs do not compare with them.")
 	}
 	if r.spreadSeen {
 		notes = append(notes, fmt.Sprintf("- %s marks a value whose runs differ by more than %.0f%%.", spreadMark, spreadLimit*100))
