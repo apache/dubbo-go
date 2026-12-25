@@ -109,3 +109,36 @@ func TestBuildAccessLogDataSkipsNonStringAttachments(t *testing.T) {
 	assert.NotContains(t, data, constant.LocalAddr)
 	assert.NotContains(t, data, constant.RemoteAddr)
 }
+
+// A null argument sent to an any or []any parameter reaches the filter as an untyped nil.
+func TestInvokeWithNilArgument(t *testing.T) {
+	url, err := common.NewURL("dubbo://:20000/UserProvider?accesslog=true")
+	require.NoError(t, err)
+
+	tests := []struct {
+		name      string
+		args      []any
+		wantArgs  string
+		wantTypes string
+	}{
+		{name: "only", args: []any{nil}, wantArgs: "nil", wantTypes: "nil"},
+		{name: "first", args: []any{nil, "Hello"}, wantArgs: "nil,Hello", wantTypes: "nil,string"},
+		{name: "last", args: []any{"OK", nil}, wantArgs: "OK,nil", wantTypes: "string,nil"},
+		{name: "none", args: []any{"OK", "Hello"}, wantArgs: "OK,Hello", wantTypes: "string,string"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			filter := &Filter{logChan: make(chan Data, 1)}
+			inv := invocation.NewRPCInvocation("MethodName", tt.args, nil)
+
+			require.NotPanics(t, func() {
+				filter.Invoke(context.Background(), base.NewBaseInvoker(url), inv)
+			})
+
+			logged := <-filter.logChan
+			assert.Equal(t, tt.wantArgs, logged.data[Arguments])
+			assert.Equal(t, tt.wantTypes, logged.data[Types])
+		})
+	}
+}
