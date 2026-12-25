@@ -34,6 +34,7 @@ import (
 
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
+	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	hessianstream "dubbo.apache.org/dubbo-go/v3/serialization/hessian2"
 )
 
@@ -860,7 +861,7 @@ func TestBuildServerSidePackageBody(t *testing.T) {
 			Body: req,
 		}
 
-		buildServerSidePackageBody(pkg)
+		require.NoError(t, buildServerSidePackageBody(pkg))
 
 		body, ok := pkg.GetBody().(map[string]any)
 		assert.True(t, ok)
@@ -874,8 +875,22 @@ func TestBuildServerSidePackageBody(t *testing.T) {
 			Body: []any{},
 		}
 
-		buildServerSidePackageBody(pkg)
+		require.NoError(t, buildServerSidePackageBody(pkg))
 		// Should not panic
+	})
+
+	t.Run("rejects fields of the wrong type", func(t *testing.T) {
+		cases := map[string][]any{
+			"path":       {"2.0.2", int32(1), "", "m", "", []any{}, map[string]any{}},
+			"args":       {"2.0.2", "p", "", "m", "", "x", map[string]any{}},
+			"attachment": {"2.0.2", "p", "", "m", "", []any{}, map[string]any{constant.GroupKey: int32(1)}},
+		}
+		for name, body := range cases {
+			t.Run(name, func(t *testing.T) {
+				pkg := &DubboPackage{Body: body}
+				require.Error(t, buildServerSidePackageBody(pkg))
+			})
+		}
 	})
 }
 
