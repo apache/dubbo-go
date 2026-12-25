@@ -205,12 +205,11 @@ func (l *dataListener) replayProviders(servicePath string, subURL *common.URL, l
 }
 
 func parseProviderURL(eventPath string) (*common.URL, bool) {
-	index := strings.Index(eventPath, "/providers/")
-	if index == -1 {
+	_, rawURL, ok := strings.Cut(eventPath, "/providers/")
+	if !ok {
 		logger.Warnf("[Registry][Etcdv3] listen with no url, event.path=%v", eventPath)
 		return nil, false
 	}
-	rawURL := eventPath[index+len("/providers/"):]
 	serviceURL, err := common.NewURL(rawURL)
 	if err != nil {
 		logger.Warnf("[Registry][Etcdv3] listen NewURL, path=%s err=%v", eventPath, err)
@@ -286,6 +285,41 @@ func (l *dataListener) findReplacementByInvokerKey(providers map[string]provider
 	return "", providerEntry{}, false
 }
 
+func (l *dataListener) dispatchSnapshotDeletionsLocked(
+	previous, current map[string]providerEntry,
+	curInvokerCounts map[string]int,
+) {
+	for _, key := range sortedProviderKeys(previous) {
+		if _, exists := current[key]; exists {
+			continue
+		}
+		prevEntry := previous[key]
+		if curInvokerCounts[prevEntry.url.GetCacheInvokerMapKey()] == 0 {
+			l.dispatchEventLocked(key, prevEntry.url, remoting.EventTypeDel)
+		}
+	}
+}
+
+func (l *dataListener) dispatchSnapshotUpsertsLocked(
+	previous, current map[string]providerEntry,
+	prevInvokerCounts map[string]int,
+) {
+	for _, key := range sortedProviderKeys(current) {
+		curEntry := current[key]
+		if prevEntry, existed := previous[key]; existed {
+			if curEntry.value != prevEntry.value {
+				l.dispatchEventLocked(key, curEntry.url, remoting.EventTypeUpdate)
+			}
+			continue
+		}
+		action := remoting.EventTypeAdd
+		if prevInvokerCounts[curEntry.url.GetCacheInvokerMapKey()] > 0 {
+			action = remoting.EventTypeUpdate
+		}
+		l.dispatchEventLocked(key, curEntry.url, action)
+	}
+}
+
 func (l *dataListener) reconcileSnapshotScoped(servicePath string, gen uint64, events []remoting.Event) {
 	current := parseSnapshotProviders(events)
 
@@ -300,36 +334,8 @@ func (l *dataListener) reconcileSnapshotScoped(servicePath string, gen uint64, e
 	}
 
 	previous := w.providers
-	prevInvokerCounts := countInvokerKeys(previous)
-	curInvokerCounts := countInvokerKeys(current)
-
-	// Emit deletions first (only when no replacement entry shares the same Invoker key).
-	for _, key := range sortedProviderKeys(previous) {
-		if _, exists := current[key]; exists {
-			continue
-		}
-		prevEntry := previous[key]
-		if curInvokerCounts[prevEntry.url.GetCacheInvokerMapKey()] == 0 {
-			l.dispatchEventLocked(key, prevEntry.url, remoting.EventTypeDel)
-		}
-	}
-
-	// Emit additions and updates in deterministic key order.
-	for _, key := range sortedProviderKeys(current) {
-		curEntry := current[key]
-		if prevEntry, existed := previous[key]; existed {
-			if curEntry.value != prevEntry.value {
-				l.dispatchEventLocked(key, curEntry.url, remoting.EventTypeUpdate)
-			}
-			continue
-		}
-		if prevInvokerCounts[curEntry.url.GetCacheInvokerMapKey()] > 0 {
-			l.dispatchEventLocked(key, curEntry.url, remoting.EventTypeUpdate)
-		} else {
-			l.dispatchEventLocked(key, curEntry.url, remoting.EventTypeAdd)
-		}
-	}
-
+	l.dispatchSnapshotDeletionsLocked(previous, current, countInvokerKeys(current))
+	l.dispatchSnapshotUpsertsLocked(previous, current, countInvokerKeys(previous))
 	w.providers = current
 }
 

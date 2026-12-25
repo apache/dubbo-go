@@ -75,20 +75,21 @@ func waitReconnectBackoff(done <-chan struct{}, backoff time.Duration) bool {
 // HandleClientRestart keeps the connection between client and server
 // This method should be used only once. You can use handleClientRestart() in package registry.
 func HandleClientRestart(r clientFacade) {
-	defer r.WaitGroup().Done()
+	defer func() {
+		logger.Warn("[Remoting][Etcdv3] reconnectETCDV3 goroutine exit now")
+		r.WaitGroup().Done()
+	}()
 	backoff := reconnectInitialBackoff
 	for {
 		if ctxDone := clientCtxDone(r); ctxDone != nil {
 			select {
 			case <-ctxDone:
 			case <-r.Done():
-				logger.Warn("[Remoting][Etcdv3] reconnectETCDV3 goroutine exit now")
 				return
 			}
 		}
 
 		if !r.IsAvailable() {
-			logger.Warn("[Remoting][Etcdv3] reconnectETCDV3 goroutine exit now")
 			return
 		}
 		if r.RestartCallBack() {
@@ -96,7 +97,6 @@ func HandleClientRestart(r clientFacade) {
 			continue
 		}
 		if !waitReconnectBackoff(r.Done(), backoff) {
-			logger.Warn("[Remoting][Etcdv3] reconnectETCDV3 goroutine exit now")
 			return
 		}
 		backoff = min(backoff*2, reconnectMaxBackoff)
