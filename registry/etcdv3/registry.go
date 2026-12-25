@@ -197,14 +197,6 @@ func (r *etcdV3Registry) CreatePath(k string) error {
 
 // DoSubscribe actually subscribe the provider URL
 func (r *etcdV3Registry) DoSubscribe(conf *common.URL) (registry.Listener, error) {
-	return r.getListener(conf)
-}
-
-func (r *etcdV3Registry) DoUnsubscribe(conf *common.URL) (registry.Listener, error) {
-	return r.getCloseListener(conf)
-}
-
-func (r *etcdV3Registry) getListener(conf *common.URL) (*configurationListener, error) {
 	r.listenerLock.RLock()
 	dataListener := r.dataListener
 	eventListener := r.listener
@@ -255,7 +247,7 @@ func (r *etcdV3Registry) getListener(conf *common.URL) (*configurationListener, 
 	return etcdListener, nil
 }
 
-func (r *etcdV3Registry) getCloseListener(conf *common.URL) (*configurationListener, error) {
+func (r *etcdV3Registry) DoUnsubscribe(conf *common.URL) (registry.Listener, error) {
 	r.listenerLock.RLock()
 	dataListener := r.dataListener
 	eventListener := r.listener
@@ -291,6 +283,10 @@ func (r *etcdV3Registry) getCloseListener(conf *common.URL) (*configurationListe
 		)
 	}
 
+	// A typed nil would cause BaseRegistry.UnSubscribe to call Close on nil.
+	if etcdListener == nil {
+		return nil, nil
+	}
 	return etcdListener, nil
 }
 

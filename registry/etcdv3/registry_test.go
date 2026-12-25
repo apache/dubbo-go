@@ -200,8 +200,9 @@ func TestDoSubscribeErrorDoesNotLeakWaitGroup(t *testing.T) {
 
 	// Case 1: listener and client are nil
 	r1 := &etcdV3Registry{dataListener: NewRegistryDataListener()}
-	_, err := r1.DoSubscribe(conf)
+	listener, err := r1.DoSubscribe(conf)
 	require.Error(t, err)
+	assert.True(t, listener == nil, "expected a nil Listener interface")
 	assert.Contains(t, err.Error(), "etcd client broken")
 	r1.WaitGroup().Wait()
 
@@ -338,8 +339,9 @@ func TestDoUnsubscribeNilEventListener(t *testing.T) {
 	cl := NewConfigurationListener(r, conf)
 	r.dataListener.SubscribeURL(conf, cl)
 
-	_, err := r.DoUnsubscribe(conf)
+	listener, err := r.DoUnsubscribe(conf)
 	require.Error(t, err)
+	assert.True(t, listener == nil, "expected a nil Listener interface")
 	assert.Contains(t, err.Error(), "etcd event listener is null")
 	// Should not have closed or removed the subscribed listener when failing pre-check
 	assert.False(t, cl.isClosed.Load())
@@ -356,7 +358,18 @@ func TestDoUnsubscribeNotSubscribed(t *testing.T) {
 
 	listener, err := r.DoUnsubscribe(conf)
 	require.NoError(t, err)
-	assert.Nil(t, listener)
+	// BaseRegistry.UnSubscribe uses this comparison before calling Close.
+	assert.True(t, listener == nil, "expected a nil Listener interface")
+}
+
+func TestUnsubscribeTwice(t *testing.T) {
+	r := newTestEtcdV3Registry(t)
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?interface=com.example.Service")
+	require.NoError(t, err)
+	_, err = r.DoSubscribe(conf)
+	require.NoError(t, err)
+	require.NoError(t, r.UnSubscribe(conf, nil))
+	require.NoError(t, r.UnSubscribe(conf, nil))
 }
 
 func TestDoUnsubscribeAlreadyClosed(t *testing.T) {
