@@ -113,6 +113,7 @@ func newDualTransport(
 		TLSClientConfig:  tlsConfig,
 		ReadIdleTimeout:  keepAliveInterval,
 		PingTimeout:      keepAliveTimeout,
+		IdleConnTimeout:  clientIdleConnTimeout,
 		MaxReadFrameSize: maxFrameSize,
 		DialTLSContext:   dialHTTP2TLS,
 	}
