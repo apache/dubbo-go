@@ -39,17 +39,18 @@ import (
 
 func TestResponseExceptionKind(t *testing.T) {
 	for status, want := range map[uint8]rpcerror.Kind{
-		impl.Response_OK:                  rpcerror.KindBusiness,
-		impl.Response_SERIALIZATION_ERROR: rpcerror.KindCodec,
-		impl.Response_CLIENT_TIMEOUT:      rpcerror.KindTimeout,
-		impl.Response_SERVER_TIMEOUT:      rpcerror.KindTimeout,
-		impl.Response_SERVICE_NOT_FOUND:   rpcerror.KindServiceUnavailable,
-		impl.Response_BAD_REQUEST:         rpcerror.KindCodec,
-		impl.Response_BAD_RESPONSE:        rpcerror.KindCodec,
-		impl.Response_SERVICE_ERROR:       rpcerror.KindUnknown,
-		impl.Response_SERVER_ERROR:        rpcerror.KindUnknown,
-		impl.Response_CLIENT_ERROR:        rpcerror.KindUnknown,
-		0:                                 rpcerror.KindUnknown,
+		impl.Response_OK:                                rpcerror.KindBusiness,
+		impl.Response_SERIALIZATION_ERROR:               rpcerror.KindCodec,
+		impl.Response_CLIENT_TIMEOUT:                    rpcerror.KindTimeout,
+		impl.Response_SERVER_TIMEOUT:                    rpcerror.KindTimeout,
+		impl.Response_SERVICE_NOT_FOUND:                 rpcerror.KindServiceUnavailable,
+		impl.Response_BAD_REQUEST:                       rpcerror.KindCodec,
+		impl.Response_BAD_RESPONSE:                      rpcerror.KindCodec,
+		impl.Response_SERVICE_ERROR:                     rpcerror.KindNetwork,
+		impl.Response_SERVER_ERROR:                      rpcerror.KindUnknown,
+		impl.Response_CLIENT_ERROR:                      rpcerror.KindUnknown,
+		impl.Response_SERVER_THREADPOOL_EXHAUSTED_ERROR: rpcerror.KindNetwork,
+		0: rpcerror.KindUnknown,
 	} {
 		assert.Equal(t, want, responseExceptionKind(status), "status %d", status)
 	}
@@ -80,11 +81,13 @@ func encodeDecodeResponse(t *testing.T, id int64, status uint8, err error) *remo
 
 func TestDecodeResponseClassifiesStatus(t *testing.T) {
 	for status, want := range map[uint8]rpcerror.Kind{
-		impl.Response_SERIALIZATION_ERROR: rpcerror.KindCodec,
-		impl.Response_SERVER_TIMEOUT:      rpcerror.KindTimeout,
-		impl.Response_SERVICE_NOT_FOUND:   rpcerror.KindServiceUnavailable,
-		impl.Response_BAD_REQUEST:         rpcerror.KindCodec,
-		impl.Response_SERVER_ERROR:        rpcerror.KindUnknown,
+		impl.Response_SERIALIZATION_ERROR:               rpcerror.KindCodec,
+		impl.Response_SERVER_TIMEOUT:                    rpcerror.KindTimeout,
+		impl.Response_SERVICE_NOT_FOUND:                 rpcerror.KindServiceUnavailable,
+		impl.Response_BAD_REQUEST:                       rpcerror.KindCodec,
+		impl.Response_SERVER_ERROR:                      rpcerror.KindUnknown,
+		impl.Response_SERVICE_ERROR:                     rpcerror.KindNetwork,
+		impl.Response_SERVER_THREADPOOL_EXHAUSTED_ERROR: rpcerror.KindNetwork,
 	} {
 		rsp := encodeDecodeResponse(t, int64(status), status, errors.New("boom"))
 		assert.Equal(t, want, rsp.Kind, "status %d", status)
