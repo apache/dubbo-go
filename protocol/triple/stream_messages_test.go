@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -266,13 +267,17 @@ func streamCounts(span sdktrace.ReadOnlySpan) [2]int64 {
 	return counts
 }
 
-func hasTimeToFirstResponse(span sdktrace.ReadOnlySpan) bool {
+func requireTimeToFirstResponse(t *testing.T, span sdktrace.ReadOnlySpan, want bool) {
+	t.Helper()
 	for _, attr := range span.Attributes() {
 		if string(attr.Key) == constant.DubboStreamTimeToFirstResponseKey {
-			return attr.Value.AsFloat64() > 0
+			require.True(t, want, "unexpected first response time on %s span", span.SpanKind())
+			require.Equal(t, attribute.FLOAT64, attr.Value.Type())
+			require.GreaterOrEqual(t, attr.Value.AsFloat64(), 0.0)
+			return
 		}
 	}
-	return false
+	require.False(t, want, "missing first response time on %s span", span.SpanKind())
 }
 
 func spanOfKind(t *testing.T, spans []sdktrace.ReadOnlySpan, kind trace.SpanKind) sdktrace.ReadOnlySpan {
@@ -399,8 +404,8 @@ func TestTripleStreamMessageCounts(t *testing.T) {
 			consumer, provider := spanOfKind(t, ended, trace.SpanKindClient), spanOfKind(t, ended, trace.SpanKindServer)
 			require.Equal(t, test.wantConsumer, streamCounts(consumer), "consumer requests, responses")
 			require.Equal(t, test.wantProvider, streamCounts(provider), "provider requests, responses")
-			require.True(t, hasTimeToFirstResponse(consumer))
-			require.Equal(t, test.wantProvider[1] > 0, hasTimeToFirstResponse(provider))
+			requireTimeToFirstResponse(t, consumer, test.wantConsumer[1] > 0)
+			requireTimeToFirstResponse(t, provider, test.wantProvider[1] > 0)
 		})
 	}
 }

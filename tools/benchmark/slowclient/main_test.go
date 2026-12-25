@@ -36,6 +36,7 @@ import (
 
 import (
 	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/generate"
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/response"
 	benchmark "dubbo.apache.org/dubbo-go/v3/tools/benchmark/proto"
 )
 
@@ -82,6 +83,9 @@ var (
 )
 
 func TestHoldOneCountsAResetDuringTheHold(t *testing.T) {
+	// Initialize the shared payload before the send timeout starts. Under
+	// -race, building it can outlast the timeout and fail the first Recv.
+	response.Bytes(int(stalledReq.GetChunkSize()))
 	srv := &server{giveUp: 100 * time.Millisecond, gaveUp: make(chan time.Time, 1)}
 	cli := dial(t, srv)
 	c := newCounters()

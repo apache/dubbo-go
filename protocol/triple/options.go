@@ -55,6 +55,38 @@ func NewOptions(opts ...Option) *Options {
 
 type Option func(*Options)
 
+// WithInitialWindowSize sets the server's HTTP/2 receive window per stream
+// in bytes. The default is 4 MiB.
+func WithInitialWindowSize(size int64) Option {
+	return func(opts *Options) {
+		opts.Triple.InitialWindowSize = &size
+	}
+}
+
+// WithConnectionInitialWindowSize sets the server's HTTP/2 receive window
+// per connection in bytes. The default is 4 MiB.
+func WithConnectionInitialWindowSize(size int64) Option {
+	return func(opts *Options) {
+		opts.Triple.ConnectionInitialWindowSize = &size
+	}
+}
+
+// WithH2CReadBufferSize sets the server's extra read buffer per cleartext
+// HTTP/2 connection in bytes. Zero disables it. The default is 32 KiB.
+func WithH2CReadBufferSize(size int64) Option {
+	return func(opts *Options) {
+		opts.Triple.H2CReadBufferSize = &size
+	}
+}
+
+// WithMaxFrameSize sets the largest incoming HTTP/2 frame payload in bytes
+// for the new Triple client. The default is 64 KiB.
+func WithMaxFrameSize(size int64) Option {
+	return func(opts *Options) {
+		opts.Triple.MaxFrameSize = &size
+	}
+}
+
 // ServerCompressMinBytesParam overrides the server response compression
 // threshold for one exported service. It takes precedence over protocol-level
 // configuration and the default value.

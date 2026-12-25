@@ -44,6 +44,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/global"
+	"dubbo.apache.org/dubbo-go/v3/internal/tripleconfig"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/http3config"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/transportstat"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/openapi"
@@ -219,14 +220,17 @@ func (s *Server) run(callProtocol string, tlsConf *tls.Config, epoch uint32) err
 }
 
 // ServerHTTP2Config returns the HTTP/2 keepalive and flow-control settings of
-// a Triple server configured with tripleConf, or an error if its keepalive
-// durations cannot be parsed. Like the client, the server pings a connection
+// a Triple server configured with tripleConf, or an error for invalid settings.
+// Like the client, the server pings a connection
 // that has received nothing for KeepAliveInterval and closes it when no reply
 // arrives within KeepAliveTimeout, which cancels the handlers of a consumer
-// that has gone away without closing its connection. The flow-control settings
-// widen the connection and stream receive windows. Both the cleartext and the
+// that has gone away without closing its connection. Both the cleartext and the
 // TLS servers read these settings from http.Server.
 func ServerHTTP2Config(tripleConf *global.TripleConfig) (*http.HTTP2Config, error) {
+	sizes := tripleconfig.Sizes(tripleConf)
+	if err := sizes.Validate(); err != nil {
+		return nil, err
+	}
 	interval, timeout := constant.DefaultKeepAliveInterval, constant.DefaultKeepAliveTimeout
 	if tripleConf != nil {
 		if tripleConf.KeepAliveInterval != "" {
@@ -249,19 +253,12 @@ func ServerHTTP2Config(tripleConf *global.TripleConfig) (*http.HTTP2Config, erro
 		return nil, fmt.Errorf("invalid triple keep-alive-timeout %q: %w", timeout, err)
 	}
 	return &http.HTTP2Config{
-		SendPingTimeout: sendPingTimeout,
-		PingTimeout:     pingTimeout,
-		// net/http defaults both flow-control windows to 1 MiB, which a
-		// hundred concurrent 16 KiB requests already exhaust.
-		MaxReceiveBufferPerConnection: serverReceiveWindow,
-		MaxReceiveBufferPerStream:     serverReceiveWindow,
+		SendPingTimeout:               sendPingTimeout,
+		PingTimeout:                   pingTimeout,
+		MaxReceiveBufferPerConnection: int(sizes.ConnectionWindow),
+		MaxReceiveBufferPerStream:     int(sizes.StreamWindow),
 	}, nil
 }
-
-// serverReceiveWindow is the HTTP/2 flow-control window of a Triple server,
-// for a connection and for each of its streams: the most request data a client
-// may send before the server reads it.
-const serverReceiveWindow = 4 << 20
 
 func (s *Server) startHttp2(tlsConf *tls.Config, epoch uint32) error {
 	http2Conf, err := ServerHTTP2Config(s.tripleConfig)
@@ -302,7 +299,7 @@ func (s *Server) startHttp2(tlsConf *tls.Config, epoch uint32) error {
 		return nil
 	}
 	if tlsConf == nil {
-		ln = &h2cBufferedListener{Listener: ln}
+		ln = bufferH2CReads(ln, int(tripleconfig.Sizes(s.tripleConfig).H2CReadBuffer))
 	}
 	ln = transportstat.Listener(ln, &transportstat.ProviderConnections)
 

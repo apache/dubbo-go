@@ -87,6 +87,9 @@ func TestRunOpenLoopSeparatesFailures(t *testing.T) {
 	var n atomic.Int64
 	stats, err := RunOpenLoop(context.Background(), openConfig(1000, 300*time.Millisecond), func(context.Context) error {
 		if n.Add(1)%2 == 0 {
+			// An immediate error can finish in the same clock tick. Give
+			// failed calls measurable latency for the FailureMax assertion.
+			time.Sleep(time.Millisecond)
 			return errors.New("boom")
 		}
 		return nil

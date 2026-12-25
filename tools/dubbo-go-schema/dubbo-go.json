@@ -193,6 +193,23 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "initial-window-size": {
+          "type": "integer", "minimum": 1, "maximum": 2147483647, "default": 4194304,
+          "description": "Server HTTP/2 receive window per stream in bytes. Windows much smaller than a message reduce throughput while the sender waits for WINDOW_UPDATE."
+        },
+        "connection-initial-window-size": {
+          "type": "integer", "minimum": 65535, "maximum": 2147483647, "default": 4194304,
+          "description": "Server HTTP/2 receive window in bytes shared by all streams on one connection."
+        },
+        "h2c-read-buffer-size": {
+          "type": "integer", "default": 32768,
+          "anyOf": [{ "enum": [0] }, { "minimum": 16, "maximum": 1048576 }],
+          "description": "Extra read buffer in bytes per cleartext HTTP/2 connection. Zero disables buffering."
+        },
+        "max-frame-size": {
+          "type": "integer", "minimum": 16384, "maximum": 16777215, "default": 65536,
+          "description": "Maximum incoming HTTP/2 frame payload in bytes advertised by the new Triple client. Does not affect legacy generated clients or RPC message limits."
+        },
         "max-server-send-msg-size": { "type": "string" },
         "max-server-recv-msg-size": { "type": "string" },
         "server-compress-on-accept": { "type": "boolean", "default": false },

@@ -296,11 +296,14 @@ func (m *streamMessages) setAttributes(span trace.Span) {
 	if m == nil {
 		return
 	}
+	responses := m.responses.Load()
 	span.SetAttributes(
 		attribute.Int64(constant.DubboStreamRequestMessagesKey, m.requests.Load()),
-		attribute.Int64(constant.DubboStreamResponseMessagesKey, m.responses.Load()),
+		attribute.Int64(constant.DubboStreamResponseMessagesKey, responses),
 	)
-	if first := m.firstResponse.Load(); first > 0 {
-		span.SetAttributes(attribute.Float64(constant.DubboStreamTimeToFirstResponseKey, time.Duration(first).Seconds()))
+	// A response within the same clock tick has a valid duration of zero.
+	if responses > 0 {
+		first := time.Duration(m.firstResponse.Load())
+		span.SetAttributes(attribute.Float64(constant.DubboStreamTimeToFirstResponseKey, first.Seconds()))
 	}
 }
