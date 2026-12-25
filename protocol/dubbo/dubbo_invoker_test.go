@@ -97,6 +97,31 @@ func TestGetTimeoutBareMsOverflowBoundary(t *testing.T) {
 	assert.Equal(t, 10*time.Second, invoker.getTimeout(inv))
 }
 
+func TestGetTimeoutMethodTimeout(t *testing.T) {
+	tests := []struct {
+		methodTimeout string
+		want          time.Duration
+	}{
+		{"1s", time.Second},
+		{"1000", time.Second},
+		// an invalid method timeout keeps the reference timeout
+		{"1sec", 10 * time.Second},
+		{"-1000", 10 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.methodTimeout, func(t *testing.T) {
+			url, err := common.NewURL("dubbo://127.0.0.1:20880/org.apache.dubbo.UserProvider?timeout=10s&methods.Echo.timeout=" + tt.methodTimeout)
+			require.NoError(t, err)
+
+			invoker := NewDubboInvoker(url, nil)
+			inv := invocation.NewRPCInvocation("Echo", nil, nil)
+
+			assert.Equal(t, tt.want, invoker.getTimeout(inv))
+			assert.Equal(t, strconv.FormatInt(tt.want.Milliseconds(), 10), inv.GetAttachmentWithDefaultValue(constant.TimeoutKey, ""))
+		})
+	}
+}
+
 //
 //import (
 //	"bytes"
