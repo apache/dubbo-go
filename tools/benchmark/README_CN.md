@@ -55,6 +55,7 @@ tools/benchmark
 │   └── grpc/                # gRPC服务端
 │       └── main.go
 ├── slowclient/              # 停止读取的慢客户端
+├── stream_ab/               # 对比 Triple 流式写缓冲开启和关闭时的性能
 ├── report/                  # Benchmark 工作流的 markdown 报告
 ├── proto/                   # 协议定义和生成的代码
 │   ├── benchmark.proto      # Protobuf定义文件
@@ -286,6 +287,45 @@ SLOW_STREAMS="0 50 200" SEND_TIMEOUTS="0 2s" ./scripts/run_stream.sh dubbo-go
 Dubbo-Go 服务端用 RST_STREAM 重置超时的流，gRPC 客户端在 `reset_codes` 中记为 `Internal`。
 对比不同慢流数量下正常流的 `ttft_ms` 和 `chunk_gap_ms` P99，以及服务端 goroutine：
 卡住的流会一直占用 handler，直到发送超时将其重置，或客户端主动放弃。
+
+## Triple 流式写缓冲对比（`stream_ab`）
+
+用 `stream_ab` 测量发送小消息时客户端写缓冲对吞吐量和尾延迟的影响。
+每个工作协程通过 h2c 打开一条 Triple 双向流，发送 `-msgs` 条消息，关闭发送端，再读完所有响应。
+
+在第一个终端进入 `tools/benchmark` 目录，启动 Dubbo-Go 服务端。
+
+```bash
+go run ./server/dubbo-go -port 20000 -serialization protobuf -compression none
+```
+
+在第二个终端进入同一目录，先运行探测命令。看到 `PROBE OK` 后，保持服务端不变，
+只切换 `-buffering`，依次运行两组压测。
+
+```bash
+go run ./stream_ab -probe
+go run ./stream_ab -buffering=false -concurrency=4 -warmup=1s -duration=5s
+go run ./stream_ab -buffering=true -concurrency=4 -warmup=1s -duration=5s
+```
+
+| 参数 | 说明 | 默认值 |
+|------|------|--------|
+| `-addr` | Dubbo-Go 服务端地址 | `127.0.0.1:20000` |
+| `-buffering` | 是否开启客户端写缓冲 | `true` |
+| `-payload` | 每条消息的负载字节数 | `128` |
+| `-msgs` | 每条流发送的消息数 | `128` |
+| `-concurrency` | 并发工作协程数 | `50` |
+| `-warmup` | 测量前的预热时长 | `10s` |
+| `-duration` | 预热后的测量时长 | `60s` |
+| `-timeout` | 单条流从开始到结束的超时时间 | `90s` |
+| `-probe` | 只运行一条流，输出探测结果或具体错误后退出 | `false` |
+
+先检查 `Failure`，再对比两组的 `QPS`（每秒成功完成的流数）和 `P99`
+（成功流的端到端耗时的第 99 百分位数，单位为毫秒）。
+`message throughput` 等于 `QPS × msgs`。例如，每秒完成 100 条流，每条流发送 128 条消息，
+即每秒发送 12,800 条消息。
+`payload throughput` 只统计客户端发送的负载
+（`QPS × msgs × payload / 1024²`，输出标为 `MB/s`）。
 
 ## 命令行参数
 

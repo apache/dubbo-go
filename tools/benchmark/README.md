@@ -55,6 +55,7 @@ tools/benchmark
 │   └── grpc/                # gRPC server
 │       └── main.go
 ├── slowclient/              # Holds streams unread, like a stalled consumer
+├── stream_ab/               # Compare buffered and unbuffered Triple stream writes
 ├── report/                  # Markdown report of the Benchmark workflow
 ├── proto/                   # Protocol definitions and generated code
 │   ├── benchmark.proto      # Protobuf definition
@@ -328,6 +329,47 @@ gRPC clients report as `Internal` in `reset_codes`.
 Compare the normal streams' `ttft_ms` and `chunk_gap_ms` P99 across the slow
 counts, and the server goroutines: a stalled stream holds its handler until
 the send timeout resets it or the client lets go.
+
+## Triple stream write buffering (`stream_ab`)
+
+Use `stream_ab` to measure how client write buffering affects throughput and
+tail latency for small messages. Each worker opens a bidirectional Triple
+stream over h2c, sends `-msgs` messages, closes its send side and reads all
+replies.
+
+In one terminal, start the Dubbo-Go server from `tools/benchmark`.
+
+```bash
+go run ./server/dubbo-go -port 20000 -serialization protobuf -compression none
+```
+
+In a second terminal in the same directory, run the probe. Once it prints
+`PROBE OK`, run both cases against the same server, changing only `-buffering`.
+
+```bash
+go run ./stream_ab -probe
+go run ./stream_ab -buffering=false -concurrency=4 -warmup=1s -duration=5s
+go run ./stream_ab -buffering=true -concurrency=4 -warmup=1s -duration=5s
+```
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `-addr` | Dubbo-Go server address | `127.0.0.1:20000` |
+| `-buffering` | Enable client write buffering | `true` |
+| `-payload` | Payload bytes per message | `128` |
+| `-msgs` | Messages sent per stream | `128` |
+| `-concurrency` | Number of concurrent workers | `50` |
+| `-warmup` | Warmup time before measurement | `10s` |
+| `-duration` | Measurement time after warmup | `60s` |
+| `-timeout` | Timeout for one complete stream | `90s` |
+| `-probe` | Run one stream, report any error and exit | `false` |
+
+Check `Failure` first, then compare `QPS` (successful streams per second) and
+`P99` (99th percentile of successful stream durations in milliseconds).
+`message throughput` is `QPS × msgs`. For example, 100 QPS with 128 messages
+per stream gives 12,800 msgs/s.
+`payload throughput` counts only the payload sent by the client
+(`QPS × msgs × payload / 1024²`, displayed as `MB/s`).
 
 ## Command Line Parameters
 
