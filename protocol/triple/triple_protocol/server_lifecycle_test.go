@@ -79,16 +79,27 @@ func newTestTLSConfig(t *testing.T) *tls.Config {
 	}
 }
 
-// getFreeAddr returns a free TCP address on loopback for the test server.
+// getFreeAddr probes both transports used by the test server. A port
+// assigned by TCP can be in a UDP-only reserved range on Windows.
 func getFreeAddr(t *testing.T) string {
 	t.Helper()
 
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := l.Addr().String()
-	require.NoError(t, l.Close())
-
-	return addr
+	var lastErr error
+	for range 128 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		addr := l.Addr().String()
+		packet, err := net.ListenPacket("udp", addr)
+		require.NoError(t, l.Close())
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		require.NoError(t, packet.Close())
+		return addr
+	}
+	t.Fatalf("no loopback port available for both TCP and UDP: %v", lastErr)
+	return ""
 }
 
 // runServer starts the server in a goroutine and returns the channel that

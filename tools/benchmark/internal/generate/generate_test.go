@@ -30,6 +30,7 @@ import (
 )
 
 import (
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/response"
 	benchmark "dubbo.apache.org/dubbo-go/v3/tools/benchmark/proto"
 )
 
@@ -40,6 +41,8 @@ func TestServeFollowsTheSchedule(t *testing.T) {
 		ChunkSize:         16,
 		ChunkIntervalUs:   10_000,
 	}
+	// Keep one-time payload generation out of the scheduling measurement.
+	response.Bytes(int(req.GetChunkSize()))
 	start := time.Now()
 	var sent []time.Duration
 	var chunks []*benchmark.GenerateChunk
