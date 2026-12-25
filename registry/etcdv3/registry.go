@@ -240,18 +240,12 @@ func (r *etcdV3Registry) CloseAndNilClient() {
 func (r *etcdV3Registry) CloseListener() {
 	r.listenerLock.Lock()
 	defer r.listenerLock.Unlock()
-	if r.dataListener == nil {
-		return
-	}
 	if r.listener != nil {
-		r.dataListener.mutex.Lock()
-		paths := r.dataListener.activeServicePaths()
-		r.dataListener.mutex.Unlock()
-		for _, servicePath := range paths {
-			r.listener.StopListenServiceEvent(servicePath)
-		}
+		r.listener.StopAll()
 	}
-	r.dataListener.Close()
+	if r.dataListener != nil {
+		r.dataListener.Close()
+	}
 }
 
 // CreatePath create the path in the registry center of etcd

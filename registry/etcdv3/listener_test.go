@@ -201,7 +201,7 @@ func TestNewConfigurationListener(t *testing.T) {
 	assert.Equal(t, url, cl.subscribeURL)
 	assert.False(t, cl.isClosed.Load())
 	assert.NotNil(t, cl.close)
-	assert.NotNil(t, cl.events)
+	assert.NotNil(t, cl.notify)
 }
 
 func TestConfigurationListenerProcessAndNext(t *testing.T) {
@@ -267,4 +267,40 @@ func TestConfigurationListenerNextReturnsErrorAfterClose(t *testing.T) {
 	_, err = cl.Next()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "listener has been closed")
+}
+
+func TestConfigurationListenerCloseDropsBacklog(t *testing.T) {
+	reg := &etcdV3Registry{}
+	serviceURL, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.BacklogService?interface=com.example.BacklogService")
+	require.NoError(t, err)
+	cl := NewConfigurationListener(reg, serviceURL)
+
+	for range 100 {
+		cl.Process(&config_center.ConfigChangeEvent{
+			Key:        "backlog-key",
+			Value:      serviceURL,
+			ConfigType: remoting.EventTypeAdd,
+		})
+	}
+
+	// Closing without draining queued events must not block and must release the backlog.
+	cl.Close()
+	cl.mu.Lock()
+	assert.Empty(t, cl.events)
+	cl.mu.Unlock()
+
+	// Events arriving after Close must be ignored.
+	cl.Process(&config_center.ConfigChangeEvent{
+		Key:        "after-close",
+		Value:      serviceURL,
+		ConfigType: remoting.EventTypeAdd,
+	})
+	cl.mu.Lock()
+	assert.Empty(t, cl.events)
+	cl.mu.Unlock()
+
+	_, err = cl.Next()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "listener has been closed")
+	reg.WaitGroup().Wait()
 }

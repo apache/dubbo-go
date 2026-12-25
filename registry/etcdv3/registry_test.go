@@ -19,6 +19,7 @@ package etcdv3
 
 import (
 	"path"
+	"sync"
 	"testing"
 	"time"
 )
@@ -220,7 +221,7 @@ func TestDoSubscribeReusesExistingListener(t *testing.T) {
 	// Second subscribe should return the same listener
 	listener2, err := r.DoSubscribe(conf)
 	require.NoError(t, err)
-	assert.Equal(t, listener1, listener2)
+	assert.Same(t, listener1, listener2)
 }
 
 func TestDoSubscribeExistingListenerClosed(t *testing.T) {
@@ -356,7 +357,7 @@ func TestDoUnsubscribeAndResubscribe(t *testing.T) {
 	// Re-subscribe should trigger GetChildren again and receive the existing provider
 	l2, err := r.DoSubscribe(conf)
 	require.NoError(t, err)
-	assert.NotEqual(t, l1, l2)
+	assert.NotSame(t, l1, l2)
 
 	done2 := make(chan struct{})
 	var se2 *registry.ServiceEvent
@@ -1031,6 +1032,149 @@ func TestReconnectCompactedRevision(t *testing.T) {
 	assert.Equal(t, "20073", evC.Service.Port)
 
 	require.NoError(t, r.UnSubscribe(conf, notify))
+	select {
+	case err := <-subDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for Subscribe goroutine to exit")
+	}
+}
+
+func TestReconnectConcurrentUnsubscribe(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.ConcUnsubService?interface=com.example.ConcUnsubService")
+	require.NoError(t, err)
+	notify := newRecordingNotifyListener()
+	subDone := make(chan error, 1)
+	go func() { subDone <- r.Subscribe(conf, notify) }()
+
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	var (
+		wg       sync.WaitGroup
+		unsubErr error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 5 {
+			r.InitListeners()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		unsubErr = r.UnSubscribe(conf, notify)
+	}()
+	wg.Wait()
+	require.NoError(t, unsubErr)
+
+	select {
+	case err := <-subDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for Subscribe goroutine to exit")
+	}
+
+	// Unsubscribed service must not be resurrected by concurrent reconnects.
+	r.InitListeners()
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 0
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestReconnectConcurrentSubscribe(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	confA, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.ConcSubA?interface=com.example.ConcSubA")
+	require.NoError(t, err)
+	confB, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.ConcSubB?interface=com.example.ConcSubB")
+	require.NoError(t, err)
+
+	notifyA := newRecordingNotifyListener()
+	doneA := make(chan error, 1)
+	go func() { doneA <- r.Subscribe(confA, notifyA) }()
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	notifyB := newRecordingNotifyListener()
+	doneB := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 5 {
+			r.InitListeners()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		go func() { doneB <- r.Subscribe(confB, notifyB) }()
+	}()
+	wg.Wait()
+
+	// Both subscriptions must end up active and receive events.
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 2
+	}, 5*time.Second, 10*time.Millisecond)
+
+	provB := "/dubbo/com.example.ConcSubB/providers/dubbo%3A%2F%2F127.0.0.1%3A20082%2Fcom.example.ConcSubB%3Finterface%3Dcom.example.ConcSubB"
+	srv.serverPut(provB, "")
+	evB := notifyB.waitEvent(t, 5*time.Second)
+	assert.Equal(t, remoting.EventTypeAdd, evB.Action)
+	assert.Equal(t, "20082", evB.Service.Port)
+
+	require.NoError(t, r.UnSubscribe(confA, notifyA))
+	require.NoError(t, r.UnSubscribe(confB, notifyB))
+	select {
+	case err := <-doneA:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for confA Subscribe goroutine to exit")
+	}
+	select {
+	case err := <-doneB:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for confB Subscribe goroutine to exit")
+	}
+}
+
+func TestRepeatedReconnectNoWatcherLeak(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.RepeatReconService?interface=com.example.RepeatReconService")
+	require.NoError(t, err)
+	notify := newRecordingNotifyListener()
+	subDone := make(chan error, 1)
+	go func() { subDone <- r.Subscribe(conf, notify) }()
+
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	for range 5 {
+		createsBefore := srv.totalWatchCreateCount()
+		r.InitListeners()
+		require.Eventually(t, func() bool {
+			return srv.totalWatchCreateCount() >= createsBefore+1 && srv.activeWatcherCount() == 1
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+
+	// Expire the session as well and confirm watcher count stabilizes at 1.
+	createsBefore := srv.totalWatchCreateCount()
+	srv.expireSessions()
+	require.Eventually(t, func() bool {
+		return srv.totalWatchCreateCount() >= createsBefore+1 && srv.activeWatcherCount() == 1
+	}, 5*time.Second, 20*time.Millisecond)
+
+	require.NoError(t, r.UnSubscribe(conf, notify))
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 0
+	}, 5*time.Second, 10*time.Millisecond)
 	select {
 	case err := <-subDone:
 		require.NoError(t, err)

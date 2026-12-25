@@ -304,7 +304,12 @@ func (l *EventListener) watchFromRevision(
 	watchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	wc := rawClient.Watch(watchCtx, prefix, clientv3.WithPrefix(), clientv3.WithRev(startRev))
+	// Use a dedicated Watcher per watch lifecycle (sharing rawClient's gRPC connection)
+	// so Close() tears down the watch stream cleanly even if canceled before Created arrives.
+	watcher := clientv3.NewWatcher(rawClient)
+	defer watcher.Close()
+
+	wc := watcher.Watch(watchCtx, prefix, clientv3.WithPrefix(), clientv3.WithRev(startRev))
 	for {
 		select {
 		case <-watchCtx.Done():
@@ -458,6 +463,17 @@ func (l *EventListener) StopListenServiceEvent(key string) {
 		close(stopCh)
 	}
 	l.keyMapLock.Unlock()
+}
+
+// StopAll stops all active watch goroutines registered on this EventListener.
+func (l *EventListener) StopAll() {
+	l.keyMapLock.Lock()
+	stops := l.keyMap
+	l.keyMap = make(map[string]chan struct{})
+	l.keyMapLock.Unlock()
+	for _, stopCh := range stops {
+		close(stopCh)
+	}
 }
 
 // Close waits for all spawned goroutines to finish.

@@ -27,7 +27,6 @@ import (
 )
 
 import (
-	gxchan "github.com/dubbogo/gost/container/chan"
 	"github.com/dubbogo/gost/log/logger"
 )
 
@@ -392,7 +391,9 @@ func (l *dataListener) Close() {
 type configurationListener struct {
 	registry     *etcdV3Registry
 	subscribeURL *common.URL
-	events       *gxchan.UnboundedChan
+	mu           sync.Mutex
+	events       []*config_center.ConfigChangeEvent
+	notify       chan struct{}
 	isClosed     atomic.Bool
 	close        chan struct{}
 	closeOnce    sync.Once
@@ -405,19 +406,56 @@ func NewConfigurationListener(reg *etcdV3Registry, subscribeURL *common.URL) *co
 	return &configurationListener{
 		registry:     reg,
 		subscribeURL: subscribeURL,
-		events:       gxchan.NewUnboundedChan(32),
+		notify:       make(chan struct{}, 1),
 		close:        make(chan struct{}),
 	}
 }
 
 // Process data change event from config center of etcd
 func (l *configurationListener) Process(configType *config_center.ConfigChangeEvent) {
-	l.events.In() <- configType
+	l.mu.Lock()
+	if l.isClosed.Load() {
+		l.mu.Unlock()
+		return
+	}
+	l.events = append(l.events, configType)
+	l.mu.Unlock()
+
+	select {
+	case l.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (l *configurationListener) popEvent() (*config_center.ConfigChangeEvent, bool, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.isClosed.Load() {
+		return nil, false, true
+	}
+	if len(l.events) == 0 {
+		return nil, false, false
+	}
+	ev := l.events[0]
+	l.events[0] = nil
+	l.events = l.events[1:]
+	if len(l.events) == 0 {
+		l.events = nil
+	}
+	return ev, true, false
 }
 
 // Next returns next service event once received
 func (l *configurationListener) Next() (*registry.ServiceEvent, error) {
 	for {
+		if ev, ok, closed := l.popEvent(); closed {
+			logger.Warn("[Registry][Etcdv3] listener has been closed")
+			return nil, errors.New("listener has been closed")
+		} else if ok {
+			logger.Infof("[Registry][Etcdv3] got etcd event %#v", ev)
+			return &registry.ServiceEvent{Action: ev.ConfigType, Service: ev.Value.(*common.URL)}, nil
+		}
+
 		select {
 		case <-l.close:
 			logger.Warn("[Registry][Etcdv3] listener has been closed")
@@ -425,21 +463,20 @@ func (l *configurationListener) Next() (*registry.ServiceEvent, error) {
 		case <-l.registry.Done():
 			logger.Warn("[Registry][Etcdv3] listener's etcd client connection is broken, so etcd event listener exit now")
 			return nil, errors.New("listener stopped")
-
-		case val := <-l.events.Out():
-			e, _ := val.(*config_center.ConfigChangeEvent)
-			logger.Infof("[Registry][Etcdv3] got etcd event %#v", e)
-			return &registry.ServiceEvent{Action: e.ConfigType, Service: e.Value.(*common.URL)}, nil
+		case <-l.notify:
 		}
 	}
 }
 
-// Close closes the listener only once
+// Close closes the listener only once and drops any queued unread events.
 func (l *configurationListener) Close() {
 	// ensure that the listener will be closed at most once.
 	l.closeOnce.Do(func() {
+		l.mu.Lock()
 		l.isClosed.Store(true)
+		l.events = nil
 		close(l.close)
+		l.mu.Unlock()
 		l.registry.WaitGroup().Done()
 	})
 }
