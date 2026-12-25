@@ -35,6 +35,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -174,6 +175,90 @@ func TestBuildClientTransport_CloseHTTP1(t *testing.T) {
 	case <-closed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for HTTP/1.1 connection to close")
+	}
+}
+
+type closeNotifyConn struct {
+	net.Conn
+	onClose func()
+}
+
+func (c *closeNotifyConn) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return c.Conn.Close()
+}
+
+func TestBuildClientTransport_CloseHTTP2(t *testing.T) {
+	closed := make(chan struct{}, 1)
+	streamStarted := make(chan struct{})
+	releaseStream := make(chan struct{})
+
+	server := httptest.NewServer(h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stream" {
+			close(streamStarted)
+			<-releaseStream
+		}
+		w.WriteHeader(http.StatusOK)
+	}), &http2.Server{}))
+	defer server.Close()
+
+	transport, closeTransport, _, err := buildClientTransport(constant.CallHTTP2, nil, nil, 30*time.Second, 5*time.Second)
+	require.NoError(t, err)
+	require.NotNil(t, closeTransport)
+
+	h2Transport, ok := transport.(*http2.Transport)
+	require.True(t, ok)
+	assert.Equal(t, clientIdleConnTimeout, h2Transport.IdleConnTimeout)
+	h2Transport.IdleConnTimeout = 50 * time.Millisecond
+	origDial := h2Transport.DialTLSContext
+	h2Transport.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
+		conn, dialErr := origDial(ctx, network, addr, cfg)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		return &closeNotifyConn{
+			Conn: conn,
+			onClose: func() {
+				select {
+				case closed <- struct{}{}:
+				default:
+				}
+			},
+		}, nil
+	}
+
+	reqDone := make(chan error, 1)
+	go func() {
+		req, reqErr := http.NewRequest(http.MethodGet, server.URL+"/stream", nil)
+		if reqErr != nil {
+			reqDone <- reqErr
+			return
+		}
+		resp, reqErr := h2Transport.RoundTrip(req)
+		if reqErr != nil {
+			reqDone <- reqErr
+			return
+		}
+		reqDone <- resp.Body.Close()
+	}()
+
+	<-streamStarted
+	require.NoError(t, closeTransport())
+	select {
+	case <-closed:
+		t.Fatal("connection closed while stream was still active")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	close(releaseStream)
+	require.NoError(t, <-reqDone)
+
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for idle HTTP/2 connection to close after stream finished")
 	}
 }
 
@@ -621,12 +706,14 @@ func TestDualTransport_Structure(t *testing.T) {
 	raw, ok := dt.rawHTTP2Transport.(*http2.Transport)
 	require.True(t, ok)
 	assert.Equal(t, uint32(clientMaxReadFrameSize), raw.MaxReadFrameSize)
+	assert.Equal(t, clientIdleConnTimeout, raw.IdleConnTimeout)
 }
 
 func TestHTTP2TransportFrameSize(t *testing.T) {
 	for name, cfg := range map[string]*tls.Config{"cleartext": nil, "tls": {MinVersion: tls.VersionTLS12}} {
 		transport := newHTTP2Transport(cfg, 30*time.Second, 5*time.Second)
 		assert.Equal(t, uint32(clientMaxReadFrameSize), transport.MaxReadFrameSize, name)
+		assert.Equal(t, clientIdleConnTimeout, transport.IdleConnTimeout, name)
 		assert.Equal(t, cfg == nil, transport.AllowHTTP, name)
 	}
 }

@@ -62,31 +62,34 @@ const (
 	// default, while the client's per-connection read buffer, which grows to
 	// the largest frame received, stays small.
 	clientMaxReadFrameSize = 64 << 10
+
+	// clientIdleConnTimeout bounds how long an idle HTTP/1.1 or HTTP/2
+	// connection stays open if CloseIdleConnections could not close it while a
+	// stream was still active.
+	clientIdleConnTimeout = 90 * time.Second
 )
 
 // newHTTP2Transport returns the HTTP/2 transport of a Triple client, over
 // TLS when cfg is set and cleartext otherwise. It configures keepalive
-// (ReadIdleTimeout/PingTimeout), TLS and the frame size; all other knobs keep
-// the http2.Transport defaults.
+// (ReadIdleTimeout/PingTimeout), idle connection timeout, TLS and the frame
+// size; all other knobs keep the http2.Transport defaults.
 func newHTTP2Transport(cfg *tls.Config, keepAliveInterval, keepAliveTimeout time.Duration) *http2.Transport {
-	if cfg != nil {
-		return &http2.Transport{
-			TLSClientConfig:  cfg,
-			ReadIdleTimeout:  keepAliveInterval,
-			PingTimeout:      keepAliveTimeout,
-			MaxReadFrameSize: clientMaxReadFrameSize,
-			DialTLSContext:   countedDialTLSContext,
-		}
-	}
-	return &http2.Transport{
-		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			return countedDialContext(ctx, network, addr)
-		},
-		AllowHTTP:        true,
+	tr := &http2.Transport{
 		ReadIdleTimeout:  keepAliveInterval,
 		PingTimeout:      keepAliveTimeout,
+		IdleConnTimeout:  clientIdleConnTimeout,
 		MaxReadFrameSize: clientMaxReadFrameSize,
 	}
+	if cfg != nil {
+		tr.TLSClientConfig = cfg
+		tr.DialTLSContext = countedDialTLSContext
+	} else {
+		tr.AllowHTTP = true
+		tr.DialTLSContext = func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			return countedDialContext(ctx, network, addr)
+		}
+	}
+	return tr
 }
 
 // clientManager owns the service-level Triple clients used by unary, streaming,
@@ -349,6 +352,7 @@ func buildClientTransport(
 		httpTransport := &http.Transport{
 			TLSClientConfig: cfg,
 			DialContext:     countedDialContext,
+			IdleConnTimeout: clientIdleConnTimeout,
 		}
 		closeTransport := func() error {
 			httpTransport.CloseIdleConnections()
