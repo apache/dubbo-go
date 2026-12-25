@@ -30,6 +30,11 @@ func SetRouterFactory(name string, fun func() router.PriorityRouterFactory) {
 	routers.Register(name, fun)
 }
 
+// UnregisterRouterFactory removes the router factory registered with @name
+func UnregisterRouterFactory(name string) {
+	routers.Unregister(name)
+}
+
 // GetRouterFactory gets create router factory function by @name
 func GetRouterFactory(name string) router.PriorityRouterFactory {
 	return routers.MustGet(name)()
