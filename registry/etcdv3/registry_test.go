@@ -30,6 +30,7 @@ import (
 
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
+	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/registry"
 	"dubbo.apache.org/dubbo-go/v3/remoting"
 	"dubbo.apache.org/dubbo-go/v3/remoting/etcdv3"
@@ -621,6 +622,153 @@ func TestReconnectSharedServiceWatch(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for groupB Subscribe goroutine to exit")
 	}
+}
+
+func TestReconnectRecreatesInvalidClient(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	providerURL, err := common.NewURL(
+		"dubbo://127.0.0.1:20001/com.example.ClientRebuildService",
+		common.WithParamsValue(constant.InterfaceKey, "com.example.ClientRebuildService"),
+		common.WithParamsValue(constant.RegistryRoleKey, "3"),
+		common.WithMethods([]string{"SayHello"}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, r.Register(providerURL))
+
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.ClientRebuildService?interface=com.example.ClientRebuildService")
+	require.NoError(t, err)
+
+	notify := newRecordingNotifyListener()
+	subDone := make(chan error, 1)
+	go func() { subDone <- r.Subscribe(conf, notify) }()
+
+	// Initial provider registration arrives on NotifyListener.
+	ev1 := notify.waitEvent(t, 5*time.Second)
+	assert.Equal(t, remoting.EventTypeAdd, ev1.Action)
+	assert.Equal(t, "20001", ev1.Service.Port)
+
+	oldClient := r.clientSnapshot()
+	createsBefore := srv.totalWatchCreateCount()
+
+	// Expire the etcd session; HandleClientRestart must rebuild the client,
+	// re-register providerURL, and rebuild watches while keeping the subscriber alive.
+	srv.expireSessions()
+
+	require.Eventually(t, func() bool {
+		cur := r.clientSnapshot()
+		return cur != nil && cur != oldClient && cur.Valid() && srv.totalWatchCreateCount() >= createsBefore+2
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// New provider published after client rebuild must be delivered to the original NotifyListener.
+	providerB := "/dubbo/com.example.ClientRebuildService/providers/dubbo%3A%2F%2F127.0.0.1%3A20002%2Fcom.example.ClientRebuildService%3Finterface%3Dcom.example.ClientRebuildService"
+	require.NoError(t, r.clientSnapshot().Put(providerB, ""))
+	require.Eventually(t, func() bool {
+		for {
+			select {
+			case ev := <-notify.events:
+				if ev.Action == remoting.EventTypeAdd && ev.Service.Port == "20002" {
+					return true
+				}
+			default:
+				return false
+			}
+		}
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, r.UnSubscribe(conf, notify))
+	select {
+	case err := <-subDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for Subscribe goroutine to exit")
+	}
+}
+
+func TestReconnectRetriesIncompleteRecovery(t *testing.T) {
+	r, srv := newTestEtcdV3RegistryWithServer(t)
+
+	prov1, err := common.NewURL(
+		"dubbo://127.0.0.1:20011/com.example.RetryRecoverService",
+		common.WithParamsValue(constant.InterfaceKey, "com.example.RetryRecoverService"),
+		common.WithParamsValue(constant.RegistryRoleKey, "3"),
+		common.WithMethods([]string{"SayHello"}),
+	)
+	require.NoError(t, err)
+	prov2, err := common.NewURL(
+		"dubbo://127.0.0.1:20012/com.example.RetryRecoverService",
+		common.WithParamsValue(constant.InterfaceKey, "com.example.RetryRecoverService"),
+		common.WithParamsValue(constant.RegistryRoleKey, "3"),
+		common.WithMethods([]string{"SayHello"}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, r.Register(prov1))
+	require.NoError(t, r.Register(prov2))
+
+	conf, err := common.NewURL("dubbo://127.0.0.1:20000/com.example.RetryRecoverService?interface=com.example.RetryRecoverService")
+	require.NoError(t, err)
+	notify := newRecordingNotifyListener()
+	subDone := make(chan error, 1)
+	go func() { subDone <- r.Subscribe(conf, notify) }()
+
+	require.Eventually(t, func() bool {
+		return srv.activeWatcherCount() == 2
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Record leased puts before reconnect (2 from initial registration).
+	putsBefore := srv.leasedPutCount()
+	createsBefore := srv.totalWatchCreateCount()
+
+	// Inject 1 failure during re-registration: client rebuild succeeds, first registration attempt
+	// fails partway through, and RestartCallBack must retry until both providers and watches recover
+	// without duplicating leases for already-registered nodes.
+	srv.setFailLeasedPuts(1)
+	srv.expireSessions()
+
+	require.Eventually(t, func() bool {
+		return srv.totalWatchCreateCount() >= createsBefore+2 && srv.leasedPutCount() >= putsBefore+2
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Verify both providers are present in etcd and no extra duplicate leased puts occurred.
+	children, _, err := r.clientSnapshot().GetChildren("/dubbo/com.example.RetryRecoverService/providers")
+	require.NoError(t, err)
+	assert.Len(t, children, 2)
+	assert.Equal(t, putsBefore+2, srv.leasedPutCount())
+
+	require.NoError(t, r.UnSubscribe(conf, notify))
+	select {
+	case err := <-subDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for Subscribe goroutine to exit")
+	}
+}
+
+func TestDestroyDuringReconnect(t *testing.T) {
+	srv := startFakeEtcdServer(t)
+
+	regURL, err := common.NewURL("dubbo://" + srv.addr + "?registry.timeout=200ms")
+	require.NoError(t, err)
+	reg, err := newETCDV3Registry(regURL)
+	require.NoError(t, err)
+	r := reg.(*etcdV3Registry)
+
+	// Stop the fake server and expire the session so reconnect enters its retry/backoff loop.
+	srv.expireSessions()
+	srv.stop()
+
+	destroyDone := make(chan struct{})
+	go func() {
+		r.Destroy()
+		close(destroyDone)
+	}()
+
+	select {
+	case <-destroyDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Destroy deadlocked during reconnect recovery")
+	}
+	assert.Nil(t, r.clientSnapshot())
 }
 
 // ---------- CloseListener tests ----------

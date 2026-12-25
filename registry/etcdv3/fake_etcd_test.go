@@ -35,6 +35,8 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type fakeWatcher struct {
@@ -69,8 +71,15 @@ type fakeEtcdServer struct {
 	activeWatchers    atomic.Int32
 	totalWatchCreates atomic.Int32
 
-	addr   string
-	server *grpc.Server
+	leaseMu          sync.Mutex
+	leaseCancels     map[int64]chan struct{}
+	failLeasedPuts   atomic.Int32
+	leasedPutCounter atomic.Int32
+
+	addr     string
+	lis      net.Listener
+	server   *grpc.Server
+	stopOnce sync.Once
 }
 
 func startFakeEtcdServer(t *testing.T) *fakeEtcdServer {
@@ -80,10 +89,12 @@ func startFakeEtcdServer(t *testing.T) *fakeEtcdServer {
 	require.NoError(t, err)
 
 	s := &fakeEtcdServer{
-		kvs:      make(map[string]*mvccpb.KeyValue),
-		watchers: make(map[int64]*fakeWatcher),
-		addr:     lis.Addr().String(),
-		server:   grpc.NewServer(),
+		kvs:          make(map[string]*mvccpb.KeyValue),
+		watchers:     make(map[int64]*fakeWatcher),
+		leaseCancels: make(map[int64]chan struct{}),
+		addr:         lis.Addr().String(),
+		lis:          lis,
+		server:       grpc.NewServer(),
 	}
 	etcdserverpb.RegisterKVServer(s.server, s)
 	etcdserverpb.RegisterWatchServer(s.server, s)
@@ -94,10 +105,54 @@ func startFakeEtcdServer(t *testing.T) *fakeEtcdServer {
 	}()
 
 	t.Cleanup(func() {
-		s.server.Stop()
-		_ = lis.Close()
+		s.stop()
 	})
 	return s
+}
+
+func (s *fakeEtcdServer) stop() {
+	s.stopOnce.Do(func() {
+		s.server.Stop()
+		_ = s.lis.Close()
+	})
+}
+
+func (s *fakeEtcdServer) setFailLeasedPuts(n int32) {
+	s.failLeasedPuts.Store(n)
+}
+
+func (s *fakeEtcdServer) leasedPutCount() int32 {
+	return s.leasedPutCounter.Load()
+}
+
+func (s *fakeEtcdServer) expireSessions() {
+	s.leaseMu.Lock()
+	cancels := s.leaseCancels
+	s.leaseCancels = make(map[int64]chan struct{})
+	s.leaseMu.Unlock()
+
+	for _, ch := range cancels {
+		close(ch)
+	}
+
+	// Expire ephemeral keys attached to leases just like real etcd.
+	s.mu.Lock()
+	deleted := make([]*mvccpb.KeyValue, 0)
+	for k, kv := range s.kvs {
+		if kv.Lease != 0 {
+			deleted = append(deleted, kv)
+			delete(s.kvs, k)
+		}
+	}
+	if len(deleted) > 0 {
+		s.revision++
+	}
+	rev := s.revision
+	s.mu.Unlock()
+
+	for _, kv := range deleted {
+		s.notifyWatchers(rev, &mvccpb.Event{Type: mvccpb.DELETE, Kv: kv})
+	}
 }
 
 func (s *fakeEtcdServer) activeWatcherCount() int32 {
@@ -143,6 +198,13 @@ func matchRange(key, start, end []byte) bool {
 }
 
 func (s *fakeEtcdServer) Put(_ context.Context, req *etcdserverpb.PutRequest) (*etcdserverpb.PutResponse, error) {
+	if req.Lease != 0 {
+		if s.failLeasedPuts.Add(-1) >= 0 {
+			return nil, status.Error(codes.Unavailable, "injected transient leased put failure")
+		}
+		s.leasedPutCounter.Add(1)
+	}
+
 	s.mu.Lock()
 	s.revision++
 	rev := s.revision
@@ -315,24 +377,85 @@ func (s *fakeEtcdServer) LeaseGrant(_ context.Context, req *etcdserverpb.LeaseGr
 	}, nil
 }
 
+func (s *fakeEtcdServer) registerLeaseStream(leaseID int64) chan struct{} {
+	ch := make(chan struct{})
+	s.leaseMu.Lock()
+	if old, ok := s.leaseCancels[leaseID]; ok {
+		close(old)
+	}
+	s.leaseCancels[leaseID] = ch
+	s.leaseMu.Unlock()
+	return ch
+}
+
+func (s *fakeEtcdServer) unregisterLeaseStream(leaseID int64, ch chan struct{}) {
+	s.leaseMu.Lock()
+	if cur, ok := s.leaseCancels[leaseID]; ok && cur == ch {
+		delete(s.leaseCancels, leaseID)
+	}
+	s.leaseMu.Unlock()
+}
+
 func (s *fakeEtcdServer) LeaseKeepAlive(stream etcdserverpb.Lease_LeaseKeepAliveServer) error {
+	reqCh := make(chan *etcdserverpb.LeaseKeepAliveRequest, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		for {
+			req, err := stream.Recv()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			select {
+			case reqCh <- req:
+			case <-stream.Context().Done():
+				return
+			}
+		}
+	}()
+
+	var (
+		leaseID  int64
+		expireCh chan struct{}
+	)
+	defer func() {
+		if expireCh != nil {
+			s.unregisterLeaseStream(leaseID, expireCh)
+		}
+	}()
+
 	for {
-		req, err := stream.Recv()
-		if err == io.EOF {
+		select {
+		case <-expireCh:
+			s.mu.RLock()
+			rev := s.revision
+			s.mu.RUnlock()
+			_ = stream.Send(&etcdserverpb.LeaseKeepAliveResponse{
+				Header: s.header(rev),
+				ID:     leaseID,
+				TTL:    0,
+			})
 			return nil
-		}
-		if err != nil {
+		case err := <-errCh:
+			if err == io.EOF {
+				return nil
+			}
 			return err
-		}
-		s.mu.RLock()
-		rev := s.revision
-		s.mu.RUnlock()
-		if err := stream.Send(&etcdserverpb.LeaseKeepAliveResponse{
-			Header: s.header(rev),
-			ID:     req.ID,
-			TTL:    60,
-		}); err != nil {
-			return err
+		case req := <-reqCh:
+			if expireCh == nil {
+				leaseID = req.ID
+				expireCh = s.registerLeaseStream(leaseID)
+			}
+			s.mu.RLock()
+			rev := s.revision
+			s.mu.RUnlock()
+			if err := stream.Send(&etcdserverpb.LeaseKeepAliveResponse{
+				Header: s.header(rev),
+				ID:     req.ID,
+				TTL:    60,
+			}); err != nil {
+				return err
+			}
 		}
 	}
 }

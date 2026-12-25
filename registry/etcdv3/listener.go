@@ -333,7 +333,7 @@ func (l *configurationListener) Next() (*registry.ServiceEvent, error) {
 		case val := <-l.events.Out():
 			e, _ := val.(*config_center.ConfigChangeEvent)
 			logger.Infof("[Registry][Etcdv3] got etcd event %#v", e)
-			if e.ConfigType == remoting.EventTypeDel && l.registry.client.Valid() {
+			if client := l.registry.clientSnapshot(); e.ConfigType == remoting.EventTypeDel && client != nil && client.Valid() {
 				select {
 				case <-l.registry.Done():
 					logger.Warnf("[Registry][Etcdv3] update @result{%s}. But its connection to registry is invalid", e.Value)
