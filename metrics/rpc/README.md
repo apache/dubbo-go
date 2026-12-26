@@ -104,7 +104,7 @@ Every RPC series carries exactly these labels, on both sides:
 | `hostname` | Local host name | 1 per process |
 | `ip` | Local IP | 1 per process |
 | `interface` | Service interface, e.g. `org.apache.dubbo.UserService` | Bounded by code |
-| `method` | RPC method name; on the provider, the method a generic call invokes when the service exports it and `$invoke` otherwise, and `unknown` when the service does not export a requested method | Bounded by code |
+| `method` | RPC method name; on the provider, the method a generic call invokes when the service exports it and `$invoke` otherwise, and `unknown` when the service does not export a requested method; `$echo` keeps its name | Bounded by code |
 | `group` | Service group, empty when unset | Bounded by config |
 | `version` | Service version, empty when unset | Bounded by config |
 | `protocol` | RPC protocol from the service URL: `dubbo`, `tri`, ... | Bounded by config |
@@ -127,8 +127,9 @@ configuration. The real cardinality risks are (a) generic invocations on the
 consumer, whose method names come from untrusted input, and (b) dynamically
 generated groups or versions. Avoid both, or drop those labels with Prometheus
 `metric_relabel_configs`. On the provider, a request naming a method the
-service does not export is labeled `$invoke` (generic) or `unknown` (Dubbo), so
-a caller cannot grow the series count with arbitrary method names.
+service does not export is labeled `$invoke` (generic) or `unknown` (any other
+call), so a caller cannot grow the series count with arbitrary method names.
+The `$echo` health check is a fixed exception and keeps its name.
 Series are created lazily: success-only traffic never creates failure series.
 
 ### Failure taxonomy (#3337)
@@ -270,7 +271,8 @@ sum by (interface) (rate(dubbo_provider_requests_business_failed_total[5m]))
   does not export is now labeled `method="unknown"` instead of the requested
   name. It still counts as service_unavailable. Dashboards that selected such
   calls by the requested method name should use `unknown`; label values are now
-  bounded by the exported methods.
+  bounded by the exported methods. The `$echo` health check keeps
+  `method="$echo"`.
 - **No renames.** No metric is renamed or removed. A few names still differ
   from the [Dubbo standard metrics](https://cn.dubbo.apache.org/zh-cn/overview/reference/metrics/standard_metrics/),
   and dubbo-go keeps its own names for compatibility:
