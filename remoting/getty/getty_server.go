@@ -21,7 +21,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
-	"sync"
+	"sync/atomic"
 )
 
 import (
@@ -44,20 +44,20 @@ import (
 	dubbotls "dubbo.apache.org/dubbo-go/v3/tls"
 )
 
-var (
-	srvConfMu sync.RWMutex
-	srvConf   = GetDefaultServerConfig()
-)
+var srvConf atomic.Pointer[ServerConfig]
 
-func initServer(url *common.URL) {
-	srvConfMu.Lock()
-	defer srvConfMu.Unlock()
-	initServerLocked(url)
+func init() {
+	srvConf.Store(GetDefaultServerConfig())
 }
 
-func initServerLocked(url *common.URL) {
+func initServer(url *common.URL) {
+	cfg := resolveServerConfig(GetServerConfig(), url)
+	srvConf.Store(&cfg)
+}
+
+func resolveServerConfig(cfg ServerConfig, url *common.URL) ServerConfig {
 	if url.Protocol == "" {
-		return
+		return cfg
 	}
 
 	// Ensure application config is available via URL attribute
@@ -66,64 +66,63 @@ func initServerLocked(url *common.URL) {
 	protocolConfRaw, ok := url.GetAttribute(constant.ProtocolConfigKey)
 	if !ok || protocolConfRaw == nil {
 		logger.Warn("[Remoting][Getty] protocolConfig not found in URL attributes")
-		return
+		return cfg
 	}
 	protocolConfMap, ok := protocolConfRaw.(map[string]*global.ProtocolConfig)
 	if !ok || protocolConfMap == nil {
 		logger.Warn("[Remoting][Getty] protocolConfig assert failed or is nil")
-		return
+		return cfg
 	}
 
 	protocolConf := protocolConfMap[url.Protocol]
 	if protocolConf == nil {
 		logger.Debug("[Remoting][Getty] use default getty server config")
-		return
-	} else {
-		// server tls config
-		if tlsConfRaw, ok := url.GetAttribute(constant.TLSConfigKey); ok {
-			tlsConf, ok := tlsConfRaw.(*global.TLSConfig)
-			if !ok {
-				logger.Error("[Remoting][Getty] getty server initialized the TLSConfig configuration failed")
-				return
-			}
-			if dubbotls.IsServerTLSValid(tlsConf) {
-				srvConf.SSLEnabled = true
-				srvConf.TLSBuilder = &getty.ServerTlsConfigBuilder{
-					ServerKeyCertChainPath:        tlsConf.TLSCertFile,
-					ServerPrivateKeyPath:          tlsConf.TLSKeyFile,
-					ServerTrustCertCollectionPath: tlsConf.CACertFile,
-				}
-				logger.Info("[Remoting][Getty] getty server initialized the TLSConfig configuration")
-			}
-		}
-		//getty params
-		gettyServerConfig := protocolConf.Params
-		if gettyServerConfig == nil {
-			logger.Debug("[Remoting][Getty] gettyServerConfig is nil")
-			return
-		}
-
-		gettyServerConfigBytes, err := yaml.Marshal(gettyServerConfig)
-		if err != nil {
-			panic(err)
-		}
-		err = yaml.Unmarshal(gettyServerConfigBytes, srvConf)
-		if err != nil {
-			panic(err)
-		}
+		return cfg
 	}
 
-	if err := srvConf.CheckValidity(); err != nil {
+	// server tls config
+	if tlsConfRaw, ok := url.GetAttribute(constant.TLSConfigKey); ok {
+		tlsConf, ok := tlsConfRaw.(*global.TLSConfig)
+		if !ok {
+			logger.Error("[Remoting][Getty] getty server initialized the TLSConfig configuration failed")
+			return cfg
+		}
+		if dubbotls.IsServerTLSValid(tlsConf) {
+			cfg.SSLEnabled = true
+			cfg.TLSBuilder = &getty.ServerTlsConfigBuilder{
+				ServerKeyCertChainPath:        tlsConf.TLSCertFile,
+				ServerPrivateKeyPath:          tlsConf.TLSKeyFile,
+				ServerTrustCertCollectionPath: tlsConf.CACertFile,
+			}
+			logger.Info("[Remoting][Getty] getty server initialized the TLSConfig configuration")
+		}
+	}
+	//getty params
+	gettyServerConfig := protocolConf.Params
+	if gettyServerConfig == nil {
+		logger.Debug("[Remoting][Getty] gettyServerConfig is nil")
+		return cfg
+	}
+
+	gettyServerConfigBytes, err := yaml.Marshal(gettyServerConfig)
+	if err != nil {
 		panic(err)
 	}
+	if err = yaml.Unmarshal(gettyServerConfigBytes, &cfg); err != nil {
+		panic(err)
+	}
+
+	if err := cfg.CheckValidity(); err != nil {
+		panic(err)
+	}
+	return cfg
 }
 
 // SetServerConfig set dubbo server config.
 func SetServerConfig(s ServerConfig) {
-	srvConfMu.Lock()
-	defer srvConfMu.Unlock()
-	srvConf = &s
-	err := srvConf.CheckValidity()
+	cfg := s
+	err := cfg.CheckValidity()
+	srvConf.Store(&cfg)
 	if err != nil {
 		logger.Warnf("[Remoting][Getty] serverConfig checkValidity, err=%v", err)
 		return
@@ -132,9 +131,7 @@ func SetServerConfig(s ServerConfig) {
 
 // GetServerConfig get getty server config.
 func GetServerConfig() ServerConfig {
-	srvConfMu.RLock()
-	defer srvConfMu.RUnlock()
-	return *srvConf
+	return *srvConf.Load()
 }
 
 // Server define getty server
@@ -166,10 +163,7 @@ func NewServerWithError(url *common.URL, handlers func(*invocation.RPCInvocation
 		return nil, err
 	}
 
-	srvConfMu.Lock()
-	initServerLocked(url)
-	conf := *srvConf
-	srvConfMu.Unlock()
+	conf := resolveServerConfig(GetServerConfig(), url)
 
 	s := &Server{
 		codecURL:       url.Clone(),
