@@ -1142,6 +1142,35 @@ func TestAppendTripleOutgoingAttachments(t *testing.T) {
 	assert.Equal(t, []string{"1"}, outgoing.Values("one"))
 	assert.Equal(t, []string{"a", "b"}, outgoing.Values("multi"))
 	assert.Empty(t, outgoing.Values("omit"))
+
+	appendTripleOutgoingAttachments(context.Background(), nil)
+	appendTripleOutgoingAttachments(context.Background(), map[string]any{"omit": 100})
+	appendTripleOutgoingAttachments(context.Background(), map[string]any{"one": "1"})
+
+	server := newServerForMethodHandlerTest()
+	procedure := "/svc/UnaryError"
+	server.registerMethodHandler(procedure, common.MethodInfo{
+		Name: "UnaryError",
+		Type: constant.CallUnary,
+		ReqInitFunc: func() any {
+			return &struct{}{}
+		},
+	}, &tripleServerTestInvoker{
+		invokeFn: func(ctx context.Context, invocation base.Invocation) result.Result {
+			res := &result.RPCResult{Err: fmt.Errorf("boom")}
+			res.SetAttachments(map[string]any{
+				"resp-one":   "val",
+				"resp-multi": []string{"a", "b"},
+				"resp-omit":  123,
+			})
+			return res
+		},
+	})
+	conn := newTripleServerTestConn()
+	require.Error(t, invokeRegisteredHandlerImplementation(server.triServer, procedure, conn))
+	assert.Equal(t, []string{"val"}, conn.respTrailer.Values("resp-one"))
+	assert.Equal(t, []string{"a", "b"}, conn.respTrailer.Values("resp-multi"))
+	assert.Empty(t, conn.respTrailer.Values("resp-omit"))
 }
 
 const tripleServerDefaultImplementationKey = "/"

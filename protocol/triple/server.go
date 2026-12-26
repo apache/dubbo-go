@@ -773,14 +773,44 @@ func wrapTripleResponse(result any) *tri.Response {
 }
 
 func appendTripleOutgoingAttachments(ctx context.Context, attachments map[string]any) {
+	if len(attachments) == 0 {
+		return
+	}
+	var trailer http.Header
 	for k, v := range attachments {
 		switch val := v.(type) {
 		case string:
-			tri.AppendToOutgoingContext(ctx, k, val)
-		case []string:
-			for _, item := range val {
-				tri.AppendToOutgoingContext(ctx, k, item)
+			if trailer == nil {
+				trailer = make(http.Header, len(attachments))
 			}
+			trailer.Add(k, val)
+		case []string:
+			if trailer == nil {
+				trailer = make(http.Header, len(attachments))
+			}
+			for _, item := range val {
+				trailer.Add(k, item)
+			}
+		default:
+			if k != "dubbo-go-graceful-shutdown-provider-counted" {
+				logger.Warnf("[Triple][Server] triple attachment value with key=%s is invalid, which should be string or []string", k)
+			}
+		}
+	}
+	if len(trailer) == 0 {
+		return
+	}
+	err := tri.SetTrailer(ctx, trailer)
+	if err == nil {
+		return
+	}
+	if tri.ExtractFromOutgoingContext(ctx) == nil {
+		logger.Warnf("[Triple][Server] set triple outgoing trailer failed, err=%v", err)
+		return
+	}
+	for k, vals := range trailer {
+		for _, val := range vals {
+			tri.AppendToOutgoingContext(ctx, k, val)
 		}
 	}
 }
