@@ -454,7 +454,7 @@ func buildServerSidePackageBody(pkg *DubboPackage) error {
 				return fmt.Errorf("invalid Dubbo request field \"attachments.path\": got %T, want string", attachments[constant.PathKey])
 			}
 		}
-		if v, exists := attachments[constant.InterfaceKey]; exists {
+		if v := attachments[constant.InterfaceKey]; v != nil {
 			if svc.Interface, ok = v.(string); !ok {
 				return fmt.Errorf("invalid Dubbo request field \"attachments.interface\": got %T, want string", v)
 			}
