@@ -32,6 +32,8 @@ import (
 	gxset "github.com/dubbogo/gost/container/set"
 	"github.com/dubbogo/gost/gof/observer"
 	"github.com/dubbogo/gost/log/logger"
+
+	"golang.org/x/sync/singleflight"
 )
 
 import (
@@ -47,8 +49,9 @@ import (
 )
 
 var (
-	metaCache *store.CacheManager
-	cacheOnce sync.Once
+	metaCache   *store.CacheManager
+	cacheOnce   sync.Once
+	reportReads singleflight.Group
 )
 
 func initCache(app string) {
@@ -408,7 +411,7 @@ func GetMetadataInfoWithContext(ctx context.Context, app string, instance regist
 
 	if storageType == constant.RemoteMetadataStorageType {
 		metricStorageType = metricsMetadata.StorageTypeRemote
-		metadataInfo, source, err = getRemoteMetadataInfo(ctx, app, instance, revision, registryId)
+		metadataInfo, source, err = getRemoteMetadataInfo(ctx, app, instance, revision, registryId, cacheKey)
 	} else {
 		metadataInfo, source, err = getMetadataInfoFromRPC(ctx, app, instance, revision, registryId)
 	}
@@ -417,7 +420,9 @@ func GetMetadataInfoWithContext(ctx context.Context, app string, instance regist
 		return nil, err
 	}
 	logMetadataRevisionMismatch(metadataInfo, source, app, revision, registryId, instance)
-	metaCache.Set(cacheKey, metadataInfo)
+	if source == metricsMetadata.SourceRpc {
+		metaCache.Set(cacheKey, metadataInfo)
+	}
 	publishMetadataFetchEvent(app, source, metricStorageType, nil)
 	return metadataInfo, nil
 }
@@ -572,10 +577,37 @@ func getMetadataInfoFromRPC(ctx context.Context, app string, instance registry.S
 	return metadataInfo, metricsMetadata.SourceRpc, err
 }
 
-func getRemoteMetadataInfo(ctx context.Context, app string, instance registry.ServiceInstance, revision string, registryId string) (*info.MetadataInfo, string, error) {
-	metadataInfo, reportErr := metadata.GetMetadataFromMetadataReport(revision, instance, registryId)
-	if reportErr == nil && metadataInfo != nil {
-		return metadataInfo, metricsMetadata.SourceReport, nil
+func getRemoteMetadataInfo(ctx context.Context, app string, instance registry.ServiceInstance, revision, registryId, cacheKey string) (*info.MetadataInfo, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, metricsMetadata.SourceReport, err
+	}
+	// A report read belongs to the revision. Only the wait and RPC fallback
+	// belong to this instance, so canceling one listener cannot cancel others.
+	result := reportReads.DoChan(cacheKey, func() (any, error) {
+		// Another flight may have completed since the caller's cache lookup.
+		if cached, ok := metaCache.Get(cacheKey); ok {
+			return cached, nil
+		}
+		meta, err := metadata.GetMetadataFromMetadataReport(revision, instance, registryId)
+		if err == nil && meta != nil {
+			// Publish before releasing the flight, even if the first waiter left.
+			metaCache.Set(cacheKey, meta)
+		}
+		return meta, err
+	})
+
+	var reportErr error
+	select {
+	case <-ctx.Done():
+		return nil, metricsMetadata.SourceReport, ctx.Err()
+	case res := <-result:
+		if err := ctx.Err(); err != nil {
+			return nil, metricsMetadata.SourceReport, err
+		}
+		reportErr = res.Err
+		if meta, _ := res.Val.(*info.MetadataInfo); reportErr == nil && meta != nil {
+			return meta, metricsMetadata.SourceReport, nil
+		}
 	}
 	logMetadataReportFallback(app, registryId, revision, reportErr)
 

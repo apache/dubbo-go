@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 )
 
 import (
@@ -531,6 +532,84 @@ func TestGetMetadataInfo_LocalStorageGoesDirectlyToRPC(t *testing.T) {
 	assert.Contains(t, err.Error(), "storage_type=local")
 	assert.Contains(t, err.Error(), "metadata service URL params missing",
 		"local storage path should go directly to RPC, not touch the metadata report")
+}
+
+func TestConcurrentRemoteMetadataReads(t *testing.T) {
+	const id = "shared-report"
+	cacheOnce.Do(func() { initCache(testApp) })
+	for _, fail := range []bool{false, true} {
+		revision := fmt.Sprintf("shared-fail-%t", fail)
+		t.Run(revision, func(t *testing.T) {
+			report := new(listenerMockMetadataReport)
+			extension.SetMetadataReportFactory(id, func() metadatareport.MetadataReportFactory { return report })
+			opts := metadata.NewReportOptions(metadata.WithRegistryId(id), metadata.WithProtocol(id), metadata.WithAddress("127.0.0.1"))
+			require.NoError(t, opts.Init())
+			t.Cleanup(metadata.ClearMetadataReportInstances)
+
+			key := metadataCacheKey(testApp, id, revision)
+			metaCache.Delete(key)
+			t.Cleanup(func() { metaCache.Delete(key) })
+			expected := newTestMetadataInfo(t, revision, 20099, "")
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				call := report.On("GetAppMetadata").Run(func(mock.Arguments) { <-release })
+				if fail {
+					call.Return(nil, fmt.Errorf("report unavailable"))
+				} else {
+					call.Return(expected, nil)
+				}
+				defer call.Unset()
+				start := func(ctx context.Context, port int) <-chan error {
+					instance := newTestServiceInstanceOnly(port, "", revision)
+					instance.GetMetadata()[constant.MetadataStorageTypePropertyName] = constant.RemoteMetadataStorageType
+					done := make(chan error, 1)
+					go func() {
+						got, err := GetMetadataInfoWithContext(ctx, testApp, instance, revision, id)
+						if err == nil {
+							assert.Same(t, expected, got)
+						}
+						done <- err
+					}()
+					return done
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				first := start(ctx, 20001)
+				synctest.Wait()
+				second := start(t.Context(), 20002)
+				third := start(t.Context(), 20003)
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-first:
+					assert.ErrorIs(t, err, context.Canceled)
+				default:
+					t.Error("canceled caller is still waiting on the report")
+				}
+				close(release)
+				for i, done := range []<-chan error{second, third} {
+					err := <-done
+					if fail {
+						assert.ErrorContains(t, err, "url_construction failed:")
+						assert.ErrorContains(t, err, fmt.Sprintf("instance_id=127.0.0.1:%d", 20002+i))
+					} else {
+						assert.NoError(t, err)
+					}
+				}
+				synctest.Wait()
+			})
+			report.AssertNumberOfCalls(t, "GetAppMetadata", 1)
+			if fail {
+				report.On("GetAppMetadata").Return(expected, nil).Once()
+				instance := newTestServiceInstanceOnly(20001, "", revision)
+				instance.GetMetadata()[constant.MetadataStorageTypePropertyName] = constant.RemoteMetadataStorageType
+				got, err := GetMetadataInfo(testApp, instance, revision, id)
+				require.NoError(t, err)
+				require.Same(t, expected, got)
+			}
+		})
+	}
 }
 
 func TestGetMetadataInfo_FallbackToRPC(t *testing.T) {
