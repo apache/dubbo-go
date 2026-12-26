@@ -163,7 +163,8 @@ func InitTest(t *testing.T) (*Server, *common.URL) {
 			SessionName:      "client",
 		},
 	})
-	require.NoError(t, clientConf.CheckValidity())
+	cliCfg := getClientConf()
+	require.NoError(t, cliCfg.CheckValidity())
 	SetServerConfig(ServerConfig{
 		SessionNumber:  700,
 		SessionTimeout: "20s",
@@ -181,7 +182,8 @@ func InitTest(t *testing.T) (*Server, *common.URL) {
 			SessionName:      "server",
 		},
 	})
-	require.NoError(t, srvConf.CheckValidity())
+	srvCfg := GetServerConfig()
+	require.NoError(t, srvCfg.CheckValidity())
 
 	url, err := common.NewURL("dubbo://127.0.0.1:20060/com.ikurento.user.UserProvider?anyhost=true&" +
 		"application=BDTService&category=providers&default.timeout=10000&dubbo=dubbo-provider-golang-1.0.0&" +
@@ -319,32 +321,33 @@ func TestInitClientTLS(t *testing.T) {
 	}
 
 	t.Run("valid TLS config enables SSLEnabled and TLSBuilder", func(t *testing.T) {
-		clientConf = GetDefaultClientConfig()
+		SetClientConf(*GetDefaultClientConfig())
 		url := newURL()
 		url.SetAttribute(constant.TLSConfigKey, &global.TLSConfig{
 			CACertFile: "/path/to/ca.crt",
 		})
 		initClient(url)
-		assert.True(t, clientConf.SSLEnabled)
-		assert.NotNil(t, clientConf.TLSBuilder)
+		cfg := getClientConf()
+		assert.True(t, cfg.SSLEnabled)
+		assert.NotNil(t, cfg.TLSBuilder)
 	})
 
 	t.Run("invalid TLS config keeps TLS disabled", func(t *testing.T) {
-		clientConf = GetDefaultClientConfig()
+		SetClientConf(*GetDefaultClientConfig())
 		url := newURL()
 		url.SetAttribute(constant.TLSConfigKey, &global.TLSConfig{
 			CACertFile: "",
 		})
 		initClient(url)
-		assert.False(t, clientConf.SSLEnabled)
+		assert.False(t, getClientConf().SSLEnabled)
 	})
 
 	t.Run("wrong TLSConfigKey type returns early without panic", func(t *testing.T) {
-		clientConf = GetDefaultClientConfig()
+		SetClientConf(*GetDefaultClientConfig())
 		url := newURL()
 		url.SetAttribute(constant.TLSConfigKey, "not a *global.TLSConfig")
 		initClient(url)
-		assert.False(t, clientConf.SSLEnabled)
+		assert.False(t, getClientConf().SSLEnabled)
 	})
 }
 

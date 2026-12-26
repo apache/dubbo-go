@@ -20,6 +20,7 @@ package getty
 import (
 	"context"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -109,7 +110,8 @@ func getServer(t *testing.T) (*Server, *common.URL) {
 			SessionName:      "client",
 		},
 	})
-	require.NoError(t, clientConf.CheckValidity())
+	cliCfg := getClientConf()
+	require.NoError(t, cliCfg.CheckValidity())
 	SetServerConfig(ServerConfig{
 		SessionNumber:  700,
 		SessionTimeout: "20s",
@@ -127,7 +129,8 @@ func getServer(t *testing.T) (*Server, *common.URL) {
 			SessionName:      "server",
 		},
 	})
-	require.NoError(t, srvConf.CheckValidity())
+	srvCfg := GetServerConfig()
+	require.NoError(t, srvCfg.CheckValidity())
 
 	url, err := common.NewURL("dubbo://127.0.0.1:20061/com.ikurento.user.AdminProvider?anyhost=true&" +
 		"application=BDTService&category=providers&default.timeout=10000&dubbo=dubbo-provider-golang-1.0.0&" +
@@ -170,4 +173,61 @@ func (a *AdminProvider) GetAdmin(ctx context.Context, req []any, rsp *User) erro
 
 func (a *AdminProvider) Reference() string {
 	return "AdminProvider"
+}
+
+func TestPackageHandlerWriteConfigIsolation(t *testing.T) {
+	remoting.RegistryCodec("dubbo", &DubboTestCodec{})
+	url, err := common.NewURL("dubbo://127.0.0.1:20062/com.ikurento.user.AdminProvider")
+	require.NoError(t, err)
+
+	origClient := getClientConf()
+	origServer := GetServerConfig()
+	t.Cleanup(func() {
+		SetClientConf(origClient)
+		SetServerConfig(origServer)
+	})
+
+	clientCfg := *GetDefaultClientConfig()
+	clientCfg.GettySessionParam.MaxMsgLen = 102400
+	SetClientConf(clientCfg)
+	serverCfg := *GetDefaultServerConfig()
+	serverCfg.GettySessionParam.MaxMsgLen = 102400
+	SetServerConfig(serverCfg)
+
+	codec, err := remoting.NewCodec(url)
+	require.NoError(t, err)
+
+	cli := &Client{conf: getClientConf(), codec: codec}
+	srv := &Server{conf: GetServerConfig(), codec: codec}
+	cliHandler := NewRpcClientPackageHandler(cli)
+	srvHandler := NewRpcServerPackageHandler(srv)
+
+	req := remoting.NewRequest("2.0.2")
+	req.Event = true
+	res := remoting.NewResponse(req.ID, "2.0.2")
+	res.Event = true
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 20 {
+				_, err := cliHandler.Write(nil, req)
+				assert.NoError(t, err)
+				_, err = srvHandler.Write(nil, res)
+				assert.NoError(t, err)
+
+				nextSrv := serverCfg
+				nextSrv.GettySessionParam.MaxMsgLen = 1024 + idx*10 + j
+				SetServerConfig(nextSrv)
+				_ = GetServerConfig()
+
+				nextCli := clientCfg
+				nextCli.GettySessionParam.MaxMsgLen = 1024 + idx*10 + j
+				SetClientConf(nextCli)
+			}
+		}(i)
+	}
+	wg.Wait()
 }

@@ -54,15 +54,27 @@ var (
 	// No response arrived within the request timeout.
 	errClientReadTimeout = rpcerror.NewKindError(rpcerror.KindTimeout, "maybe the client read timeout or fail to decode tcp stream in Writer.Write")
 
-	clientConf = GetDefaultClientConfig()
-
-	clientGrPool gxsync.GenericTaskPool
+	clientConf   atomic.Pointer[ClientConfig]
+	clientGrPool atomic.Pointer[gxsync.GenericTaskPool]
 )
+
+func init() {
+	clientConf.Store(GetDefaultClientConfig())
+}
 
 // it is init client for single protocol.
 func initClient(url *common.URL) {
+	cfg, ok := resolveClientConfig(getClientConf(), url)
+	clientConf.Store(&cfg)
+	if ok {
+		setClientGrPool(cfg.GrPoolSize)
+		rand.Seed(time.Now().UnixNano())
+	}
+}
+
+func resolveClientConfig(cfg ClientConfig, url *common.URL) (ClientConfig, bool) {
 	if url.Protocol == "" {
-		return
+		return cfg, false
 	}
 
 	// Ensure application config is available via URL attribute
@@ -71,73 +83,83 @@ func initClient(url *common.URL) {
 	protocolConfRaw, ok := url.GetAttribute(constant.ProtocolConfigKey)
 	if !ok || protocolConfRaw == nil {
 		logger.Warn("[Remoting][Getty] protocolConfig not found in URL attributes")
-		return
+		return cfg, false
 	}
 	protocolConfMap, ok := protocolConfRaw.(map[string]*global.ProtocolConfig)
 	if !ok || protocolConfMap == nil {
 		logger.Warn("[Remoting][Getty] protocolConfig assert failed or is nil")
-		return
+		return cfg, false
 	}
 
 	protocolConf := protocolConfMap[url.Protocol]
 	if protocolConf == nil {
 		logger.Info("[Remoting][Getty] use default getty client config")
-		return
-	} else {
-		// client tls config
-		if tlsConfRaw, ok := url.GetAttribute(constant.TLSConfigKey); ok {
-			tlsConf, ok := tlsConfRaw.(*global.TLSConfig)
-			if !ok {
-				logger.Error("[Remoting][Getty] getty client initialized the TLSConfig configuration failed")
-				return
-			}
-			if dubbotls.IsClientTLSValid(tlsConf) {
-				clientConf.SSLEnabled = true
-				clientConf.TLSBuilder = &getty.ClientTlsConfigBuilder{
-					ClientKeyCertChainPath:        tlsConf.TLSCertFile,
-					ClientPrivateKeyPath:          tlsConf.TLSKeyFile,
-					ClientTrustCertCollectionPath: tlsConf.CACertFile,
-				}
-				logger.Info("[Remoting][Getty] getty client initialized the TLSConfig configuration")
-			}
-		}
-		//getty params
-		gettyClientConfig := protocolConf.Params
-		if gettyClientConfig == nil {
-			logger.Debug("[Remoting][Getty] gettyClientConfig is nil")
-			return
-		}
-		gettyClientConfigBytes, err := yaml.Marshal(gettyClientConfig)
-		if err != nil {
-			panic(err)
-		}
-		err = yaml.Unmarshal(gettyClientConfigBytes, clientConf)
-		if err != nil {
-			panic(err)
-		}
+		return cfg, false
 	}
-	if err := clientConf.CheckValidity(); err != nil {
-		logger.Warnf("[Remoting][Getty] checkValidity error, err=%v", err)
-		return
-	}
-	setClientGrPool()
 
-	rand.Seed(time.Now().UnixNano())
+	// client tls config
+	if tlsConfRaw, ok := url.GetAttribute(constant.TLSConfigKey); ok {
+		tlsConf, ok := tlsConfRaw.(*global.TLSConfig)
+		if !ok {
+			logger.Error("[Remoting][Getty] getty client initialized the TLSConfig configuration failed")
+			return cfg, false
+		}
+		if dubbotls.IsClientTLSValid(tlsConf) {
+			cfg.SSLEnabled = true
+			cfg.TLSBuilder = &getty.ClientTlsConfigBuilder{
+				ClientKeyCertChainPath:        tlsConf.TLSCertFile,
+				ClientPrivateKeyPath:          tlsConf.TLSKeyFile,
+				ClientTrustCertCollectionPath: tlsConf.CACertFile,
+			}
+			logger.Info("[Remoting][Getty] getty client initialized the TLSConfig configuration")
+		}
+	}
+	//getty params
+	gettyClientConfig := protocolConf.Params
+	if gettyClientConfig == nil {
+		logger.Debug("[Remoting][Getty] gettyClientConfig is nil")
+		return cfg, false
+	}
+	gettyClientConfigBytes, err := yaml.Marshal(gettyClientConfig)
+	if err != nil {
+		panic(err)
+	}
+	if err = yaml.Unmarshal(gettyClientConfigBytes, &cfg); err != nil {
+		panic(err)
+	}
+	if err := cfg.CheckValidity(); err != nil {
+		logger.Warnf("[Remoting][Getty] checkValidity error, err=%v", err)
+		return cfg, false
+	}
+	return cfg, true
 }
 
 // SetClientConf ClientConf
 func SetClientConf(c ClientConfig) {
-	clientConf = &c
-	err := clientConf.CheckValidity()
+	cfg := c
+	err := cfg.CheckValidity()
+	clientConf.Store(&cfg)
 	if err != nil {
 		logger.Warnf("[Remoting][Getty] clientConfig checkValidity error, err=%v", err)
 		return
 	}
-	setClientGrPool()
+	setClientGrPool(cfg.GrPoolSize)
 }
 
-func setClientGrPool() {
-	clientGrPool = gxsync.NewTaskPoolSimple(clientConf.GrPoolSize)
+func setClientGrPool(grPoolSize int) {
+	pool := gxsync.NewTaskPoolSimple(grPoolSize)
+	clientGrPool.Store(&pool)
+}
+
+func getClientGrPool() gxsync.GenericTaskPool {
+	if pool := clientGrPool.Load(); pool != nil {
+		return *pool
+	}
+	return nil
+}
+
+func getClientConf() ClientConfig {
+	return *clientConf.Load()
 }
 
 // Options : param config
@@ -190,8 +212,11 @@ func (c *Client) Connect(url *common.URL) error {
 	if c.closed.Load() {
 		return errClientClosed
 	}
-	initClient(url)
-	c.conf = *clientConf
+	cfg, ok := resolveClientConfig(getClientConf(), url)
+	if ok && getClientGrPool() == nil {
+		setClientGrPool(cfg.GrPoolSize)
+	}
+	c.conf = cfg
 	c.sslEnabled = c.conf.SSLEnabled
 	// codec
 	if c.releaseCodec == nil {
