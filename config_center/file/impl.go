@@ -151,7 +151,11 @@ func (fsdc *FileSystemDynamicConfiguration) GetConfigKeysByGroup(group string) (
 	tmpPath := fsdc.GetPath("", group)
 	r := gxset.NewSet()
 
-	fileInfo, _ := os.ReadDir(tmpPath)
+	fileInfo, err := os.ReadDir(tmpPath)
+	// a group that does not exist yet has no keys
+	if err != nil && !os.IsNotExist(err) {
+		return nil, perrors.WithStack(err)
+	}
 
 	for _, file := range fileInfo {
 		// list file
