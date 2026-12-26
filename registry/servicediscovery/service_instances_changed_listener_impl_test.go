@@ -579,6 +579,10 @@ func TestConcurrentRemoteMetadataReads(t *testing.T) {
 				second := start(t.Context(), 20002)
 				third := start(t.Context(), 20003)
 				synctest.Wait()
+				// All three callers are blocked and the report has not returned.
+				// Count reads here so neither cache hits nor cancellation can mask duplicates.
+				report.AssertNumberOfCalls(t, "GetAppMetadata", 1)
+
 				cancel()
 				synctest.Wait()
 				select {
