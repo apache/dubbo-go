@@ -301,3 +301,23 @@ func TestDialRequestTimeoutDoesNotLeakAcrossDials(t *testing.T) {
 	require.Equal(t, "500ms", dial(WithRequestTimeout(500*time.Millisecond)))
 	require.Equal(t, "3s", dial())
 }
+
+func TestReferenceFilterExclusion(t *testing.T) {
+	tests := []struct {
+		name   string
+		filter string
+		want   string
+	}{
+		{"keeps a longer name", "generic_service,-generic", "generic_service"},
+		{"space before the name", "echo, token,-token", "echo"},
+		{"space before the minus", "echo, token, -token", "echo"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := defaultReferenceOptions()
+			WithFilter(tt.filter)(opts)
+			got := opts.getURLMap().Get(constant.ReferenceFilterKey)
+			require.Equal(t, constant.DefaultReferenceFilters+","+tt.want, got)
+		})
+	}
+}

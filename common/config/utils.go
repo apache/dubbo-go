@@ -19,8 +19,6 @@ package config
 
 import (
 	"errors"
-	"fmt"
-	"regexp"
 	"strings"
 )
 
@@ -90,26 +88,28 @@ func MergeValue(str1, str2, def string) string {
 	return removeMinus(strings.Split(str, ","))
 }
 
+// removeMinus drops the names excluded with a "-" prefix. Each exclusion removes one name, compared as a
+// whole and without the surrounding spaces.
 func removeMinus(strArr []string) string {
-	if len(strArr) == 0 {
-		return ""
-	}
-	var normalStr string
-	var minusStrArr []string
+	excluded := make(map[string]int)
 	for _, v := range strArr {
-		if strings.HasPrefix(v, "-") {
-			minusStrArr = append(minusStrArr, v[1:])
-		} else {
-			normalStr += fmt.Sprintf(",%s", v)
+		if name, ok := strings.CutPrefix(strings.TrimSpace(v), "-"); ok {
+			excluded[strings.TrimSpace(name)]++
 		}
 	}
-	normalStr = strings.Trim(normalStr, ",")
-	for _, v := range minusStrArr {
-		normalStr = strings.Replace(normalStr, v, "", 1)
+	kept := make([]string, 0, len(strArr))
+	for _, v := range strArr {
+		name := strings.TrimSpace(v)
+		if name == "" || strings.HasPrefix(name, "-") {
+			continue
+		}
+		if excluded[name] > 0 {
+			excluded[name]--
+			continue
+		}
+		kept = append(kept, v)
 	}
-	reg := regexp.MustCompile("[,]+")
-	normalStr = reg.ReplaceAllString(strings.Trim(normalStr, ","), ",")
-	return normalStr
+	return strings.Join(kept, ",")
 }
 
 func IsValid(addr string) bool {

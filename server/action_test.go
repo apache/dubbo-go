@@ -426,6 +426,13 @@ func TestGetUrlMapWithMetricsFilterOrder(t *testing.T) {
 		}
 	})
 
+	t.Run("removing generic preserves generic_service", func(t *testing.T) {
+		require.True(t, extension.HasFilter(constant.GenericServiceFilterKey))
+		filters := newSvcOpts(false, false,
+			constant.GenericServiceFilterKey+",-"+constant.GenericFilterKey).getUrlMap().Get(constant.ServiceFilterKey)
+		assert.Equal(t, constant.GenericServiceFilterKey, filters)
+	})
+
 	t.Run("service filter already listing metrics keeps it once", func(t *testing.T) {
 		for _, serviceFilter := range []string{
 			"echo," + constant.MetricsFilterKey + "," + constant.TpsLimitFilterKey,
