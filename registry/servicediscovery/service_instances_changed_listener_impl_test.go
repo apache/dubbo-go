@@ -560,17 +560,7 @@ func TestConcurrentRemoteMetadataReads(t *testing.T) {
 				}
 				defer call.Unset()
 				start := func(ctx context.Context, port int) <-chan error {
-					instance := newTestServiceInstanceOnly(port, "", revision)
-					instance.GetMetadata()[constant.MetadataStorageTypePropertyName] = constant.RemoteMetadataStorageType
-					done := make(chan error, 1)
-					go func() {
-						got, err := GetMetadataInfoWithContext(ctx, testApp, instance, revision, id)
-						if err == nil {
-							assert.Same(t, expected, got)
-						}
-						done <- err
-					}()
-					return done
+					return startReportRead(t, ctx, id, expected, port)
 				}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
@@ -593,15 +583,7 @@ func TestConcurrentRemoteMetadataReads(t *testing.T) {
 				}
 				close(release)
 				require.ErrorIs(t, cancelErr, context.Canceled)
-				for i, done := range []<-chan error{second, third} {
-					err := <-done
-					if fail {
-						require.ErrorContains(t, err, "url_construction failed:")
-						require.ErrorContains(t, err, fmt.Sprintf("instance_id=127.0.0.1:%d", 20002+i))
-					} else {
-						require.NoError(t, err)
-					}
-				}
+				checkReportWaiters(t, fail, second, third)
 				synctest.Wait()
 			})
 			report.AssertNumberOfCalls(t, "GetAppMetadata", 1)
@@ -615,6 +597,65 @@ func TestConcurrentRemoteMetadataReads(t *testing.T) {
 			}
 		})
 	}
+}
+
+func startReportRead(t *testing.T, ctx context.Context, id string, expected *info.MetadataInfo, port int) <-chan error {
+	instance := newTestServiceInstanceOnly(port, "", expected.Revision)
+	instance.GetMetadata()[constant.MetadataStorageTypePropertyName] = constant.RemoteMetadataStorageType
+	done := make(chan error, 1)
+	go func() {
+		got, err := GetMetadataInfoWithContext(ctx, testApp, instance, expected.Revision, id)
+		if err == nil {
+			assert.Same(t, expected, got)
+		}
+		done <- err
+	}()
+	return done
+}
+
+func checkReportWaiters(t *testing.T, fail bool, waiters ...<-chan error) {
+	t.Helper()
+	for i, done := range waiters {
+		err := <-done
+		if fail {
+			require.ErrorContains(t, err, "url_construction failed:")
+			require.ErrorContains(t, err, fmt.Sprintf("instance_id=127.0.0.1:%d", 20002+i))
+		} else {
+			require.NoError(t, err)
+		}
+	}
+}
+
+// Storage type is read between the initial cache miss and the shared report read.
+type cacheRefillInstance struct {
+	registry.ServiceInstance
+	refill func()
+}
+
+func (i cacheRefillInstance) GetMetadata() map[string]string {
+	i.refill()
+	return i.ServiceInstance.GetMetadata()
+}
+
+func TestRemoteMetadataBeforeReportRead(t *testing.T) {
+	cacheOnce.Do(func() { initCache(testApp) })
+	const revision = "before-report"
+	key := metadataCacheKey(testApp, t.Name(), revision)
+	metaCache.Delete(key)
+	t.Cleanup(func() { metaCache.Delete(key) })
+	instance := newTestServiceInstanceOnly(20001, "", revision)
+	instance.GetMetadata()[constant.MetadataStorageTypePropertyName] = constant.RemoteMetadataStorageType
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := GetMetadataInfoWithContext(ctx, testApp, instance, revision, t.Name())
+	require.ErrorIs(t, err, context.Canceled)
+
+	expected := newTestMetadataInfo(t, revision, 20001, "")
+	refilled := cacheRefillInstance{instance, func() { metaCache.Set(key, expected) }}
+	got, err := GetMetadataInfo(testApp, refilled, revision, t.Name())
+	require.NoError(t, err)
+	require.Same(t, expected, got)
 }
 
 func TestGetMetadataInfo_FallbackToRPC(t *testing.T) {
