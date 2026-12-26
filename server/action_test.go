@@ -18,10 +18,12 @@
 package server
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 import (
@@ -30,12 +32,14 @@ import (
 )
 
 import (
+	"dubbo.apache.org/dubbo-go/v3/cluster/loadbalance"
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	_ "dubbo.apache.org/dubbo-go/v3/filter/metrics"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
+	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 )
 
 func newAtomicBool(v bool) *atomic.Bool {
@@ -577,6 +581,73 @@ func TestGetUrlMapMethodLimits(t *testing.T) {
 	assert.Equal(t, "method-handler", urlMap.Get("methods.limited."+constant.ExecuteRejectedExecutionHandlerKey))
 	assert.Empty(t, urlMap.Get("methods.retried."+constant.ExecuteLimitKey))
 }
+
+// TestServiceWeightSeenByConsumer registers a service through the public API and
+// checks the weight a consumer computes from the provider URL.
+func TestServiceWeightSeenByConsumer(t *testing.T) {
+	const interfaceName = "com.example.WeightService"
+	tests := []struct {
+		name           string
+		providerWeight int64
+		serviceWeight  int64
+		opts           []ServiceOption
+		want           int64
+	}{
+		{name: "unset", want: constant.DefaultWeight},
+		{name: "provider", providerWeight: 50, want: 50},
+		{name: "service", serviceWeight: 200, want: 200},
+		{name: "service over provider", providerWeight: 50, serviceWeight: 200, want: 200},
+		{
+			name:          "method without weight",
+			serviceWeight: 200,
+			opts:          []ServiceOption{WithMethod(&global.MethodConfig{Name: "SayHello", Retries: "1"})},
+			want:          200,
+		},
+		{
+			name:          "method with weight",
+			serviceWeight: 200,
+			opts:          []ServiceOption{WithMethod(&global.MethodConfig{Name: "SayHello", Weight: 30})},
+			want:          30,
+		},
+		{
+			name: "explicit zero in params",
+			opts: []ServiceOption{WithParam(constant.WeightKey, "0")},
+			want: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider := global.DefaultProviderConfig()
+			provider.Weight = tt.providerWeight
+			service := global.DefaultServiceConfig()
+			service.Interface = interfaceName
+			service.Weight = tt.serviceWeight
+			provider.Services[interfaceName] = service
+
+			srv, err := NewServer(SetServerProvider(provider))
+			require.NoError(t, err)
+			handler := &weightTestService{}
+			require.NoError(t, srv.RegisterService(handler, tt.opts...))
+
+			urlMap := srv.GetServiceOptions(common.GetReference(handler)).getUrlMap()
+			providerURL := common.NewURLWithOptions(common.WithParams(urlMap))
+			consumerURL := common.NewURLWithOptions(common.WithMethods([]string{"SayHello"}))
+			invoker := base.NewBaseInvoker(providerURL.MergeURL(consumerURL))
+			inv := invocation.NewRPCInvocation("SayHello", nil, nil)
+			// The service was exported just now, so look at it after the warmup period.
+			warm := time.Now().Unix() + constant.DefaultWarmup + 1
+
+			assert.Equal(t, tt.want, loadbalance.GetWeightAt(invoker, inv, warm))
+		})
+	}
+}
+
+type weightTestService struct{}
+
+func (*weightTestService) SayHello(context.Context, string) (string, error) { return "", nil }
+
+func (*weightTestService) Reference() string { return "com.example.WeightService" }
 
 // Test loadProtocol with matching IDs
 func TestLoadProtocol(t *testing.T) {
