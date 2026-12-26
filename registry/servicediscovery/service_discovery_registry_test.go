@@ -1850,3 +1850,31 @@ func (m *blockingMockServiceDiscovery) GetInstances(name string) []registry.Serv
 func (m *blockingMockServiceDiscovery) AddListener(registry.ServiceInstancesChangedListener) error {
 	return nil
 }
+
+func TestMappedSubscriptionsShareOwnerAndDetachIndependently(t *testing.T) {
+	sd, mapping := setupEnvironment(t)
+	u, err := common.NewURL(testRegistryURL, common.WithParamsValue(constant.RegistryKey, "mock"))
+	require.NoError(t, err)
+	reg, err := newServiceDiscoveryRegistry(u)
+	require.NoError(t, err)
+	owner := reg.(*serviceDiscoveryRegistry)
+	notify := &mockNotifyListener{}
+	subscribe := func(name string) *common.URL {
+		mapping.data[name] = gxset.NewSet(testApp)
+		url, err := common.NewURL("dubbo://127.0.0.1:20000/", common.WithInterface(name), common.WithParamsValue(constant.SideKey, constant.SideConsumer))
+		require.NoError(t, err)
+		sd.wg.Add(1)
+		require.NoError(t, owner.Subscribe(url, notify))
+		sd.wg.Wait()
+		return url
+	}
+	first := subscribe(testInterface)
+	l := owner.getServiceListener(testApp)
+	require.NotNil(t, l)
+	second := subscribe(testInterface + "Other")
+	require.Same(t, l, owner.getServiceListener(testApp))
+	require.NoError(t, owner.UnSubscribe(first, notify))
+	require.True(t, listenerHasSubscribers(l))
+	require.NoError(t, owner.UnSubscribe(second, notify))
+	require.False(t, listenerHasSubscribers(l))
+}

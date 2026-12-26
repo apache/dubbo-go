@@ -36,6 +36,7 @@ import (
 type ServiceMappingChangedListenerImpl struct {
 	oldServiceNames *gxset.HashSet
 	listener        registry.NotifyListener
+	owner           *serviceDiscoveryRegistry
 	registryUrl     *common.URL
 	serviceUrl      *common.URL
 	mappingCache    *sync.Map
@@ -62,11 +63,6 @@ func NewMappingListener(registryUrl *common.URL, serviceUrl *common.URL, oldServ
 
 // OnEvent on ServiceMappingChangedEvent the service mapping change event
 func (lstn *ServiceMappingChangedListenerImpl) OnEvent(e observer.Event) error {
-	var (
-		err error
-		reg registry.Registry
-	)
-
 	lstn.mux.Lock()
 	defer lstn.mux.Unlock()
 
@@ -83,33 +79,32 @@ func (lstn *ServiceMappingChangedListenerImpl) OnEvent(e observer.Event) error {
 	if newServiceNames.Empty() || oldServiceNames.String() == newServiceNames.String() {
 		return nil
 	}
-	if newServiceNames.Size() > 0 && oldServiceNames.Empty() {
-		if reg, err = extension.GetRegistry(lstn.registryUrl.Protocol, lstn.registryUrl); err != nil {
-			return err
-		}
-		if sdreg, ok := reg.(*serviceDiscoveryRegistry); ok {
-			sdreg.SubscribeURL(lstn.serviceUrl, lstn.listener, newServiceNames)
-		}
-		lstn.oldServiceNames = newServiceNames
-		return nil
-	}
 	for _, service := range newServiceNames.Values() {
-		if !oldServiceNames.Contains(service) {
+		if oldServiceNames.Contains(service) {
+			continue
+		}
+		if !oldServiceNames.Empty() {
 			logger.Infof("[Registry][ServiceDiscovery] service-application mapping changed for service=%s, newApp=%q oldApp=%q", lstn.serviceUrl.ServiceKey(), newServiceNames, oldServiceNames)
 			lstn.mappingCache.Delete(oldServiceNames.String())
 			lstn.mappingCache.Store(newServiceNames.String(), newServiceNames)
-			if reg, err = extension.GetRegistry(lstn.registryUrl.Protocol, lstn.registryUrl); err != nil {
+		}
+		// Subscribe and UnSubscribe must use the same registry's listener map.
+		owner := lstn.owner
+		if owner == nil {
+			// Preserve the factory lookup for standalone NewMappingListener callers.
+			reg, err := extension.GetRegistry(lstn.registryUrl.Protocol, lstn.registryUrl)
+			if err != nil {
 				return err
 			}
-			if sdreg, ok := reg.(*serviceDiscoveryRegistry); ok {
-				sdreg.SubscribeURL(lstn.serviceUrl, lstn.listener, newServiceNames)
-			}
-			lstn.oldServiceNames = newServiceNames
-			break
+			owner, _ = reg.(*serviceDiscoveryRegistry)
 		}
+		if owner != nil {
+			owner.SubscribeURL(lstn.serviceUrl, lstn.listener, newServiceNames)
+		}
+		lstn.oldServiceNames = newServiceNames
+		break
 	}
-
-	return err
+	return nil
 }
 
 // Stop on ServiceMappingChangedEvent the service mapping change event
