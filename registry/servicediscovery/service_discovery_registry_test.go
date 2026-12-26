@@ -497,6 +497,16 @@ func TestServiceDiscoveryRegistrySubscribeMetadataReportA2A(t *testing.T) {
 	assert.Equal(t, 1, mockSD.getListenerAddCount(), "an identical mapping replay must not trigger another AddListener")
 }
 
+type countingMappingSubscriber struct {
+	mockNotifyListener
+	deliveries int
+}
+
+func (n *countingMappingSubscriber) NotifyAll(_ []*registry.ServiceEvent, callback func()) {
+	n.deliveries++
+	callback()
+}
+
 // TestServiceDiscoveryRegistryUnSubscribe verifies the unsubscription logic.
 func TestServiceDiscoveryRegistryUnSubscribe(t *testing.T) {
 	mockSD, mockMapping := setupEnvironment(t)
@@ -515,18 +525,30 @@ func TestServiceDiscoveryRegistryUnSubscribe(t *testing.T) {
 		common.WithParamsValue(constant.SideKey, constant.SideConsumer),
 	)
 
+	notify := &countingMappingSubscriber{}
 	mockSD.wg.Add(1)
-	_ = reg.Subscribe(consumerURL, &mockNotifyListener{})
+	require.NoError(t, reg.Subscribe(consumerURL, notify))
 	mockSD.wg.Wait()
 
 	metaInfo := metadata.GetMetadataInfo(regID)
 	require.NotNil(t, metaInfo)
 	assert.Len(t, metaInfo.GetSubscribedURLs(), 1)
 
-	err = reg.UnSubscribe(consumerURL, &mockNotifyListener{})
+	// Replay a snapshot through the listener actually installed on the backend.
+	// The first delivery proves the subscription was active before removal.
+	listener := mockSD.capturedListener
+	require.NotNil(t, listener)
+	snapshot := registry.NewServiceInstancesChangedEvent(testApp, nil)
+	require.NoError(t, listener.OnEvent(snapshot))
+	require.Equal(t, 1, notify.deliveries)
+
+	err = reg.UnSubscribe(consumerURL, notify)
 	require.NoError(t, err)
 	assert.True(t, mockMapping.removeCalled)
 	assert.Empty(t, metaInfo.GetSubscribedURLs())
+
+	require.NoError(t, listener.OnEvent(snapshot))
+	assert.Equal(t, 1, notify.deliveries, "backend event reached subscriber after successful unsubscribe")
 }
 
 func TestServiceDiscoveryRegistryUnSubscribeKeepsMetadataOnRemoveFailure(t *testing.T) {
@@ -758,6 +780,7 @@ type mockServiceDiscovery struct {
 	// (see PR #3623 review feedback on metadata-report path baseline).
 	listenerMu       sync.Mutex
 	listenerAddCount int
+	capturedListener registry.ServiceInstancesChangedListener
 
 	// for Unregister tests
 	instMu            sync.Mutex
@@ -852,11 +875,12 @@ func (m *mockServiceDiscovery) GetRequestInstances([]string, int, int) map[strin
 	return nil
 }
 
-func (m *mockServiceDiscovery) AddListener(registry.ServiceInstancesChangedListener) error {
+func (m *mockServiceDiscovery) AddListener(listener registry.ServiceInstancesChangedListener) error {
 	defer m.wg.Done()
 	m.listenerMu.Lock()
 	m.listenerAdded = true
 	m.listenerAddCount++
+	m.capturedListener = listener
 	m.listenerMu.Unlock()
 	return nil
 }
