@@ -41,7 +41,9 @@ const (
 
 func initFileData(t *testing.T) (*FileSystemDynamicConfiguration, error) {
 	urlString := "registry://127.0.0.1:2181"
-	regurl, err := common.NewURL(urlString)
+	// Without an explicit directory the config center lives in ~/.dubbo/config-center,
+	// which destroy would then delete.
+	regurl, err := common.NewURL(urlString, common.WithParamsValue(ConfigCenterDirParamName, t.TempDir()))
 	require.NoError(t, err)
 	factory, err := extension.GetConfigCenterFactory("file")
 	require.NoError(t, err)
