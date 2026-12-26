@@ -1038,14 +1038,18 @@ func (c *URL) MergeURL(anotherUrl *URL) *URL {
 			params[constant.TimestampKey] = []string{anotherUrl.params.Get(constant.TimestampKey)}
 		}
 
+		// the reference URL's strategy params win even when it lists no methods
+		strategyKeys := []string{constant.LoadbalanceKey, constant.ClusterKey, constant.RetriesKey, constant.TimeoutKey}
+		for _, paramKey := range strategyKeys {
+			if v := anotherUrl.params.Get(paramKey); len(v) > 0 {
+				params[paramKey] = []string{v}
+			}
+		}
+
 		// finally execute methodConfigMergeFcn
 		mergedURL.Methods = make([]string, len(anotherUrl.Methods))
 		for i, method := range anotherUrl.Methods {
-			for _, paramKey := range []string{constant.LoadbalanceKey, constant.ClusterKey, constant.RetriesKey, constant.TimeoutKey} {
-				if v := anotherUrl.params.Get(paramKey); len(v) > 0 {
-					params[paramKey] = []string{v}
-				}
-
+			for _, paramKey := range strategyKeys {
 				methodsKey := "methods." + method + "." + paramKey
 				// if len(mergedURL.GetParam(methodsKey, "")) == 0 {
 				if v := anotherUrl.params.Get(methodsKey); len(v) > 0 {
