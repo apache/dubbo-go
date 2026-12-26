@@ -93,7 +93,22 @@ func (f *adaptiveServiceProviderFilter) Invoke(ctx context.Context, invoker base
 	}
 
 	invocation.SetAttribute(constant.AdaptiveServiceUpdaterKey, updater)
-	return invoker.Invoke(ctx, invocation)
+
+	// OnResponse releases the slot taken by Acquire, but it is not called when
+	// the invoker panics. The Triple server recovers such a panic per request, so
+	// release the slot here, or it stays occupied as long as the process runs.
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		if updateErr := updater.DoUpdate(); updateErr != nil {
+			logger.Errorf("[Filter][AdaptiveSvc] the DoUpdate method failed after a panic, err=%v", updateErr)
+		}
+	}()
+	res := invoker.Invoke(ctx, invocation)
+	returned = true
+	return res
 }
 
 func (f *adaptiveServiceProviderFilter) OnResponse(_ context.Context, res result.Result, invoker base.Invoker,
