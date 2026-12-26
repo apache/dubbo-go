@@ -175,8 +175,8 @@ func isNonRetryableError(err error) bool {
 	case triple_protocol.CodeCanceled, triple_protocol.CodeInvalidArgument,
 		triple_protocol.CodeNotFound, triple_protocol.CodeAlreadyExists,
 		triple_protocol.CodePermissionDenied, triple_protocol.CodeFailedPrecondition,
-		triple_protocol.CodeOutOfRange, triple_protocol.CodeUnimplemented,
-		triple_protocol.CodeDataLoss, triple_protocol.CodeUnauthenticated, triple_protocol.CodeBizError:
+		triple_protocol.CodeOutOfRange, triple_protocol.CodeDataLoss,
+		triple_protocol.CodeUnauthenticated, triple_protocol.CodeBizError:
 		return true
 	case 0:
 		// Classify drops conflicting evidence. Preserve the existing wire business error rule.

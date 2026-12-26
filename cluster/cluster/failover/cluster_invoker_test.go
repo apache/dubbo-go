@@ -259,7 +259,7 @@ func TestFailoverStopsOnNonRetryableError(t *testing.T) {
 	for _, code := range []tri.Code{
 		tri.CodeCanceled, tri.CodeInvalidArgument, tri.CodeNotFound, tri.CodeAlreadyExists,
 		tri.CodePermissionDenied, tri.CodeFailedPrecondition, tri.CodeOutOfRange,
-		tri.CodeUnimplemented, tri.CodeDataLoss, tri.CodeUnauthenticated, tri.CodeBizError,
+		tri.CodeDataLoss, tri.CodeUnauthenticated, tri.CodeBizError,
 	} {
 		cases["triple "+code.String()] = tri.NewError(code, cause)
 	}
@@ -283,21 +283,23 @@ func TestFailoverStopsOnNonRetryableError(t *testing.T) {
 func TestFailoverRetriesRetryableErrors(t *testing.T) {
 	cause := errors.New("permission denied")
 	for name, err := range map[string]error{
-		"unclassified":    cause,
-		"network":         rpcerror.Mark(cause, rpcerror.Network),
-		"closed":          base.ErrClientClosed,
-		"destroyed":       base.ErrDestroyedInvoker,
-		"limit":           rpcerror.WithKind(cause, rpcerror.KindLimit),
-		"unknown":         tri.NewError(tri.CodeUnknown, cause),
-		"internal":        tri.NewError(tri.CodeInternal, cause),
-		"aborted":         tri.NewError(tri.CodeAborted, cause),
-		"exhausted":       tri.NewError(tri.CodeResourceExhausted, cause),
-		"unavailable":     tri.NewError(tri.CodeUnavailable, context.Canceled),
-		"attempt timeout": context.DeadlineExceeded,
-		"wrapped timeout": fmt.Errorf("wrapped: %w", context.DeadlineExceeded),
-		"read timeout":    rpcerror.WithKind(cause, rpcerror.KindTimeout),
-		"local deadline":  tri.NewError(tri.CodeDeadlineExceeded, cause),
-		"remote deadline": tri.NewWireError(tri.CodeDeadlineExceeded, cause),
+		"unclassified":       cause,
+		"network":            rpcerror.Mark(cause, rpcerror.Network),
+		"closed":             base.ErrClientClosed,
+		"destroyed":          base.ErrDestroyedInvoker,
+		"limit":              rpcerror.WithKind(cause, rpcerror.KindLimit),
+		"unknown":            tri.NewError(tri.CodeUnknown, cause),
+		"internal":           tri.NewError(tri.CodeInternal, cause),
+		"aborted":            tri.NewError(tri.CodeAborted, cause),
+		"exhausted":          tri.NewError(tri.CodeResourceExhausted, cause),
+		"unavailable":        tri.NewError(tri.CodeUnavailable, context.Canceled),
+		"unimplemented":      tri.NewError(tri.CodeUnimplemented, cause),
+		"wire unimplemented": tri.NewWireError(tri.CodeUnimplemented, cause),
+		"attempt timeout":    context.DeadlineExceeded,
+		"wrapped timeout":    fmt.Errorf("wrapped: %w", context.DeadlineExceeded),
+		"read timeout":       rpcerror.WithKind(cause, rpcerror.KindTimeout),
+		"local deadline":     tri.NewError(tri.CodeDeadlineExceeded, cause),
+		"remote deadline":    tri.NewWireError(tri.CodeDeadlineExceeded, cause),
 	} {
 		t.Run(name, func(t *testing.T) {
 			provider := mock.NewMockInvoker(gomock.NewController(t))
