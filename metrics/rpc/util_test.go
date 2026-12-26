@@ -146,6 +146,81 @@ func TestBuildLabelsGenericMethodOnProvider(t *testing.T) {
 		"the consumer names the method in its own code")
 }
 
+func TestBuildLabelsProviderBoundsMethodByExportedMethods(t *testing.T) {
+	provider := func(protocol string, methods []string) *common.URL {
+		return common.NewURLWithOptions(
+			common.WithProtocol(protocol),
+			common.WithParamsValue(constant.InterfaceKey, "org.example.Greeter"),
+			common.WithParamsValue(constant.RegistryRoleKey, strconv.Itoa(common.PROVIDER)),
+			common.WithMethods(methods),
+		)
+	}
+	inv := func(method string) *invocation.RPCInvocation {
+		return invocation.NewRPCInvocation(method, []any{"a"}, nil)
+	}
+	methodOf := func(url *common.URL, inv *invocation.RPCInvocation) string {
+		return buildLabels(url, inv)[constant.TagMethod]
+	}
+
+	t.Run("exported method keeps its name", func(t *testing.T) {
+		assert.Equal(t, "Greet", methodOf(provider("dubbo", []string{"Greet"}), inv("Greet")))
+	})
+
+	t.Run("first-rune alias keeps its name", func(t *testing.T) {
+		url := provider("dubbo", []string{"Greet", "greet"})
+		assert.Equal(t, "greet", methodOf(url, inv("greet")))
+	})
+
+	t.Run("unexported methods share one fixed label", func(t *testing.T) {
+		url := provider("dubbo", []string{"Greet"})
+		assert.Equal(t, unknownMethodLabel, methodOf(url, inv("NoSuchMethod0")))
+		assert.Equal(t, unknownMethodLabel, methodOf(url, inv("NoSuchMethod1")))
+		assert.Equal(t, unknownMethodLabel, methodOf(url, inv("GreetExtra")))
+	})
+
+	t.Run("registry provider url is unwrapped", func(t *testing.T) {
+		wrapped := common.NewURLWithOptions(common.WithProtocol(constant.RegistryProtocol))
+		wrapped.SubURL = provider("dubbo", []string{"Greet"})
+		assert.Equal(t, "Greet", methodOf(wrapped, inv("Greet")))
+		assert.Equal(t, unknownMethodLabel, methodOf(wrapped, inv("NoSuchMethod0")))
+	})
+
+	t.Run("consumer is unchanged", func(t *testing.T) {
+		url := common.NewURLWithOptions(
+			common.WithProtocol("dubbo"),
+			common.WithParamsValue(constant.RegistryRoleKey, strconv.Itoa(common.CONSUMER)),
+			common.WithMethods([]string{"Greet"}),
+		)
+		assert.Equal(t, "NoSuchMethod0", methodOf(url, inv("NoSuchMethod0")))
+	})
+
+	t.Run("generic call uses the exported invoked method", func(t *testing.T) {
+		generic := func(method string) *invocation.RPCInvocation {
+			return invocation.NewRPCInvocation(constant.Generic,
+				[]any{method, []string{}, []any{}}, nil)
+		}
+		url := provider("dubbo", []string{"Greet"})
+		assert.Equal(t, "Greet", methodOf(url, generic("Greet")))
+		assert.Equal(t, constant.Generic, methodOf(url, generic("NoSuchMethod0")))
+	})
+
+	t.Run("url without a role keeps the legacy label", func(t *testing.T) {
+		url := common.NewURLWithOptions(
+			common.WithProtocol("dubbo"),
+			common.WithMethods([]string{"Greet"}),
+		)
+		assert.Equal(t, "NoSuchMethod0", methodOf(url, inv("NoSuchMethod0")))
+	})
+
+	t.Run("provider url without an export list keeps the legacy label", func(t *testing.T) {
+		url := common.NewURLWithOptions(
+			common.WithProtocol("dubbo"),
+			common.WithParamsValue(constant.RegistryRoleKey, strconv.Itoa(common.PROVIDER)),
+		)
+		assert.Equal(t, "NoSuchMethod0", methodOf(url, inv("NoSuchMethod0")))
+	})
+}
+
 func TestMetricProtocol(t *testing.T) {
 	tri := common.NewURLWithOptions(common.WithProtocol("tri"))
 	assert.Equal(t, "tri", metricProtocol(tri))
