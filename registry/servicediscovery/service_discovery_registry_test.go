@@ -1902,3 +1902,49 @@ func TestMappedSubscriptionsShareOwnerAndDetachIndependently(t *testing.T) {
 	require.NoError(t, owner.UnSubscribe(second, notify))
 	require.False(t, listenerHasSubscribers(l))
 }
+
+func TestMappingAdditionUsesSubscribingRegistry(t *testing.T) {
+	sd, names := setupEnvironment(t)
+	names.data[testInterface] = gxset.NewSet(testApp)
+	u, err := common.NewURL(testRegistryURL, common.WithParamsValue(constant.RegistryKey, "mock"))
+	require.NoError(t, err)
+	reg, err := newServiceDiscoveryRegistry(u)
+	require.NoError(t, err)
+	owner := reg.(*serviceDiscoveryRegistry)
+	consumer, err := common.NewURL("dubbo://127.0.0.1:20000/", common.WithInterface(testInterface), common.WithParamsValue(constant.SideKey, constant.SideConsumer))
+	require.NoError(t, err)
+
+	sd.wg.Add(1)
+	require.NoError(t, owner.Subscribe(consumer, &mockNotifyListener{}))
+	sd.wg.Wait()
+	listener := owner.serviceMappingListeners[protocolSubscribeKey(consumer)]
+	require.NotNil(t, listener)
+
+	// The second event must install its expanded listener on the original registry.
+	expanded := gxset.NewSet(testApp, "another-app")
+	sd.wg.Add(1)
+	require.NoError(t, listener.OnEvent(registry.NewServiceMappingChangedEvent(consumer.ServiceKey(), expanded)))
+	require.NotNil(t, owner.getServiceListener(sortServices(expanded)))
+	sd.wg.Wait()
+	require.Same(t, sd.capturedListener, owner.getServiceListener(sortServices(expanded)))
+}
+
+func TestStandaloneMappingListenerRetriesRegistryLookup(t *testing.T) {
+	sd, _ := setupEnvironment(t)
+	u, err := common.NewURL(testRegistryURL, common.WithParamsValue(constant.RegistryKey, "unavailable-discovery"))
+	require.NoError(t, err)
+	consumer, err := common.NewURL("dubbo://127.0.0.1:20000/", common.WithInterface(testInterface))
+	require.NoError(t, err)
+	listener := NewMappingListener(u, consumer, gxset.NewSet(), &mockNotifyListener{})
+	event := registry.NewServiceMappingChangedEvent(consumer.ServiceKey(), gxset.NewSet(testApp))
+	require.Error(t, listener.OnEvent(event))
+	require.True(t, listener.oldServiceNames.Empty())
+
+	// A failed lookup must not suppress a replay of the same mapping.
+	u.SetParam(constant.RegistryKey, "mock")
+	sd.wg.Add(1)
+	require.NoError(t, listener.OnEvent(event))
+	require.True(t, listener.oldServiceNames.Contains(testApp))
+	sd.wg.Wait()
+	require.Equal(t, 1, sd.getListenerAddCount())
+}
