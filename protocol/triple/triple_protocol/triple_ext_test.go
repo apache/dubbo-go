@@ -33,6 +33,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1596,6 +1597,56 @@ func TestClientWithSendMaxBytes(t *testing.T) {
 		client := pingv1connect.NewPingServiceClient(server.Client(), server.URL, triple.WithSendMaxBytes(sendMaxBytes), triple.WithSendGzip())
 		sendMaxBytesMatrix(t, client, sendMaxBytes, true)
 	})
+}
+
+func TestClientSendMaxBytesDoesNotDispatchRequest(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		opts []triple.ClientOption
+	}{
+		{name: "triple_fastpath", opts: []triple.ClientOption{triple.WithTriple()}},
+		{name: "triple_duplex", opts: []triple.ClientOption{triple.WithTriple(), triple.WithoutUnaryFastPath()}},
+		{name: "grpc_fastpath", opts: nil},
+		{name: "grpc_duplex", opts: []triple.ClientOption{triple.WithoutUnaryFastPath()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			mux := http.NewServeMux()
+			mux.Handle(pingv1connect.NewPingServiceHandler(pingServer{}))
+			// gRPC may reject an empty body before the RPC handler runs.
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				mux.ServeHTTP(w, r)
+			}))
+			server.EnableHTTP2 = true
+			server.StartTLS()
+			t.Cleanup(server.Close)
+
+			opts := append(append([]triple.ClientOption{}, tc.opts...), triple.WithSendMaxBytes(16))
+			client := pingv1connect.NewPingServiceClient(server.Client(), server.URL, opts...)
+
+			err := client.Ping(
+				context.Background(),
+				triple.NewRequest(&pingv1.PingRequest{Text: strings.Repeat("x", 30)}),
+				triple.NewResponse(&pingv1.PingResponse{}),
+			)
+			assert.NotNil(t, err)
+			assert.Equal(t, triple.CodeOf(err), triple.CodeResourceExhausted)
+			assert.Equal(t, requests.Load(), int32(0))
+
+			resp := &pingv1.PingResponse{}
+			err = client.Ping(
+				context.Background(),
+				triple.NewRequest(&pingv1.PingRequest{Text: "ok"}),
+				triple.NewResponse(resp),
+			)
+			assert.Nil(t, err)
+			assert.Equal(t, resp.Text, "ok")
+			assert.Equal(t, requests.Load(), int32(1))
+		})
+	}
 }
 
 func TestBidiStreamServerSendsFirstMessage(t *testing.T) {

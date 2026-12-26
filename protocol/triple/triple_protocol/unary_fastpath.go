@@ -262,9 +262,21 @@ func (c *unaryFastPathCall) Read(data []byte) (int, error) {
 	return n, wrapIfRSTError(err)
 }
 
-// CloseRead closes the response body. The request body buffer is recycled by
-// unaryRequestBody.Close, not here.
+// CloseRead closes the response body, or abandons a request that has not been
+// sent yet and recycles any buffered request payload. Once makeRequest runs,
+// the request body buffer is recycled by unaryRequestBody.Close instead.
 func (c *unaryFastPathCall) CloseRead() error {
+	c.writeMu.Lock()
+	c.sendOnce.Do(func() {
+		if c.body != nil {
+			c.bufferPool.Put(c.body)
+			c.body = nil
+		}
+		c.bodySent = true
+		c.SetError(context.Canceled)
+		close(c.responseReady)
+	})
+	c.writeMu.Unlock()
 	c.BlockUntilResponseReady()
 	if c.response == nil {
 		return nil
