@@ -178,9 +178,13 @@ func (lstn *ServiceInstancesChangedListenerImpl) refreshServiceURLs() bool {
 
 			revisionToInstances[key] = append(revisionToInstances[key], instance)
 			metadataInfo := newRevisionToMetadata[key]
-			if metadataInfo == nil {
-				metadataInfo = cachedMetadata[key]
+			if metadataInfo != nil {
+				// The service index is shared by all instances of this revision.
+				// Keep each instance in revisionToInstances for URL generation.
+				instance.SetServiceMetadata(metadataInfo)
+				continue
 			}
+			metadataInfo = cachedMetadata[key]
 			if metadataInfo == nil {
 				meta, err := metadataInfoFetcher(lstn.ctx, providerApp, instance, revision, lstn.registryId)
 				if err != nil {

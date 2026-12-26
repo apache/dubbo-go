@@ -732,3 +732,53 @@ func TestGetMetadataInfo_ProviderAppIsolatesSharedRevision(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, providerB, gotB.App, "provider B must get its own metadata, not provider A's")
 }
+
+func TestSameRevisionKeepsMetadataOnEveryInstance(t *testing.T) {
+	const revision = "shared-index"
+	listener := NewServiceInstancesChangedListener(testApp, t.Name(), gxset.NewSet(testApp)).(*ServiceInstancesChangedListenerImpl)
+	key := metadataCacheKey(testApp, t.Name(), revision)
+	t.Cleanup(func() { metaCache.Delete(key) })
+	meta := newTestMetadataInfo(t, revision, 20001, "")
+	listener.revisionToMetadata[key] = meta
+	instances := []registry.ServiceInstance{
+		newTestServiceInstanceOnly(20001, "blue", revision),
+		newTestServiceInstanceOnly(20002, "green", revision),
+	}
+	require.NoError(t, listener.OnEvent(registry.NewServiceInstancesChangedEvent(testApp, instances)))
+	for _, instance := range instances {
+		require.Same(t, meta, instance.GetServiceMetadata())
+	}
+	urls := listener.serviceUrls[common.MatchKey(testInterface, constant.TriProtocol)]
+	require.Len(t, urls, 2)
+	assert.Equal(t, "blue", urls[0].GetParam(constant.EnvironmentKey, ""))
+	assert.Equal(t, "green", urls[1].GetParam(constant.EnvironmentKey, ""))
+}
+
+func BenchmarkRefreshServiceURLsSameRevision(b *testing.B) {
+	l := NewServiceInstancesChangedListener(testApp, "benchmark-refresh", gxset.NewSet(testApp)).(*ServiceInstancesChangedListenerImpl)
+	services := map[string]*info.ServiceInfo{}
+	for i := range 50 {
+		s := info.NewServiceInfo(fmt.Sprintf("S%d", i), "", "", "tri", "", map[string]string{"a": "b", "c": "d"})
+		services[s.GetMatchKey()] = s
+	}
+	key := metadataCacheKey(testApp, "benchmark-refresh", "bench-revision")
+	l.revisionToMetadata[key] = info.NewMetadataInfoWithParams(testApp, "bench-revision", services)
+	e := &registry.ServiceInstancesChangedEvent{ServiceName: testApp}
+	for i := range 100 {
+		e.Instances = append(e.Instances, newTestServiceInstanceOnly(20000+i, "", "bench-revision"))
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := l.OnEvent(e); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if len(l.serviceUrls) != 50 {
+		b.Fatal(len(l.serviceUrls))
+	}
+	for _, urls := range l.serviceUrls {
+		if len(urls) != 100 {
+			b.Fatal(len(urls))
+		}
+	}
+}
