@@ -89,7 +89,9 @@ func (mts *DefaultMetadataService) GetExportedURLs(serviceInterface string, grou
 	return urls, nil
 }
 
-// GetMetadataInfo can get metadata in memory
+// GetMetadataInfo returns a snapshot of the metadata with the given revision.
+// The live metadata changes while services are registered or unregistered, so
+// callers, such as the encoder of a MetadataService response, get a copy.
 func (mts *DefaultMetadataService) GetMetadataInfo(revision string) (*info.MetadataInfo, error) {
 	if revision == "" {
 		return nil, nil
@@ -97,8 +99,9 @@ func (mts *DefaultMetadataService) GetMetadataInfo(revision string) (*info.Metad
 	registryMetadataLock.RLock()
 	defer registryMetadataLock.RUnlock()
 	for _, metadataInfo := range mts.metadataMap {
-		if metadataInfo.Revision == revision {
-			return metadataInfo, nil
+		snapshot := metadataInfo.Snapshot()
+		if snapshot.Revision == revision {
+			return &snapshot, nil
 		}
 	}
 	logger.Warnf("[Metadata] metadata not found for revision=%s", revision)
@@ -267,6 +270,10 @@ func (mtsV2 *MetadataServiceV2) GetMetadataInfo(ctx context.Context, req *triple
 	metadataInfo, err := mtsV2.delegate.GetMetadataInfo(req.GetRevision())
 	if err != nil {
 		return nil, err
+	}
+	if metadataInfo == nil {
+		// The revision may have moved on since the consumer saw it.
+		return nil, fmt.Errorf("metadata not found for revision %s", req.GetRevision())
 	}
 	return &tripleapi.MetadataInfoV2{
 		App:      metadataInfo.App,

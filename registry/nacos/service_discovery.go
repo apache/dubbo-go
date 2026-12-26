@@ -19,6 +19,7 @@ package nacos
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"strconv"
@@ -33,8 +34,6 @@ import (
 
 	"github.com/nacos-group/nacos-sdk-go/v2/model"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
-
-	perrors "github.com/pkg/errors"
 )
 
 import (
@@ -68,6 +67,8 @@ type nacosServiceDiscovery struct {
 	registryInstances []registry.ServiceInstance
 
 	serviceNameInstancesMap map[string][]registry.ServiceInstance // Batch registration for the same service
+	// instancesLock guards registryInstances and serviceNameInstancesMap.
+	instancesLock sync.Mutex
 
 	// registryURL stores the URL used for registration, used to fetch dynamic config like weight
 	registryURL *common.URL
@@ -79,7 +80,10 @@ type nacosServiceDiscovery struct {
 // Destroy will close the service discovery.
 // Actually, it only marks the naming namingClient as null and then return
 func (n *nacosServiceDiscovery) Destroy() error {
-	for _, inst := range n.registryInstances {
+	n.instancesLock.Lock()
+	registered := append([]registry.ServiceInstance(nil), n.registryInstances...)
+	n.instancesLock.Unlock()
+	for _, inst := range registered {
 		err := n.Unregister(inst)
 		logger.Infof("[Registry][Nacos] unRegister nacos instance=%+v", inst)
 		if err != nil {
@@ -107,42 +111,95 @@ func (n *nacosServiceDiscovery) Destroy() error {
 	return nil
 }
 
-// Register will register the service to nacos
+// Register will register the service to nacos. The instances of one service
+// are published as one batch, which Nacos keeps as one entry per client, so
+// an instance registered again replaces its earlier entry in the batch.
 func (n *nacosServiceDiscovery) Register(instance registry.ServiceInstance) error {
+	n.instancesLock.Lock()
+	defer n.instancesLock.Unlock()
+
 	instSrvName := instance.GetServiceName()
-	if n.serviceNameInstancesMap == nil {
-		n.serviceNameInstancesMap = make(map[string][]registry.ServiceInstance)
-	}
-	n.serviceNameInstancesMap[instSrvName] = append(n.serviceNameInstancesMap[instSrvName], instance)
-	brins := n.toBatchRegisterInstances(n.serviceNameInstancesMap[instSrvName])
+	batch := replaceInstance(n.serviceNameInstancesMap[instSrvName], instance)
+	brins := n.toBatchRegisterInstances(batch)
 	ok, err := n.namingClient.Client().BatchRegisterInstance(brins)
 	if err != nil || !ok {
 		return fmt.Errorf("register nacos instances failed, err:%+v", err)
 	}
-	n.registryInstances = append(n.registryInstances, instance) // all_instances
+	if n.serviceNameInstancesMap == nil {
+		n.serviceNameInstancesMap = make(map[string][]registry.ServiceInstance)
+	}
+	n.serviceNameInstancesMap[instSrvName] = batch
+	n.registryInstances = replaceInstance(n.registryInstances, instance) // all_instances
 	return nil
 }
 
-// Update will update the information
-// However, because nacos client doesn't support the update API,
-// so we should unregister the instance and then register it again.
-// the error handling is hard to implement
+// Update will update the information. Nacos has no update API, so the batch
+// is registered again with the new instance in place of the old one, which
+// keeps the instance registered throughout.
 func (n *nacosServiceDiscovery) Update(instance registry.ServiceInstance) error {
-	// TODO(wait for nacos support)
-	err := n.Unregister(instance)
-	if err != nil {
-		return perrors.WithStack(err)
-	}
 	return n.Register(instance)
 }
 
-// Unregister will unregister the instance
+// Unregister will unregister the instance. Deregistering one instance drops
+// the whole batch of its service in Nacos, so while other instances of the
+// service remain, the batch is registered again without this one.
 func (n *nacosServiceDiscovery) Unregister(instance registry.ServiceInstance) error {
-	ok, err := n.namingClient.Client().DeregisterInstance(n.toDeregisterInstance(instance))
+	n.instancesLock.Lock()
+	defer n.instancesLock.Unlock()
+
+	instSrvName := instance.GetServiceName()
+	remaining := removeInstance(n.serviceNameInstancesMap[instSrvName], instance.GetID())
+	var (
+		ok  bool
+		err error
+	)
+	if len(remaining) > 0 {
+		ok, err = n.namingClient.Client().BatchRegisterInstance(n.toBatchRegisterInstances(remaining))
+	} else {
+		ok, err = n.namingClient.Client().DeregisterInstance(n.toDeregisterInstance(instance))
+	}
 	if err != nil || !ok {
 		return fmt.Errorf("Could not unregister the instance. "+instance.GetServiceName()+": %w", err)
 	}
+	if len(remaining) > 0 {
+		n.serviceNameInstancesMap[instSrvName] = remaining
+	} else {
+		delete(n.serviceNameInstancesMap, instSrvName)
+	}
+	n.registryInstances = removeInstance(n.registryInstances, instance.GetID())
 	return nil
+}
+
+// replaceInstance returns a copy of instances with the instance of the same ID
+// replaced, or the instance appended when there is none.
+func replaceInstance(instances []registry.ServiceInstance, instance registry.ServiceInstance) []registry.ServiceInstance {
+	res := make([]registry.ServiceInstance, 0, len(instances)+1)
+	replaced := false
+	for _, existing := range instances {
+		if existing.GetID() != instance.GetID() {
+			res = append(res, existing)
+			continue
+		}
+		if !replaced {
+			res = append(res, instance)
+			replaced = true
+		}
+	}
+	if !replaced {
+		res = append(res, instance)
+	}
+	return res
+}
+
+// removeInstance returns a copy of instances without the instances of the ID.
+func removeInstance(instances []registry.ServiceInstance, id string) []registry.ServiceInstance {
+	res := make([]registry.ServiceInstance, 0, len(instances))
+	for _, existing := range instances {
+		if existing.GetID() != id {
+			res = append(res, existing)
+		}
+	}
+	return res
 }
 
 // GetDefaultPageSize will return the constant registry.DefaultPageSize
@@ -337,10 +394,10 @@ func (n *nacosServiceDiscovery) AddListener(listener registry.ServiceInstancesCh
 // toRegisterInstance convert the ServiceInstance to RegisterInstanceParam
 // the Ephemeral will be true
 func (n *nacosServiceDiscovery) toRegisterInstance(instance registry.ServiceInstance) vo.RegisterInstanceParam {
-	metadata := instance.GetMetadata()
-	if metadata == nil {
-		metadata = make(map[string]string, 1)
-	}
+	// Work on a copy: the id is added below, and the instance's own map is
+	// read elsewhere, by the instance and by the Nacos client's redo cache.
+	metadata := make(map[string]string, len(instance.GetMetadata())+1)
+	maps.Copy(metadata, instance.GetMetadata())
 
 	// Retrieve weight (Provider takes precedence; URL may override)
 	w := instance.GetWeight()

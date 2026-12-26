@@ -560,7 +560,11 @@ func TestServiceDiscoveryRegistryUnSubscribeKeepsMetadataOnRemoveFailure(t *test
 	assert.Len(t, metaInfo.GetSubscribedURLs(), 1)
 }
 
-func TestServiceDiscoveryRegistryUnRegisterSyncsBulkMetadataCleanup(t *testing.T) {
+// TestServiceDiscoveryRegistryUnRegisterRemovesOnlyThatService verifies that
+// unregistering one service keeps the other in the metadata, moves the
+// instances to a new revision, and drops only the instance whose address no
+// longer exports anything.
+func TestServiceDiscoveryRegistryUnRegisterRemovesOnlyThatService(t *testing.T) {
 	mockSD, mockMapping := setupEnvironment(t)
 	regID := fmt.Sprintf("mock-reg-%s-%d", t.Name(), time.Now().UnixNano())
 
@@ -608,12 +612,17 @@ func TestServiceDiscoveryRegistryUnRegisterSyncsBulkMetadataCleanup(t *testing.T
 	err = sdReg.UnRegister(providerURL1.Clone())
 	require.NoError(t, err)
 
-	assert.Empty(t, metaInfo.GetExportedServiceURLs())
-	assert.Empty(t, metaInfo.Services)
-	assert.Equal(t, "0", metaInfo.Revision)
-	assert.True(t, mockSD.unregisterCalled)
-	assert.ElementsMatch(t, []string{providerURL1.Address(), providerURL2.Address()}, mockSD.unregisterIDs)
+	require.Len(t, metaInfo.GetExportedServiceURLs(), 1)
+	assert.Equal(t, providerURL2, metaInfo.GetExportedServiceURLs()[0])
+	assert.Len(t, metaInfo.Services, 1)
 	assert.NotEqual(t, oldRevision, metaInfo.Revision)
+	assert.NotEqual(t, "0", metaInfo.Revision)
+	// providerURL1 was the only service on its address, so its instance goes;
+	// the instance of providerURL2 stays and moves to the new revision.
+	assert.Equal(t, []string{providerURL1.Address()}, mockSD.unregisterIDs)
+	assert.Equal(t, []string{providerURL2.Address()}, mockSD.updatedIDs)
+	require.Len(t, sdReg.instances, 1)
+	assert.Equal(t, metaInfo.Revision, sdReg.instances[0].GetMetadata()[constant.ExportedServicesRevisionPropertyName])
 }
 
 func TestServiceDiscoveryRegistryUnRegisterServicePartialFailSyncsMetadata(t *testing.T) {
