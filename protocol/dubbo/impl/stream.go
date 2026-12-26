@@ -136,8 +136,7 @@ func unmarshalStreamRequest(d serialization.Decoder, p *DubboPackage) error {
 	}
 	attachments[DUBBO_VERSION_KEY] = fields[0]
 	p.Body = []any{fields[0], fields[1], fields[2], fields[3], fields[4], args, attachments}
-	buildServerSidePackageBody(p)
-	return nil
+	return buildServerSidePackageBody(p)
 }
 
 // Group and interface attachments follow the arguments on the wire, so the

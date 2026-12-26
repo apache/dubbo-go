@@ -320,8 +320,7 @@ func unmarshalRequestFrom(decoder valueDecoder, p *DubboPackage) error {
 	if v, ok := attachments.(map[any]any); ok {
 		v[DUBBO_VERSION_KEY] = dubboVersion
 		req[6] = ToMapStringInterface(v)
-		buildServerSidePackageBody(p)
-		return nil
+		return buildServerSidePackageBody(p)
 	}
 	return fmt.Errorf("get wrong attachments: %+v", attachments)
 }
@@ -405,44 +404,67 @@ func unmarshalResponseFrom(decoder valueDecoder, p *DubboPackage) error {
 	return nil
 }
 
-func buildServerSidePackageBody(pkg *DubboPackage) {
+func buildServerSidePackageBody(pkg *DubboPackage) error {
 	req := pkg.GetBody().([]any) // length of body should be 7
 	if len(req) > 0 {
 		var dubboVersion, argsTypes string
 		var args []any
 		var attachments map[string]any
+		var ok bool
 		svc := Service{}
+		// The sender controls the type of every field on the wire, so check each
+		// one before using it instead of letting a type assertion panic.
 		if req[0] != nil {
-			dubboVersion = req[0].(string)
+			if dubboVersion, ok = req[0].(string); !ok {
+				return fmt.Errorf("invalid Dubbo request field \"dubboVersion\": got %T, want string", req[0])
+			}
 		}
 		if req[1] != nil {
-			svc.Path = req[1].(string)
+			if svc.Path, ok = req[1].(string); !ok {
+				return fmt.Errorf("invalid Dubbo request field \"path\": got %T, want string", req[1])
+			}
 		}
 		if req[2] != nil {
-			svc.Version = req[2].(string)
+			if svc.Version, ok = req[2].(string); !ok {
+				return fmt.Errorf("invalid Dubbo request field \"version\": got %T, want string", req[2])
+			}
 		}
 		if req[3] != nil {
-			svc.Method = req[3].(string)
+			if svc.Method, ok = req[3].(string); !ok {
+				return fmt.Errorf("invalid Dubbo request field \"method\": got %T, want string", req[3])
+			}
 		}
 		if req[4] != nil {
-			argsTypes = req[4].(string)
+			if argsTypes, ok = req[4].(string); !ok {
+				return fmt.Errorf("invalid Dubbo request field \"argsTypes\": got %T, want string", req[4])
+			}
 		}
 		if req[5] != nil {
-			args = req[5].([]any)
+			if args, ok = req[5].([]any); !ok {
+				return fmt.Errorf("invalid Dubbo request field \"args\": got %T, want []any", req[5])
+			}
 		}
 		if req[6] != nil {
-			attachments = req[6].(map[string]any)
+			if attachments, ok = req[6].(map[string]any); !ok {
+				return fmt.Errorf("invalid Dubbo request field \"attachments\": got %T, want map[string]any", req[6])
+			}
 		}
-		if svc.Path == "" && attachments[constant.PathKey] != nil && len(attachments[constant.PathKey].(string)) > 0 {
-			svc.Path = attachments[constant.PathKey].(string)
+		if svc.Path == "" && attachments[constant.PathKey] != nil {
+			if svc.Path, ok = attachments[constant.PathKey].(string); !ok {
+				return fmt.Errorf("invalid Dubbo request field \"attachments.path\": got %T, want string", attachments[constant.PathKey])
+			}
 		}
-		if _, ok := attachments[constant.InterfaceKey]; ok {
-			svc.Interface = attachments[constant.InterfaceKey].(string)
+		if v := attachments[constant.InterfaceKey]; v != nil {
+			if svc.Interface, ok = v.(string); !ok {
+				return fmt.Errorf("invalid Dubbo request field \"attachments.interface\": got %T, want string", v)
+			}
 		} else {
 			svc.Interface = svc.Path
 		}
-		if _, ok := attachments[constant.GroupKey]; ok {
-			svc.Group = attachments[constant.GroupKey].(string)
+		if v := attachments[constant.GroupKey]; v != nil {
+			if svc.Group, ok = v.(string); !ok {
+				return fmt.Errorf("invalid Dubbo request field \"attachments.group\": got %T, want string", v)
+			}
 		}
 		pkg.SetService(svc)
 		pkg.SetBody(map[string]any{
@@ -453,6 +475,7 @@ func buildServerSidePackageBody(pkg *DubboPackage) {
 			"attachments":  attachments,
 		})
 	}
+	return nil
 }
 
 func GetArgsTypeList(args []any) (string, error) {
