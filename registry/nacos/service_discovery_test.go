@@ -261,12 +261,11 @@ func newMockNacosServiceDiscovery(url *common.URL) (registry.ServiceDiscovery, e
 
 	group := url.GetParam(constant.RegistryGroupKey, defaultGroup)
 	newInstance := &nacosServiceDiscovery{
-		group:               group,
-		namingClient:        client,
-		descriptor:          descriptor,
-		registryInstances:   []registry.ServiceInstance{},
-		registryURL:         url,
-		instanceListenerMap: make(map[string]*gxset.HashSet),
+		group:             group,
+		namingClient:      client,
+		descriptor:        descriptor,
+		registryInstances: []registry.ServiceInstance{},
+		registryURL:       url,
 	}
 	return newInstance, nil
 }
