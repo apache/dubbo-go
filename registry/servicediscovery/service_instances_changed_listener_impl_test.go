@@ -585,20 +585,21 @@ func TestConcurrentRemoteMetadataReads(t *testing.T) {
 
 				cancel()
 				synctest.Wait()
+				var cancelErr error
 				select {
-				case err := <-first:
-					assert.ErrorIs(t, err, context.Canceled)
+				case cancelErr = <-first:
 				default:
 					t.Error("canceled caller is still waiting on the report")
 				}
 				close(release)
+				require.ErrorIs(t, cancelErr, context.Canceled)
 				for i, done := range []<-chan error{second, third} {
 					err := <-done
 					if fail {
-						assert.ErrorContains(t, err, "url_construction failed:")
-						assert.ErrorContains(t, err, fmt.Sprintf("instance_id=127.0.0.1:%d", 20002+i))
+						require.ErrorContains(t, err, "url_construction failed:")
+						require.ErrorContains(t, err, fmt.Sprintf("instance_id=127.0.0.1:%d", 20002+i))
 					} else {
-						assert.NoError(t, err)
+						require.NoError(t, err)
 					}
 				}
 				synctest.Wait()
