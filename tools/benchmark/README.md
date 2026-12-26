@@ -17,7 +17,7 @@ Performance benchmark suite for comparing **Dubbo-Go / Dubbo-Java / gRPC** frame
 |-----------|-------------|
 | Dubbo-Go | 20000 |
 | Dubbo-Java | 20001 |
-| gRPC | 50051 |
+| gRPC (also for `grpc-server`) | 50051 |
 
 ## Directory Structure
 
@@ -26,7 +26,7 @@ tools/benchmark
 ├── client/                  # Benchmark client
 │   ├── main.go              # Entry point
 │   ├── clients/             # Client implementations
-│   │   ├── dubbo_client.go  # Dubbo-Go client
+│   │   ├── dubbo_client.go  # Dubbo-Go client (also drives the gRPC server for grpc-server)
 │   │   └── grpc_client.go   # gRPC client
 │   ├── generate.go          # Generate streams and their metrics
 │   ├── observe.go           # Per-window CPU readings and bottleneck verdict
@@ -150,6 +150,41 @@ case warms up for 15s and measures for 30s (the client defaults are 10s and
 Linux, the frameworks take turns within each payload size, the script stops at
 the start when port 20000, 20001 or 50051 is in use, and a failed case no
 longer stops the matrix.
+
+`DRY_RUN` set to any value but `0` prints each case of the matrix (result
+name, port and server command) on a `[CASE]` line and exits without building
+or running anything. `dubbo-java` and `grpc-server` support protobuf only, so
+the script stops at the start when either is selected with another
+`SERIALIZATION`.
+
+### Client and Server Cost
+
+In the matrix, a framework name names the server. The client that drives it
+decides which side a result measures:
+
+| Framework | Client | Server |
+|-----------|--------|--------|
+| `dubbo-go` | Dubbo-Go Triple | Dubbo-Go |
+| `dubbo-java` | Dubbo-Go Triple | Dubbo Java |
+| `grpc` | gRPC-Go | gRPC-Go |
+| `grpc-server` | Dubbo-Go Triple, on the gRPC wire | gRPC-Go (the server of `grpc`, unchanged) |
+
+`grpc-server` and `grpc` differ in the client only, `dubbo-go` and
+`grpc-server` in the server only (as long as the client is not the
+bottleneck). The Triple client speaks the gRPC wire by default
+(`application/grpc+proto`, length-prefixed messages, status in the trailers),
+which the gRPC-Go server answers as is; a gRPC status from it fails the call.
+`grpc-server` supports protobuf only, since the gRPC-Go server speaks protobuf.
+
+The "Client and Server Cost" table of the report divides the QPS of these
+pairs: Client is `grpc-server` / `grpc`, Server is `dubbo-go` / `grpc-server`
+and Both is `dubbo-go` / `grpc`. It takes each ratio per run, from the runs
+where all three cases had successful calls, and averages the runs with the
+geometric mean, so Client × Server = Both. A Server value marked `*` comes
+from a run where the Dubbo-Go client was a bottleneck of `grpc-server`, alone
+or with the server; it still includes client cost and is an upper bound. At 1 MiB the Server ratio
+lies above 1 because the Triple client and the gRPC-Go server work poorly
+together at that size, which is under investigation.
 
 ## Load Models
 
@@ -371,7 +406,7 @@ the send timeout resets it or the client lets go.
 
 | Parameter | Values |
 |-----------|--------|
-| `--framework` | dubbo-go / dubbo-java / grpc |
+| `--framework` | dubbo-go / dubbo-java / grpc / grpc-server |
 | `--serialization` | hessian2 / protobuf / msgpack |
 | `--compression` | none / default / fastest |
 | `--mode` | unary / streaming / generate |
@@ -413,7 +448,8 @@ configuration of the [Benchmark Report](#benchmark-report)), and
 `scripts/run_stream.sh` for Dubbo-Go and gRPC-Go (200 / 800 / 2000 / 4000
 concurrent streams, then 50 streams next to 0 and 200 slow streams). The
 `report` job builds the report with `go run ./tools/benchmark/report`: the
-same tables as the Benchmark Report, one row per framework. It writes the
+same tables as the Benchmark Report, one row per framework, and the
+[client and server cost](#client-and-server-cost) of each payload. It writes the
 report to the run summary. The `benchmark-report` artifact keeps it for 90 days
 with `summary.json` and the raw result JSON; each benchmark job keeps its data
 and logs in a `bench-*` artifact. To run it by hand, start it from the Actions

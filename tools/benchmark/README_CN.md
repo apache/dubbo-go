@@ -17,7 +17,7 @@
 |------|---------|
 | Dubbo-Go | 20000 |
 | Dubbo-Java | 20001 |
-| gRPC | 50051 |
+| gRPC（`grpc-server` 同样使用） | 50051 |
 
 ## 目录结构
 
@@ -26,7 +26,7 @@ tools/benchmark
 ├── client/                  # 压测客户端
 │   ├── main.go              # 压测入口
 │   ├── clients/             # 客户端实现
-│   │   ├── dubbo_client.go  # Dubbo-Go客户端
+│   │   ├── dubbo_client.go  # Dubbo-Go客户端（grpc-server 用它驱动 gRPC 服务端）
 │   │   └── grpc_client.go   # gRPC客户端
 │   ├── generate.go          # Generate 流及其指标
 │   ├── observe.go           # 窗口内 CPU 读数和瓶颈判定
@@ -139,6 +139,29 @@ FRAMEWORKS="dubbo-go grpc" SIZES="128 1024" CONCURRENCIES=100 WARMUP=5s DURATION
 `run_all.sh` 现在直接调用 `run_matrix.sh`。与之前的循环相比：每个用例预热 15s、测量 30s（客户端默认为 10s 和 60s）；
 Linux 上服务端和客户端各绑定一半物理核；各框架在每个报文大小内轮流运行；端口 20000、20001 或 50051 被占用时脚本一开始就退出；
 某个用例失败后矩阵继续跑完。
+
+`DRY_RUN` 设为 `0` 以外的任意值时，脚本把矩阵的每个用例（结果名、端口、服务端命令）打印为一行 `[CASE]`，然后直接退出，跳过编译和运行。
+`dubbo-java` 和 `grpc-server` 只支持 protobuf，选中它们且 `SERIALIZATION` 为其他值时，脚本在开始阶段就退出。
+
+### 客户端与服务端开销
+
+矩阵中的框架名指服务端，驱动它的客户端决定了数字衡量的是哪一侧：
+
+| 框架 | 客户端 | 服务端 |
+|------|--------|--------|
+| `dubbo-go` | Dubbo-Go Triple | Dubbo-Go |
+| `dubbo-java` | Dubbo-Go Triple | Dubbo Java |
+| `grpc` | gRPC-Go | gRPC-Go |
+| `grpc-server` | Dubbo-Go Triple，走 gRPC 协议 | gRPC-Go（即 `grpc` 的服务端，原样使用） |
+
+`grpc-server` 与 `grpc` 只有客户端不同，`dubbo-go` 与 `grpc-server` 只有服务端不同（客户端成为瓶颈时，这一组仍含客户端开销）。
+Triple 客户端默认走 gRPC 协议（`application/grpc+proto`、带长度前缀的消息、状态放在 trailer 中），gRPC-Go 服务端直接应答；
+它返回的 gRPC 状态码会让调用失败。`grpc-server` 只支持 protobuf，因为 gRPC-Go 服务端使用 protobuf。
+
+报告的“Client and Server Cost”表按这几组用例的 QPS 相除：Client 为 `grpc-server` / `grpc`，Server 为 `dubbo-go` / `grpc-server`，
+Both 为 `dubbo-go` / `grpc`。每个比值按单次运行计算，只取三个用例都有成功调用的运行，再用几何平均合并各次运行，因此 Client × Server = Both。
+带 `*` 的 Server 值来自 Dubbo-Go 客户端成为 `grpc-server` 瓶颈（单独或与服务端同时）的运行，其中仍含客户端开销，应视为上界。
+1 MiB 下 Server 比值高于 1，原因是该报文大小下 Triple 客户端与 gRPC-Go 服务端配合较差，目前正在排查。
 
 ## 负载模型
 
@@ -329,7 +352,7 @@ Dubbo-Go 服务端用 RST_STREAM 重置超时的流，gRPC 客户端在 `reset_c
 
 | 参数 | 可选值 |
 |------|--------|
-| `--framework` | dubbo-go / dubbo-java / grpc |
+| `--framework` | dubbo-go / dubbo-java / grpc / grpc-server |
 | `--serialization` | hessian2 / protobuf / msgpack |
 | `--compression` | none / default / fastest |
 | `--mode` | unary / streaming / generate |
@@ -363,7 +386,7 @@ java -jar target/benchmark-dubbo-java.jar
 工作流文件本身或 `.github/actions/setup-go` 的 push 时运行；fork 仓库中只在手动触发时运行。
 每个场景在两台 GitHub 托管的 `ubuntu-latest` runner 上各跑一次：unary 矩阵由 `scripts/run_matrix.sh` 执行（配置见[基准测试报告](#基准测试报告)），
 AI 流式场景由 `scripts/run_stream.sh` 对 Dubbo-Go 和 gRPC-Go 执行（200 / 800 / 2000 / 4000 条并发流，再让 50 条正常流与 0、200 条慢流并行）。
-`report` job 用 `go run ./tools/benchmark/report` 生成报告，表格与基准测试报告相同，每个框架占一行，写入运行摘要（run summary）。
+`report` job 用 `go run ./tools/benchmark/report` 生成报告，表格与基准测试报告相同，每个框架占一行，另附各报文大小的[客户端与服务端开销](#客户端与服务端开销)，写入运行摘要（run summary）。
 `benchmark-report` artifact 保存报告、`summary.json` 和原始结果 JSON，保留 90 天；各压测 job 的数据和日志保存在 `bench-*` artifact 中。
 手动运行可在 Actions 页面触发，或执行 `gh workflow run benchmark.yml --ref main -f streaming=false`（`streaming` 默认为 true）。
 同一分支的运行依次排队，GitHub 为每个分支只保留一个等待中的运行：等待期间新触发的运行会替换它。

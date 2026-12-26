@@ -55,6 +55,8 @@ type unaryCase struct {
 	interrupted bool
 	warmup      string
 	load        string
+	// bottleneck is the verdict; empty means client.
+	bottleneck string
 }
 
 func (c unaryCase) name() string {
@@ -67,7 +69,7 @@ func (c unaryCase) json(cpu string) map[string]any {
 		"qps": c.qps, "window_seconds": 30, "success": success, "success_rate": rate, "interrupted": c.interrupted,
 		"latency_ms": map[string]any{"p99": c.p99},
 		"server":     map[string]any{"cpu_cores": 1.2, "rss_mb": 50},
-		"bottleneck": map[string]any{"bottleneck": "client"},
+		"bottleneck": map[string]any{"bottleneck": cmpOr(c.bottleneck, "client")},
 	}
 	if c.none {
 		res = map[string]any{"qps": 0, "window_seconds": 30, "success": 0, "failure": 500, "success_rate": 0}
@@ -179,6 +181,166 @@ func TestUnaryMeanAndSpread(t *testing.T) {
 	assert.True(t, s.Complete)
 	assert.Equal(t, cellConfig{Load: "closed", Serialization: "protobuf", Compression: "none", Warmup: "15s", Duration: "30s", ResultSchemaVersion: 1},
 		s.Unary[0].Config)
+}
+
+// fourFrameworks returns the unary cases of the four frameworks at one size
+// and concurrency, grpc-server last unless skipped.
+func fourFrameworks(size, conc int, withGrpcServer bool) []unaryCase {
+	cases := []unaryCase{
+		{fw: "dubbo-go", size: size, conc: conc, qps: 15000, p99: 8},
+		{fw: "dubbo-java", size: size, conc: conc, qps: 18000, p99: 6},
+		{fw: "grpc", size: size, conc: conc, qps: 60000, p99: 2},
+	}
+	if withGrpcServer {
+		cases = append(cases, unaryCase{fw: "grpc-server", size: size, conc: conc, qps: 20000, p99: 6})
+	}
+	return cases
+}
+
+const costIntro = "`grpc-server` drives the gRPC-Go server of `grpc` with the Dubbo-Go client that drives `dubbo-go` and `dubbo-java`."
+
+func TestClientServerCost(t *testing.T) {
+	cases := append(fourFrameworks(128, 50, true), fourFrameworks(1024, 50, true)...)
+	// grpc-server did not run at 16 KiB: no ratio, so no row.
+	cases = append(cases, unaryCase{fw: "dubbo-go", size: 16384, conc: 50, qps: 9000, p99: 11},
+		unaryCase{fw: "grpc", size: 16384, conc: 50, qps: 30000, p99: 4})
+	runs := loadAll(t, "unary", unaryJob(t, "1", amd, cases...), unaryJob(t, "2", amd, cases...))
+	r, md := render(t, runs, nil)
+
+	assert.Contains(t, md, "| 50 | grpc-server | 20,000 | 6.00 |")
+	assert.Less(t, strings.Index(md, "| 50 | grpc |"), strings.Index(md, "| 50 | grpc-server |"), "grpc-server follows grpc")
+	assert.Contains(t, md, "| grpc-server | 1.20 | 50 | client |")
+	assert.Contains(t, md, "### Client and Server Cost\n\n"+costIntro+
+		" Client is Dubbo-Go / gRPC-Go on the client side (grpc-server / grpc), Server is Dubbo-Go / gRPC-Go on the server side (dubbo-go / grpc-server)"+
+		" and Both is Dubbo-Go / gRPC-Go on both sides (dubbo-go / grpc).")
+	assert.Contains(t, md, "so Client × Server = Both; below 1 the Dubbo-Go side is slower. "+
+		"When the Dubbo-Go client is the bottleneck of `grpc-server`, the Server column still includes client cost and is an upper bound.")
+	assert.Contains(t, md, "| Payload | Concurrency | Client | Server | Both | grpc-server bottleneck |")
+	// The client verdict of grpc-server marks the Server value.
+	assert.Contains(t, md, "| 128B | 50 | 0.33 | 0.75 * | 0.25 | client |")
+	assert.Contains(t, md, "| 1KiB | 50 | 0.33 | 0.75 * | 0.25 | client |")
+	assert.Contains(t, md, "`*`: the Dubbo-Go client was a bottleneck of `grpc-server`, alone or with the server, in a run behind the Server value.")
+	assert.NotContains(t, md, "| 16KiB |")
+	assert.NotContains(t, md, spreadMark)
+	assert.Less(t, strings.Index(md, "### 16384 bytes Payload"), strings.Index(md, "### Client and Server Cost"))
+	assert.Less(t, strings.Index(md, "### Client and Server Cost"), strings.Index(md, "### Resource Usage"))
+	assert.Empty(t, r.Annotations)
+
+	s := buildSummary(runs, "c", "d", "")
+	assert.True(t, s.Complete)
+	var frameworks []string
+	for _, cell := range s.Unary {
+		frameworks = append(frameworks, cell.Framework)
+	}
+	assert.Equal(t, []string{"dubbo-go", "dubbo-java", "grpc", "grpc-server", "dubbo-go", "dubbo-java", "grpc", "grpc-server", "dubbo-go", "grpc"}, frameworks)
+
+	// A run without grpc-server, like the runs before it, has no cost table.
+	_, md = render(t, loadAll(t, "unary", unaryJob(t, "1", amd, fourFrameworks(128, 50, false)...)), nil)
+	assert.NotContains(t, md, "Client and Server Cost")
+	assert.NotContains(t, md, "grpc-server")
+
+	// Without dubbo-go no row has a ratio, so there is no table.
+	_, md = render(t, loadAll(t, "unary", unaryJob(t, "1", amd, fourFrameworks(128, 50, true)[2:]...)), nil)
+	assert.Contains(t, md, "| 50 | grpc-server | 20,000 | 6.00 |")
+	assert.NotContains(t, md, "Client and Server Cost")
+}
+
+// costRow renders two jobs, on different machines, and returns the cost
+// table row of 128 B at concurrency 50.
+func costRow(t *testing.T, job1, job2 []unaryCase) (string, string) {
+	t.Helper()
+	_, md := render(t, loadAll(t, "unary", unaryJob(t, "1", amd, job1...), unaryJob(t, "2", intel, job2...)), nil)
+	for line := range strings.Lines(md) {
+		if strings.HasPrefix(line, "| 128B | 50 |") {
+			return strings.TrimSpace(line), md
+		}
+	}
+	return "", md
+}
+
+// scaled returns the four cases at 128 B and concurrency 50 with every QPS
+// multiplied by f, like a faster machine.
+func scaled(f float64, withGrpcServer bool) []unaryCase {
+	cases := fourFrameworks(128, 50, withGrpcServer)
+	for i := range cases {
+		cases[i].qps *= f
+	}
+	return cases
+}
+
+func TestClientServerCostPerRun(t *testing.T) {
+	// Job 2 lacks grpc-server: its dubbo-go and grpc, on a machine twice as
+	// fast, stay out of the ratios.
+	row, md := costRow(t, scaled(1, true), scaled(2, false))
+	assert.Equal(t, "| 128B | 50 | 0.33 | 0.75 * | 0.25 | client |", row)
+	assert.NotContains(t, md, "| 128B | 50 | 0.33 ⚠")
+
+	// Job 2 ran grpc-server, but no call succeeded: only job 1 counts.
+	failed := scaled(2, true)
+	failed[3] = unaryCase{fw: "grpc-server", size: 128, conc: 50, none: true}
+	row, md = costRow(t, scaled(1, true), failed)
+	assert.Equal(t, "| 128B | 50 | 0.33 | 0.75 * | 0.25 | client |", row)
+	assert.Contains(t, md, "| 50 | grpc-server | 10,000 ⚠ | 6.00 |", "the payload table still averages both jobs")
+
+	// Every grpc-server call failed in both jobs: Client is 0, Server and
+	// Both have no run with all three cases.
+	failed1 := scaled(1, true)
+	failed1[3] = failed[3]
+	row, _ = costRow(t, failed1, failed)
+	assert.Equal(t, "| 128B | 50 | 0.00 | – | – | – |", row)
+
+	// The star follows a client bottleneck, alone or with the server.
+	for verdict, star := range map[string]bool{"both": true, "server": false} {
+		cases := scaled(1, true)
+		cases[3].bottleneck = verdict
+		row, _ = costRow(t, cases, cases)
+		want := "| 128B | 50 | 0.33 | 0.75 | 0.25 | " + verdict + " |"
+		if star {
+			want = "| 128B | 50 | 0.33 | 0.75 * | 0.25 | " + verdict + " |"
+		}
+		assert.Equal(t, want, row, verdict)
+	}
+
+	// The jobs disagree on grpc-server: Client 1/3 and 1/2, Server 3/4 and
+	// 1/2. The geometric means keep Client × Server = Both.
+	faster := scaled(1, true)
+	faster[3].qps = 30000
+	faster[3].bottleneck = "server"
+	row, md = costRow(t, scaled(1, true), faster)
+	assert.Equal(t, "| 128B | 50 | 0.41 ⚠ | 0.61 ⚠ * | 0.25 | client / server |", row)
+	assert.Contains(t, md, "- ⚠ marks a value whose runs differ by more than 15%.")
+
+	// No run had the client as the bottleneck of grpc-server: no mark.
+	neither := scaled(1, true)
+	neither[3].bottleneck = "neither"
+	row, md = costRow(t, neither, neither)
+	assert.Equal(t, "| 128B | 50 | 0.33 | 0.75 | 0.25 | neither |", row)
+	assert.NotContains(t, md, "`*`")
+}
+
+func TestCompareWithAndWithoutGrpcServer(t *testing.T) {
+	without := buildSummary(loadAll(t, "unary",
+		unaryJob(t, "1", amd, fourFrameworks(128, 50, false)...),
+		unaryJob(t, "2", amd, fourFrameworks(128, 50, false)...)), "fedcba9876543210", "2026-12-15", "")
+	require.True(t, without.Complete)
+	with := loadAll(t, "unary",
+		unaryJob(t, "1", amd, fourFrameworks(128, 50, true)...),
+		unaryJob(t, "2", amd, fourFrameworks(128, 50, true)...))
+
+	// The earlier run lacks grpc-server: its cell has no change, and the
+	// other cells compare as before.
+	r, md := render(t, with, nil, cand(without))
+	assert.Contains(t, md, "| 50 | grpc-server | 20,000 | – | 6.00 | – |")
+	assert.Contains(t, md, "| 50 | grpc | 60,000 | +0.0% | 2.00 | +0.0% |")
+	assert.Contains(t, md, "| 128B | 50 | 0.33 | 0.75 * | 0.25 | client |")
+	assert.Empty(t, r.Annotations)
+
+	// This run lacks grpc-server, which the earlier run measured.
+	prev := buildSummary(with, "fedcba9876543210", "2026-12-15", "")
+	r, md = render(t, loadAll(t, "unary", unaryJob(t, "1", amd, fourFrameworks(128, 50, false)...)), nil, cand(prev))
+	assert.Contains(t, md, "- `fedcba9` measured grpc-server 128B c50 on EPYC 9V74; this run has no result for them on that model.")
+	assert.NotContains(t, md, "Client and Server Cost")
+	assert.Equal(t, []string{"grpc-server 128B c50: measured on " + amd + " in fedcba9, missing from this run"}, msgs(r.Annotations, failureTitle))
 }
 
 func TestPinnedSentence(t *testing.T) {
@@ -826,6 +988,7 @@ func TestTestdata(t *testing.T) {
 	assert.Contains(t, md, "5 normal streams next to slow streams held for 3s:")
 	assert.Contains(t, md, "- Every call succeeded.")
 	assert.Contains(t, md, "- Every stream completed.")
+	assert.NotContains(t, md, "Client and Server Cost", "the jobs ran without grpc-server")
 	assert.Empty(t, stdout.String())
 
 	raw, err := os.ReadFile(filepath.Join(out, "summary.json"))

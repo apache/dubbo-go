@@ -22,7 +22,8 @@
 # they do not compete for cores.
 #
 # Usage: run_ramp.sh [framework] [ramp] [extra client flags...]
-#   framework  dubbo-go (default) / grpc
+#   framework  dubbo-go (default) / grpc / grpc-server (the gRPC-Go server
+#              driven by the Dubbo-Go client)
 #   ramp       a,b,c or start:stop:step (default 2000:40000:2000)
 #
 # Environment:
@@ -71,13 +72,13 @@ case "$FRAMEWORK" in
         SERVER_CMD=("$BASE_DIR/server/dubbo-go/benchmark-dubbo-go" --port 20000 --pprof "$PPROF_ADDR")
         SERVER_PORT=20000
         ;;
-    grpc)
+    grpc | grpc-server)
         (cd "$BASE_DIR/server/grpc" && go build -o benchmark-grpc .)
         SERVER_CMD=("$BASE_DIR/server/grpc/benchmark-grpc" --port 50051 --pprof "$PPROF_ADDR")
         SERVER_PORT=50051
         ;;
     *)
-        echo "[ERROR] Unsupported framework for ramp: $FRAMEWORK (dubbo-go, grpc)" >&2
+        echo "[ERROR] Unsupported framework for ramp: $FRAMEWORK (dubbo-go, grpc, grpc-server)" >&2
         exit 1
         ;;
 esac

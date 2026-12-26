@@ -86,7 +86,7 @@ case "$FRAMEWORK" in
         SERVER_BIN="$BASE_DIR/server/dubbo-go/benchmark-dubbo-go"
         SERVER_PORT=20000
         ;;
-    grpc)
+    grpc | grpc-server)
         cd "$BASE_DIR/server/grpc"
         go build -o benchmark-grpc .
         SERVER_BIN="$BASE_DIR/server/grpc/benchmark-grpc"
@@ -116,7 +116,7 @@ case "$FRAMEWORK" in
     dubbo-go)
         ${SERVER_ENV[@]+"${SERVER_ENV[@]}"} "$SERVER_BIN" --serialization "$SERIALIZATION" --compression "$COMPRESSION" --port "$SERVER_PORT" > "$LOG_FILE.server.log" 2>&1 &
         ;;
-    grpc)
+    grpc | grpc-server)
         ${SERVER_ENV[@]+"${SERVER_ENV[@]}"} "$SERVER_BIN" --port "$SERVER_PORT" > "$LOG_FILE.server.log" 2>&1 &
         ;;
     dubbo-java)
