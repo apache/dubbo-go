@@ -42,11 +42,12 @@ import (
 
 type callbackClient struct {
 	mockClient
-	callbacks *naming_cache.SubscribeCallback
-	mu        sync.Mutex
-	attempts  int
-	failFirst bool
-	block     chan struct{}
+	callbacks      *naming_cache.SubscribeCallback
+	mu             sync.Mutex
+	attempts       int
+	failFirst      bool
+	unsubscribeErr error
+	block          chan struct{}
 }
 
 // Use the SDK's callback registry and match callbacks by address, as NamingClient does.
@@ -70,6 +71,9 @@ func (c *callbackClient) Subscribe(p *vo.SubscribeParam) error {
 }
 
 func (c *callbackClient) Unsubscribe(p *vo.SubscribeParam) error {
+	if c.unsubscribeErr != nil {
+		return c.unsubscribeErr
+	}
 	c.callbacks.RemoveCallbackFunc(p.GroupName+"@@"+p.ServiceName, "", callbackFor(p))
 	return nil
 }
@@ -78,11 +82,12 @@ type countingInstanceListener struct {
 	registry.ServiceInstancesChangedListener
 	names *gxset.HashSet
 	count int
+	err   error
 }
 
 func (l *countingInstanceListener) GetServiceNames() *gxset.HashSet { return l.names }
 
-func (l *countingInstanceListener) OnEvent(observer.Event) error { l.count++; return nil }
+func (l *countingInstanceListener) OnEvent(observer.Event) error { l.count++; return l.err }
 
 func newCallbackDiscovery() (*nacosServiceDiscovery, *callbackClient) {
 	c := &callbackClient{callbacks: naming_cache.NewSubscribeCallback()}
@@ -180,4 +185,43 @@ func TestDestroyDuringServiceSubscription(t *testing.T) {
 		require.False(t, c.callbacks.IsSubscribed("test@@A", ""))
 		require.Error(t, n.AddListener(l))
 	})
+}
+
+func TestStaleCallbackAfterFailedUnsubscribe(t *testing.T) {
+	n, c := newCallbackDiscovery()
+	c.failFirst = true
+	c.unsubscribeErr = errors.New("unsubscribe failed")
+	stale := &countingInstanceListener{names: gxset.NewSet("A")}
+	require.Error(t, n.AddListener(stale))
+	require.True(t, c.callbacks.IsSubscribed("test@@A", ""))
+
+	current := &countingInstanceListener{names: gxset.NewSet("A")}
+	require.NoError(t, n.AddListener(current))
+	c.callbacks.ServiceChanged("test@@A", &model.Service{})
+	require.Zero(t, stale.count)
+	require.Equal(t, 1, current.count)
+
+	require.NoError(t, n.Destroy())
+	require.NoError(t, n.Destroy())
+	c.callbacks.ServiceChanged("test@@A", &model.Service{})
+	require.Zero(t, stale.count)
+	require.Equal(t, 1, current.count)
+}
+
+func TestServiceSubscriptionRecoversFromCallbackErrors(t *testing.T) {
+	n, c := newCallbackDiscovery()
+	l := &countingInstanceListener{names: gxset.NewSet("A"), err: errors.New("listener failed")}
+	require.NoError(t, n.AddListener(l))
+	n.subscriptions["A"].param.SubscribeCallback(nil, errors.New("notification failed"))
+	before := l.count
+	l.err = nil
+	c.callbacks.ServiceChanged("test@@A", &model.Service{})
+	require.Equal(t, before+1, l.count)
+	require.Equal(t, 1, c.attempts)
+}
+
+func TestInvalidServiceNameDoesNotSubscribe(t *testing.T) {
+	n, c := newCallbackDiscovery()
+	require.Error(t, n.AddListener(&countingInstanceListener{names: gxset.NewSet(42)}))
+	require.Zero(t, c.attempts)
 }
