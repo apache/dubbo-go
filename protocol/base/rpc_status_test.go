@@ -47,17 +47,21 @@ func TestBeginCount(t *testing.T) {
 	assert.Equal(t, int32(1), methodStatus.active.Load())
 	assert.Equal(t, int32(1), urlStatus.active.Load())
 	assert.Equal(t, int32(0), methodStatus1.active.Load())
+	EndCount(url, "test", 1, true)
 }
 
 func TestEndCount(t *testing.T) {
 	defer CleanAllStatus()
 
 	url, _ := common.NewURL(mockCommonDubboUrl)
+	defer RetainURLStatus(url)()
+	BeginCount(url, "test")
+	EndCount(url, "test", 100, true)
 	EndCount(url, "test", 100, true)
 	urlStatus := GetURLStatus(url)
 	methodStatus := GetMethodStatus(url, "test")
-	assert.Equal(t, int32(-1), methodStatus.active.Load())
-	assert.Equal(t, int32(-1), urlStatus.active.Load())
+	assert.Zero(t, methodStatus.active.Load())
+	assert.Zero(t, urlStatus.active.Load())
 	assert.Equal(t, int32(1), methodStatus.total.Load())
 	assert.Equal(t, int32(1), urlStatus.total.Load())
 }
@@ -69,6 +73,7 @@ func TestEndCountMaxElapsedConcurrent(t *testing.T) {
 	require.NoError(t, err)
 	const method = "test"
 	const requests = 64
+	defer RetainURLStatus(url)()
 	statuses := []*RPCStatus{GetURLStatus(url), GetMethodStatus(url, method)}
 
 	start := make(chan struct{})
@@ -95,6 +100,227 @@ func TestEndCountMaxElapsedConcurrent(t *testing.T) {
 		assert.Equal(t, int64(requests-1), status.GetSucceededMaxElapsed())
 		assert.Equal(t, int64(requests), status.GetFailedMaxElapsed())
 	}
+}
+
+func TestRetainURLStatus(t *testing.T) {
+	defer CleanAllStatus()
+
+	url1, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	url2, err := common.NewURL("dubbo://localhost:20001/com.ikurento.user.UserProvider")
+	require.NoError(t, err)
+	const method = "test"
+
+	release1a := RetainURLStatus(url1)
+	release1b := RetainURLStatus(url1)
+	release2 := RetainURLStatus(url2)
+	defer release2()
+	assert.NotPanics(t, func() { RetainURLStatus(nil)() })
+
+	for _, url := range []*common.URL{url1, url2} {
+		BeginCount(url, method)
+		EndCount(url, method, 100, true)
+	}
+	url1ServiceStatus := GetURLStatus(url1)
+	url2ServiceStatus := GetURLStatus(url2)
+	url2MethodStatus := GetMethodStatus(url2, method)
+
+	// Releasing one owner (even twice) keeps shared statistics alive.
+	release1a()
+	release1a()
+	assert.Same(t, url1ServiceStatus, GetURLStatus(url1))
+
+	// Releasing the final owner removes url1 without affecting url2.
+	release1b()
+	assert.Zero(t, GetMethodActive(url1, method))
+	assert.Nil(t, lookupStatistics(url1))
+	assert.Same(t, url2ServiceStatus, GetURLStatus(url2))
+	assert.Same(t, url2MethodStatus, GetMethodStatus(url2, method))
+	assert.Equal(t, int32(1), url2ServiceStatus.GetTotal())
+	assert.Equal(t, int32(1), url2MethodStatus.GetTotal())
+}
+
+func TestBeginStatusCallStaleSnapshotDoesNotLeak(t *testing.T) {
+	defer CleanAllStatus()
+
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	const method = "test"
+
+	release := RetainURLStatus(url)
+	release()
+
+	a := BeginStatusCall(url, method)
+	b := BeginStatusCall(url, method)
+	assert.Equal(t, int32(2), GetMethodActive(url, method))
+	a.End(50, true)
+	assert.Equal(t, int32(1), GetMethodActive(url, method))
+	b.End(50, true)
+
+	assert.Zero(t, GetMethodActive(url, method))
+	assert.Nil(t, lookupStatistics(url))
+}
+
+func TestStatusResetInvalidatesOldRelease(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	oldRelease := RetainURLStatus(url)
+	BeginCount(url, "m")
+	CleanAllStatus()
+	release := RetainURLStatus(url)
+	call := BeginStatusCall(url, "m")
+	oldRelease()
+	EndCount(url, "m", 1, false)
+	assert.Equal(t, int32(1), GetMethodActive(url, "m"))
+	call.End(1, true)
+	assert.Equal(t, int32(1), GetMethodStatus(url, "m").GetTotal())
+	release()
+	assert.Nil(t, lookupStatistics(url))
+}
+
+func TestLegacyCompletionAfterReset(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	BeginCount(url, "m")
+	CleanAllStatus()
+
+	defer RetainURLStatus(url)()
+	BeginCount(url, "m")
+	EndCount(url, "m", 123, false) // completion from before the reset
+	assert.Equal(t, int32(1), GetMethodActive(url, "m"))
+	EndCount(url, "m", 1, true)
+	for _, status := range []*RPCStatus{GetURLStatus(url), GetMethodStatus(url, "m")} {
+		assert.Zero(t, status.GetActive())
+		assert.Equal(t, int32(1), status.GetTotal())
+		assert.Zero(t, status.GetFailed())
+		assert.Equal(t, int64(1), status.GetTotalElapsed())
+	}
+}
+
+func TestStatusLegacyCalls(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	BeginCount(url, "m")
+	service := GetURLStatus(url)
+	method := GetMethodStatus(url, "m")
+	EndCount(url, "m", 1, true)
+	assert.Equal(t, int32(1), service.GetTotal())
+	assert.Equal(t, int32(1), method.GetTotal())
+	require.Nil(t, lookupStatistics(url), "a legacy call without an owner must release its entry")
+
+	release := RetainURLStatus(url)
+	BeginCount(url, "m")
+	EndCount(url, "another", 1, false)
+	assert.Equal(t, int32(1), GetURLStatus(url).GetActive())
+	release()
+	release = RetainURLStatus(url)
+	EndCount(url, "m", 1, true)
+	assert.Zero(t, GetMethodActive(url, "m"))
+	release()
+
+	for _, legacyFirst := range []bool{false, true} {
+		if legacyFirst {
+			BeginCount(url, "m")
+		}
+		call := BeginStatusCall(url, "m")
+		if !legacyFirst {
+			BeginCount(url, "m")
+		}
+		call.End(1, true)
+		assert.Equal(t, int32(1), GetMethodActive(url, "m"))
+		EndCount(url, "m", 1, true)
+		assert.Nil(t, lookupStatistics(url))
+	}
+
+	assert.Zero(t, GetURLStatus(url).GetActive())
+	assert.Zero(t, GetMethodStatus(url, "m").GetActive())
+	assert.Nil(t, lookupStatistics(url), "polling a removed URL must not recreate it")
+	call := BeginStatusCall(url, "m")
+	assert.Equal(t, int32(1), GetMethodStatus(url, "m").GetActive())
+	call.End(1, true)
+	assert.Nil(t, lookupStatistics(url))
+}
+
+func TestStatusRetainDuringEnd(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	for range 100 {
+		call := BeginStatusCall(url, "m")
+		start := make(chan struct{})
+		var release func()
+		var retained *RPCStatus
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			release = RetainURLStatus(url)
+			retained = GetURLStatus(url)
+		})
+		wg.Go(func() {
+			<-start
+			call.End(1, true)
+		})
+		close(start)
+		wg.Wait()
+		assert.Same(t, retained, GetURLStatus(url))
+		assert.Zero(t, retained.GetActive())
+		release()
+		require.Nil(t, lookupStatistics(url))
+	}
+}
+
+func TestBeginStatusCallDuringLastRelease(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	for range 100 {
+		release := RetainURLStatus(url)
+		BeginCount(url, "m")
+		done := make(chan struct{})
+		go func() {
+			release()
+			EndCount(url, "m", 1, true)
+			close(done)
+		}()
+		call := BeginStatusCall(url, "m")
+		<-done
+		require.Same(t, call.stats, lookupStatistics(url))
+		require.Equal(t, int32(1), call.service.GetActive())
+		require.Equal(t, int32(1), call.method.GetActive())
+		call.End(1, true)
+		require.Nil(t, lookupStatistics(url))
+	}
+}
+
+func BenchmarkBeginStatusCallOwned64(b *testing.B) {
+	var urls [64]*common.URL
+	for i := range urls {
+		url, err := common.NewURL("dubbo://localhost:" + strconv.Itoa(20000+i) + "/BenchStatus")
+		require.NoError(b, err)
+		urls[i] = url
+		b.Cleanup(RetainURLStatus(url))
+		BeginStatusCall(url, "m").End(1, true)
+	}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			BeginStatusCall(urls[i%len(urls)], "m").End(1, true)
+			i++
+		}
+	})
+}
+
+func TestStatusNilURL(t *testing.T) {
+	BeginCount(nil, "m")
+	EndCount(nil, "m", 1, true)
+	BeginStatusCall(nil, "m").End(1, true)
+	assert.Zero(t, GetMethodActive(nil, "m"))
+	assert.Zero(t, GetURLStatus(nil).GetTotal())
+	assert.Zero(t, GetMethodStatus(nil, "m").GetTotal())
 }
 
 func TestGetMethodStatus(t *testing.T) {
@@ -128,6 +354,7 @@ func TestAll(t *testing.T) {
 	defer CleanAllStatus()
 
 	url, _ := common.NewURL(mockCommonDubboUrl)
+	defer RetainURLStatus(url)()
 	request(url, "test", 100, false, true)
 	urlStatus := GetURLStatus(url)
 	methodStatus := GetMethodStatus(url, "test")
@@ -197,6 +424,7 @@ func TestRPCStatusGetters(t *testing.T) {
 	defer CleanAllStatus()
 
 	url, _ := common.NewURL(mockCommonDubboUrl)
+	defer RetainURLStatus(url)()
 
 	// Test all getter methods
 	request(url, "test", 100, false, true)
@@ -366,6 +594,7 @@ func TestMultipleMethodsStatus(t *testing.T) {
 	defer CleanAllStatus()
 
 	url, _ := common.NewURL(mockCommonDubboUrl)
+	defer RetainURLStatus(url)()
 
 	// Test multiple methods on same URL
 	request(url, "method1", 100, false, true)
