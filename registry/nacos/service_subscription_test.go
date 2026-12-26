@@ -56,7 +56,6 @@ func callbackFor(p *vo.SubscribeParam) *naming_cache.SubscribeCallbackFuncWrappe
 
 func (c *callbackClient) Subscribe(p *vo.SubscribeParam) error {
 	c.mu.Lock()
-
 	c.attempts++
 	c.callbacks.AddCallbackFunc(p.GroupName+"@@"+p.ServiceName, "", callbackFor(p))
 	fail := c.failFirst && c.attempts == 1
@@ -88,9 +87,8 @@ func (l *countingInstanceListener) OnEvent(observer.Event) error { l.count++; re
 func newCallbackDiscovery() (*nacosServiceDiscovery, *callbackClient) {
 	c := &callbackClient{callbacks: naming_cache.NewSubscribeCallback()}
 	n := &nacosServiceDiscovery{
-		group:               "test",
-		namingClient:        &nacosClient.NacosNamingClient{},
-		instanceListenerMap: make(map[string]*gxset.HashSet),
+		group:        "test",
+		namingClient: &nacosClient.NacosNamingClient{},
 	}
 	n.namingClient.SetClient(c)
 	return n, c

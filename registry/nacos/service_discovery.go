@@ -72,13 +72,32 @@ type nacosServiceDiscovery struct {
 	// registryURL stores the URL used for registration, used to fetch dynamic config like weight
 	registryURL *common.URL
 
-	instanceListenerMap map[string]*gxset.HashSet
-	listenerLock        sync.Mutex
+	listenerLock  sync.Mutex
+	subscriptions map[string]*serviceSubscription
+	closed        bool
 }
 
-// Destroy will close the service discovery.
-// Actually, it only marks the naming namingClient as null and then return
+// A subscription is shared by all listener sets containing the same service.
+// Closing ready publishes the result of the SDK call to concurrent callers.
+type serviceSubscription struct {
+	listeners *gxset.HashSet
+	param     vo.SubscribeParam
+	ready     chan struct{}
+	err       error
+}
+
+// Destroy removes each SDK callback before releasing the naming client.
 func (n *nacosServiceDiscovery) Destroy() error {
+	n.listenerLock.Lock()
+	if n.closed {
+		n.listenerLock.Unlock()
+		return nil
+	}
+	n.closed = true
+	subscriptions := n.subscriptions
+	n.subscriptions = nil
+	n.listenerLock.Unlock()
+
 	for _, inst := range n.registryInstances {
 		err := n.Unregister(inst)
 		logger.Infof("[Registry][Nacos] unRegister nacos instance=%+v", inst)
@@ -87,22 +106,12 @@ func (n *nacosServiceDiscovery) Destroy() error {
 		}
 	}
 
-	// Clean up listeners to prevent potential leaks
-	n.listenerLock.Lock()
-	defer n.listenerLock.Unlock()
-	// Unsubscribe from all services to stop callbacks
-	for serviceName := range n.instanceListenerMap {
-		err := n.namingClient.Client().Unsubscribe(&vo.SubscribeParam{
-			ServiceName: serviceName,
-			GroupName:   n.group,
-		})
-		if err != nil {
-			logger.Warnf("[Registry][Nacos] failed to unsubscribe from service, service=%s err=%v", serviceName, err)
+	for _, sub := range subscriptions {
+		<-sub.ready
+		if sub.err == nil {
+			n.unsubscribe(sub)
 		}
 	}
-	// Clear the listener map
-	n.instanceListenerMap = make(map[string]*gxset.HashSet)
-
 	n.namingClient.Close()
 	return nil
 }
@@ -261,77 +270,106 @@ func (n *nacosServiceDiscovery) GetRequestInstances(serviceNames []string, offse
 	return res
 }
 
-func (n *nacosServiceDiscovery) registerInstanceListener(listener registry.ServiceInstancesChangedListener) {
-	n.listenerLock.Lock()
-	defer n.listenerLock.Unlock()
-
-	for _, t := range listener.GetServiceNames().Values() {
-		serviceName, ok := t.(string)
-		if !ok {
-			logger.Errorf("[Registry][Nacos] service name error, name=%v", t)
-			continue
-		}
-		listenerSet, found := n.instanceListenerMap[serviceName]
-		if !found {
-			listenerSet = gxset.NewSet(listener)
-			listenerSet.Add(listener)
-			n.instanceListenerMap[serviceName] = listenerSet
-		} else {
-			listenerSet.Add(listener)
-		}
-	}
-}
-
-// AddListener will add a listener
+// AddListener reuses the SDK subscription across overlapping application sets.
 func (n *nacosServiceDiscovery) AddListener(listener registry.ServiceInstancesChangedListener) error {
-	n.registerInstanceListener(listener)
-	for _, t := range listener.GetServiceNames().Values() {
-		serviceName := t.(string)
-		err := n.namingClient.Client().Subscribe(&vo.SubscribeParam{
-			ServiceName: serviceName,
-			GroupName:   n.group,
-			SubscribeCallback: func(services []model.Instance, err error) {
-				if err != nil {
-					logger.Errorf("[Registry][Nacos] could not handle the subscribe notification because the err is not nil, "+
-						"serviceName=%s err=%v", serviceName, err)
-				}
-				instances := make([]registry.ServiceInstance, 0, len(services))
-				for _, service := range services {
-					// we won't use the nacos instance id here but use our instance id
-					metadata := service.Metadata
-					id := metadata[idKey]
-
-					delete(metadata, idKey)
-
-					instances = append(instances, &registry.DefaultServiceInstance{
-						ID:          id,
-						ServiceName: serviceName,
-						Host:        service.Ip,
-						Port:        int(service.Port),
-						Weight:      int64(math.Round(service.Weight)),
-						Enable:      service.Enable,
-						Healthy:     true,
-						Metadata:    metadata,
-						GroupName:   n.group,
-					})
-				}
-
-				var e error
-				for _, lis := range n.instanceListenerMap[serviceName].Values() {
-					instanceListener := lis.(registry.ServiceInstancesChangedListener)
-					e = instanceListener.OnEvent(registry.NewServiceInstancesChangedEvent(serviceName, instances))
-				}
-
-				if e != nil {
-					logger.Errorf("[Registry][Nacos] dispatching event got exception, serviceName=%s err=%v", serviceName, e)
-				}
-			},
-		})
-		if err != nil {
+	for _, name := range listener.GetServiceNames().Values() {
+		serviceName, ok := name.(string)
+		if !ok {
+			return fmt.Errorf("invalid Nacos service name of type %T", name)
+		}
+		if err := n.subscribe(serviceName, listener); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (n *nacosServiceDiscovery) subscribe(serviceName string, listener registry.ServiceInstancesChangedListener) error {
+	n.listenerLock.Lock()
+	if n.closed {
+		n.listenerLock.Unlock()
+		return fmt.Errorf("nacos service discovery is closed")
+	}
+	if sub := n.subscriptions[serviceName]; sub != nil {
+		sub.listeners.Add(listener)
+		n.listenerLock.Unlock()
+		<-sub.ready
+		return sub.err
+	}
+	if n.subscriptions == nil {
+		n.subscriptions = make(map[string]*serviceSubscription)
+	}
+	sub := &serviceSubscription{listeners: gxset.NewSet(listener), ready: make(chan struct{})}
+	sub.param = vo.SubscribeParam{
+		ServiceName:       serviceName,
+		GroupName:         n.group,
+		SubscribeCallback: func(services []model.Instance, err error) { n.dispatch(sub, services, err) },
+	}
+	n.subscriptions[serviceName] = sub
+	n.listenerLock.Unlock()
+
+	sub.err = n.namingClient.Client().Subscribe(&sub.param)
+	if sub.err != nil {
+		// The SDK registers the callback before attempting the remote subscription.
+		n.unsubscribe(sub)
+		n.listenerLock.Lock()
+		delete(n.subscriptions, serviceName)
+		n.listenerLock.Unlock()
+	}
+	close(sub.ready)
+	return sub.err
+}
+
+func (n *nacosServiceDiscovery) dispatch(sub *serviceSubscription, services []model.Instance, err error) {
+	serviceName := sub.param.ServiceName
+	n.listenerLock.Lock()
+	if n.subscriptions[serviceName] != sub {
+		n.listenerLock.Unlock()
+		return
+	}
+	listeners := sub.listeners.Values()
+	n.listenerLock.Unlock()
+	if err != nil {
+		logger.Errorf("[Registry][Nacos] could not handle the subscribe notification because the err is not nil, "+
+			"serviceName=%s err=%v", serviceName, err)
+	}
+	instances := make([]registry.ServiceInstance, 0, len(services))
+	for _, service := range services {
+		// we won't use the nacos instance id here but use our instance id
+		metadata := service.Metadata
+		id := metadata[idKey]
+
+		delete(metadata, idKey)
+
+		instances = append(instances, &registry.DefaultServiceInstance{
+			ID:          id,
+			ServiceName: serviceName,
+			Host:        service.Ip,
+			Port:        int(service.Port),
+			Weight:      int64(math.Round(service.Weight)),
+			Enable:      service.Enable,
+			Healthy:     true,
+			Metadata:    metadata,
+			GroupName:   n.group,
+		})
+	}
+
+	var e error
+	for _, lis := range listeners {
+		instanceListener := lis.(registry.ServiceInstancesChangedListener)
+		e = instanceListener.OnEvent(registry.NewServiceInstancesChangedEvent(serviceName, instances))
+	}
+
+	if e != nil {
+		logger.Errorf("[Registry][Nacos] dispatching event got exception, serviceName=%s err=%v", serviceName, e)
+	}
+}
+
+func (n *nacosServiceDiscovery) unsubscribe(sub *serviceSubscription) {
+	// The SDK matches callbacks by address, so reuse the original parameter.
+	if err := n.namingClient.Client().Unsubscribe(&sub.param); err != nil {
+		logger.Warnf("[Registry][Nacos] failed to unsubscribe from service, service=%s err=%v", sub.param.ServiceName, err)
+	}
 }
 
 // toRegisterInstance convert the ServiceInstance to RegisterInstanceParam
@@ -438,7 +476,6 @@ func newNacosServiceDiscovery(url *common.URL) (registry.ServiceDiscovery, error
 		registryInstances:       []registry.ServiceInstance{},
 		serviceNameInstancesMap: make(map[string][]registry.ServiceInstance),
 		registryURL:             url,
-		instanceListenerMap:     make(map[string]*gxset.HashSet),
 	}
 	return newInstance, nil
 }
