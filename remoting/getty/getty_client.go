@@ -54,22 +54,25 @@ var (
 	// No response arrived within the request timeout.
 	errClientReadTimeout = rpcerror.NewKindError(rpcerror.KindTimeout, "maybe the client read timeout or fail to decode tcp stream in Writer.Write")
 
-	clientConfMu sync.RWMutex
-	clientConf   = GetDefaultClientConfig()
-
-	clientGrPool gxsync.GenericTaskPool
+	clientConf atomic.Pointer[ClientConfig]
 )
+
+func init() {
+	clientConf.Store(GetDefaultClientConfig())
+}
 
 // it is init client for single protocol.
 func initClient(url *common.URL) {
-	clientConfMu.Lock()
-	defer clientConfMu.Unlock()
-	initClientLocked(url)
+	cfg, ok := resolveClientConfig(getClientConf(), url)
+	clientConf.Store(&cfg)
+	if ok {
+		rand.Seed(time.Now().UnixNano())
+	}
 }
 
-func initClientLocked(url *common.URL) {
+func resolveClientConfig(cfg ClientConfig, url *common.URL) (ClientConfig, bool) {
 	if url.Protocol == "" {
-		return
+		return cfg, false
 	}
 
 	// Ensure application config is available via URL attribute
@@ -78,87 +81,69 @@ func initClientLocked(url *common.URL) {
 	protocolConfRaw, ok := url.GetAttribute(constant.ProtocolConfigKey)
 	if !ok || protocolConfRaw == nil {
 		logger.Warn("[Remoting][Getty] protocolConfig not found in URL attributes")
-		return
+		return cfg, false
 	}
 	protocolConfMap, ok := protocolConfRaw.(map[string]*global.ProtocolConfig)
 	if !ok || protocolConfMap == nil {
 		logger.Warn("[Remoting][Getty] protocolConfig assert failed or is nil")
-		return
+		return cfg, false
 	}
 
 	protocolConf := protocolConfMap[url.Protocol]
 	if protocolConf == nil {
 		logger.Info("[Remoting][Getty] use default getty client config")
-		return
-	} else {
-		// client tls config
-		if tlsConfRaw, ok := url.GetAttribute(constant.TLSConfigKey); ok {
-			tlsConf, ok := tlsConfRaw.(*global.TLSConfig)
-			if !ok {
-				logger.Error("[Remoting][Getty] getty client initialized the TLSConfig configuration failed")
-				return
-			}
-			if dubbotls.IsClientTLSValid(tlsConf) {
-				clientConf.SSLEnabled = true
-				clientConf.TLSBuilder = &getty.ClientTlsConfigBuilder{
-					ClientKeyCertChainPath:        tlsConf.TLSCertFile,
-					ClientPrivateKeyPath:          tlsConf.TLSKeyFile,
-					ClientTrustCertCollectionPath: tlsConf.CACertFile,
-				}
-				logger.Info("[Remoting][Getty] getty client initialized the TLSConfig configuration")
-			}
-		}
-		//getty params
-		gettyClientConfig := protocolConf.Params
-		if gettyClientConfig == nil {
-			logger.Debug("[Remoting][Getty] gettyClientConfig is nil")
-			return
-		}
-		gettyClientConfigBytes, err := yaml.Marshal(gettyClientConfig)
-		if err != nil {
-			panic(err)
-		}
-		err = yaml.Unmarshal(gettyClientConfigBytes, clientConf)
-		if err != nil {
-			panic(err)
-		}
+		return cfg, false
 	}
-	if err := clientConf.CheckValidity(); err != nil {
-		logger.Warnf("[Remoting][Getty] checkValidity error, err=%v", err)
-		return
-	}
-	setClientGrPoolLocked()
 
-	rand.Seed(time.Now().UnixNano())
+	// client tls config
+	if tlsConfRaw, ok := url.GetAttribute(constant.TLSConfigKey); ok {
+		tlsConf, ok := tlsConfRaw.(*global.TLSConfig)
+		if !ok {
+			logger.Error("[Remoting][Getty] getty client initialized the TLSConfig configuration failed")
+			return cfg, false
+		}
+		if dubbotls.IsClientTLSValid(tlsConf) {
+			cfg.SSLEnabled = true
+			cfg.TLSBuilder = &getty.ClientTlsConfigBuilder{
+				ClientKeyCertChainPath:        tlsConf.TLSCertFile,
+				ClientPrivateKeyPath:          tlsConf.TLSKeyFile,
+				ClientTrustCertCollectionPath: tlsConf.CACertFile,
+			}
+			logger.Info("[Remoting][Getty] getty client initialized the TLSConfig configuration")
+		}
+	}
+	//getty params
+	gettyClientConfig := protocolConf.Params
+	if gettyClientConfig == nil {
+		logger.Debug("[Remoting][Getty] gettyClientConfig is nil")
+		return cfg, false
+	}
+	gettyClientConfigBytes, err := yaml.Marshal(gettyClientConfig)
+	if err != nil {
+		panic(err)
+	}
+	if err = yaml.Unmarshal(gettyClientConfigBytes, &cfg); err != nil {
+		panic(err)
+	}
+	if err := cfg.CheckValidity(); err != nil {
+		logger.Warnf("[Remoting][Getty] checkValidity error, err=%v", err)
+		return cfg, false
+	}
+	return cfg, true
 }
 
 // SetClientConf ClientConf
 func SetClientConf(c ClientConfig) {
-	clientConfMu.Lock()
-	defer clientConfMu.Unlock()
-	clientConf = &c
-	err := clientConf.CheckValidity()
+	cfg := c
+	err := cfg.CheckValidity()
+	clientConf.Store(&cfg)
 	if err != nil {
 		logger.Warnf("[Remoting][Getty] clientConfig checkValidity error, err=%v", err)
-		return
 	}
-	setClientGrPoolLocked()
-}
-
-func setClientGrPoolLocked() {
-	clientGrPool = gxsync.NewTaskPoolSimple(clientConf.GrPoolSize)
-}
-
-func getClientGrPool() gxsync.GenericTaskPool {
-	clientConfMu.RLock()
-	defer clientConfMu.RUnlock()
-	return clientGrPool
 }
 
 func getClientConf() ClientConfig {
-	clientConfMu.RLock()
-	defer clientConfMu.RUnlock()
-	return *clientConf
+	return *clientConf.Load()
 }
 
 // Options : param config
@@ -172,11 +157,14 @@ type Client struct {
 	addr           string
 	opts           Options
 	conf           ClientConfig
+	grPool         gxsync.GenericTaskPool
 	connectMu      sync.Mutex
 	closeOnce      sync.Once
 	done           chan struct{}
 	sslEnabled     bool
 	closed         atomic.Bool
+	sessionMu      sync.Mutex
+	sessionWG      sync.WaitGroup
 	gettyClient    *gettyRPCClient
 	gettyClientMux sync.RWMutex
 	codec          remoting.Codec
@@ -211,11 +199,12 @@ func (c *Client) Connect(url *common.URL) error {
 	if c.closed.Load() {
 		return errClientClosed
 	}
-	clientConfMu.Lock()
-	initClientLocked(url)
-	c.conf = *clientConf
-	clientConfMu.Unlock()
+	cfg, _ := resolveClientConfig(getClientConf(), url)
+	c.conf = cfg
 	c.sslEnabled = c.conf.SSLEnabled
+	if c.grPool == nil {
+		c.grPool = gxsync.NewTaskPoolSimple(cfg.GrPoolSize)
+	}
 	// codec
 	if c.releaseCodec == nil {
 		selectedCodec, release, codecErr := remoting.AcquireCodec(url)
@@ -234,10 +223,26 @@ func (c *Client) Connect(url *common.URL) error {
 	return err
 }
 
+func (c *Client) acquireSession() bool {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	if c.closed.Load() {
+		return false
+	}
+	c.sessionWG.Add(1)
+	return true
+}
+
+func (c *Client) releaseSession() {
+	c.sessionWG.Done()
+}
+
 // Close close network connection
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
+		c.sessionMu.Lock()
 		c.closed.Store(true)
+		c.sessionMu.Unlock()
 		if c.done != nil {
 			close(c.done)
 		}
@@ -253,7 +258,15 @@ func (c *Client) Close() {
 			_ = c.releaseCodec()
 			c.releaseCodec = nil
 		}
+		grPool := c.grPool
 		c.codecMu.Unlock()
+		if client != nil {
+			client.waitClosed()
+		}
+		c.sessionWG.Wait()
+		if grPool != nil {
+			grPool.Close()
+		}
 	})
 }
 

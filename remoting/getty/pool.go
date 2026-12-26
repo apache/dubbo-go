@@ -37,9 +37,10 @@ import (
 )
 
 type gettyRPCClient struct {
-	once   sync.Once
-	addr   string       // protocol string
-	active atomic.Int64 // zero, not create or be destroyed
+	once      sync.Once
+	addr      string       // protocol string
+	active    atomic.Int64 // zero, not create or be destroyed
+	closeDone chan struct{}
 
 	rpcClient *Client
 
@@ -64,13 +65,14 @@ func newGettyRPCClientConn(rpcClient *Client, addr string) (*gettyRPCClient, err
 		clientOpts = append(clientOpts, getty.WithClientSslEnabled(sslEnabled), getty.WithClientTlsConfigBuilder(rpcClient.conf.TLSBuilder))
 	}
 
-	if pool := getClientGrPool(); pool != nil {
-		clientOpts = append(clientOpts, getty.WithClientTaskPool(pool))
+	if rpcClient.grPool != nil {
+		clientOpts = append(clientOpts, getty.WithClientTaskPool(rpcClient.grPool))
 	}
 
 	gettyClient = getty.NewTCPClient(clientOpts...)
 	c := &gettyRPCClient{
 		addr:        addr,
+		closeDone:   make(chan struct{}),
 		rpcClient:   rpcClient,
 		gettyClient: gettyClient,
 	}
@@ -322,6 +324,9 @@ func (c *gettyRPCClient) close() error {
 		c.updateActive(0)
 
 		go func() {
+			if c.closeDone != nil {
+				defer close(c.closeDone)
+			}
 			if gettyClient != nil {
 				gettyClient.Close()
 			}
@@ -337,4 +342,10 @@ func (c *gettyRPCClient) close() error {
 		return errors.New("close gettyRPCClient again")
 	}
 	return nil
+}
+
+func (c *gettyRPCClient) waitClosed() {
+	if c.closeDone != nil {
+		<-c.closeDone
+	}
 }

@@ -798,3 +798,129 @@ func TestRequestContextCancelAndLateHandleRace(t *testing.T) {
 		require.Equal(t, 0, session.closes())
 	}
 }
+
+func TestClientGrPoolOwnership(t *testing.T) {
+	remoting.RegistryCodec("test-grpool", &DubboTestCodec{})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	var (
+		connsMu sync.Mutex
+		conns   []net.Conn
+	)
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			connsMu.Lock()
+			conns = append(conns, conn)
+			connsMu.Unlock()
+		}
+	}()
+
+	newClientURL := func(poolSize int) *common.URL {
+		u, urlErr := common.NewURL("test-grpool://" + ln.Addr().String() + "/test")
+		require.NoError(t, urlErr)
+		u.SetAttribute(constant.ApplicationKey, global.ApplicationConfig{})
+		u.SetAttribute(constant.ProtocolConfigKey, map[string]*global.ProtocolConfig{
+			"test-grpool": {
+				Name: "test-grpool",
+				Ip:   "127.0.0.1",
+				Params: map[string]any{
+					"connection-number": 1,
+					"gr-pool-size":      poolSize,
+				},
+			},
+		})
+		return u
+	}
+
+	c1 := NewClient(Options{ConnectTimeout: 3 * time.Second})
+	c2 := NewClient(Options{ConnectTimeout: 3 * time.Second})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		connsMu.Lock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+		connsMu.Unlock()
+	})
+
+	u1 := newClientURL(4)
+	u2 := newClientURL(16)
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		errs[0] = c1.Connect(u1)
+	}()
+	go func() {
+		defer wg.Done()
+		errs[1] = c2.Connect(u2)
+	}()
+	wg.Wait()
+
+	require.NoError(t, errs[0])
+	require.NoError(t, errs[1])
+	require.NotNil(t, c1.grPool)
+	require.NotNil(t, c2.grPool)
+	assert.NotSame(t, c1.grPool, c2.grPool)
+	assert.Equal(t, 4, c1.conf.GrPoolSize)
+	assert.Equal(t, 16, c2.conf.GrPoolSize)
+	assert.Equal(t, 4, reflect.ValueOf(c1.grPool).Elem().FieldByName("sem").Cap())
+	assert.Equal(t, 16, reflect.ValueOf(c2.grPool).Elem().FieldByName("sem").Cap())
+
+	c1.gettyClientMux.RLock()
+	gc1 := c1.gettyClient.gettyClient
+	c1.gettyClientMux.RUnlock()
+	c2.gettyClientMux.RLock()
+	gc2 := c2.gettyClient.gettyClient
+	c2.gettyClientMux.RUnlock()
+	assert.Same(t, c1.grPool, gc1.GetTaskPool())
+	assert.Same(t, c2.grPool, gc2.GetTaskPool())
+
+	firstPool := c1.grPool
+	require.NoError(t, c1.Connect(newClientURL(32)))
+	assert.Same(t, firstPool, c1.grPool)
+
+	// Start a real worker on c1.grPool and wait for the task to complete before closing.
+	addTask := reflect.ValueOf(c1.grPool).MethodByName("AddTaskAlways")
+	taskDone := make(chan struct{})
+	taskFn := reflect.MakeFunc(addTask.Type().In(0), func(_ []reflect.Value) []reflect.Value {
+		close(taskDone)
+		return nil
+	})
+	addTask.Call([]reflect.Value{taskFn})
+	select {
+	case <-taskDone:
+	case <-time.After(time.Second):
+		t.Fatal("c1.grPool task did not complete")
+	}
+
+	_ = ln.Close()
+	connsMu.Lock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	connsMu.Unlock()
+	require.Eventually(t, func() bool {
+		c1.gettyClientMux.RLock()
+		gc1 := c1.gettyClient
+		c1.gettyClientMux.RUnlock()
+		c2.gettyClientMux.RLock()
+		gc2 := c2.gettyClient
+		c2.gettyClientMux.RUnlock()
+		return (gc1 == nil || !gc1.isAvailable()) && (gc2 == nil || !gc2.isAvailable())
+	}, time.Second, 5*time.Millisecond)
+
+	c1.Close()
+	c2.Close()
+	c1.Close()
+	assert.True(t, c1.grPool.IsClosed())
+	assert.True(t, c2.grPool.IsClosed())
+}

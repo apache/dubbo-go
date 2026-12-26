@@ -80,6 +80,9 @@ func NewRpcClientHandler(client *gettyRPCClient) *RpcClientHandler {
 
 // OnOpen call the getty client session opened, add the session to getty client session list
 func (h *RpcClientHandler) OnOpen(session getty.Session) error {
+	if h.conn != nil && h.conn.rpcClient != nil && !h.conn.rpcClient.acquireSession() {
+		return errClientClosed
+	}
 	h.conn.addSession(session)
 	return nil
 }
@@ -94,6 +97,9 @@ func (h *RpcClientHandler) OnError(session getty.Session, err error) {
 func (h *RpcClientHandler) OnClose(session getty.Session) {
 	logger.Infof("[Remoting][Getty] session is closing, session=%s", session.Stat())
 	h.conn.removeSession(session)
+	if h.conn != nil && h.conn.rpcClient != nil {
+		h.conn.rpcClient.releaseSession()
+	}
 }
 
 // OnMessage get response from getty server, and update the session to the getty client session list
