@@ -66,7 +66,8 @@ const unknownMethodLabel = "unknown"
 // On the provider, the method name comes from the request. For a generic call,
 // the label is the method it invokes when the service exports that method, and
 // $invoke otherwise. For any other call, the label is the method name when the
-// service exports it, and a fixed value otherwise (issue #3947).
+// service exports it or the call is $echo, and a fixed value otherwise (issue
+// #3947).
 func methodLabel(url *common.URL, invocation base.Invocation) string {
 	method := invocation.ActualMethodName()
 	original := invocation.MethodName()
@@ -97,7 +98,7 @@ func methodLabel(url *common.URL, invocation base.Invocation) string {
 		// method to one value.
 		return method
 	}
-	if slices.Contains(providerURL.Methods, method) {
+	if method == constant.Echo || slices.Contains(providerURL.Methods, method) {
 		return method
 	}
 	return unknownMethodLabel

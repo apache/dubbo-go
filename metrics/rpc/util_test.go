@@ -178,6 +178,11 @@ func TestBuildLabelsProviderBoundsMethodByExportedMethods(t *testing.T) {
 		assert.Equal(t, unknownMethodLabel, methodOf(url, inv("GreetExtra")))
 	})
 
+	t.Run("echo keeps its name", func(t *testing.T) {
+		url := provider("dubbo", []string{"Greet"})
+		assert.Equal(t, constant.Echo, methodOf(url, inv(constant.Echo)))
+	})
+
 	t.Run("registry provider url is unwrapped", func(t *testing.T) {
 		wrapped := common.NewURLWithOptions(common.WithProtocol(constant.RegistryProtocol))
 		wrapped.SubURL = provider("dubbo", []string{"Greet"})

@@ -104,7 +104,7 @@ Every RPC series carries exactly these labels, on both sides:
 | `hostname` | Local host name | 1 per process |
 | `ip` | Local IP | 1 per process |
 | `interface` | Service interface, e.g. `org.apache.dubbo.UserService` | Bounded by code |
-| `method` | RPC method name; on the provider, the method a generic call invokes when the service exports it and `$invoke` otherwise, and `unknown` when the service does not export a requested method | Bounded by code |
+| `method` | RPC method name; on the provider, the method a generic call invokes when the service exports it and `$invoke` otherwise, and `unknown` when the service does not export a requested method; `$echo` keeps its name | Bounded by code |
 | `group` | Service group, empty when unset | Bounded by config |
 | `version` | Service version, empty when unset | Bounded by config |
 | `protocol` | RPC protocol from the service URL: `dubbo`, `tri`, ... | Bounded by config |
