@@ -148,7 +148,7 @@ func (n *nacosServiceDiscovery) Unregister(instance registry.ServiceInstance) er
 	defer n.instancesLock.Unlock()
 
 	instSrvName := instance.GetServiceName()
-	remaining := removeInstance(n.serviceNameInstancesMap[instSrvName], instance.GetID())
+	remaining := removeInstance(n.serviceNameInstancesMap[instSrvName], instance)
 	var (
 		ok  bool
 		err error
@@ -166,17 +166,23 @@ func (n *nacosServiceDiscovery) Unregister(instance registry.ServiceInstance) er
 	} else {
 		delete(n.serviceNameInstancesMap, instSrvName)
 	}
-	n.registryInstances = removeInstance(n.registryInstances, instance.GetID())
+	n.registryInstances = removeInstance(n.registryInstances, instance)
 	return nil
 }
 
-// replaceInstance returns a copy of instances with the instance of the same ID
-// replaced, or the instance appended when there is none.
+// sameInstance reports whether a and b are the same registration: instances of
+// different services can share an ID, such as the same host and port.
+func sameInstance(a, b registry.ServiceInstance) bool {
+	return a.GetServiceName() == b.GetServiceName() && a.GetID() == b.GetID()
+}
+
+// replaceInstance returns a copy of instances with the same registration as
+// instance replaced, or instance appended when there is none.
 func replaceInstance(instances []registry.ServiceInstance, instance registry.ServiceInstance) []registry.ServiceInstance {
 	res := make([]registry.ServiceInstance, 0, len(instances)+1)
 	replaced := false
 	for _, existing := range instances {
-		if existing.GetID() != instance.GetID() {
+		if !sameInstance(existing, instance) {
 			res = append(res, existing)
 			continue
 		}
@@ -191,11 +197,12 @@ func replaceInstance(instances []registry.ServiceInstance, instance registry.Ser
 	return res
 }
 
-// removeInstance returns a copy of instances without the instances of the ID.
-func removeInstance(instances []registry.ServiceInstance, id string) []registry.ServiceInstance {
+// removeInstance returns a copy of instances without the registration of
+// instance.
+func removeInstance(instances []registry.ServiceInstance, instance registry.ServiceInstance) []registry.ServiceInstance {
 	res := make([]registry.ServiceInstance, 0, len(instances))
 	for _, existing := range instances {
-		if existing.GetID() != id {
+		if !sameInstance(existing, instance) {
 			res = append(res, existing)
 		}
 	}

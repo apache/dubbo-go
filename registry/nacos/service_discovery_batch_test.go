@@ -49,6 +49,8 @@ type batchRecordingClient struct {
 	failDeregister bool
 	batches        [][]string
 	deregistered   []string
+	// deregisteredServices holds the service name of each deregistration.
+	deregisteredServices []string
 }
 
 func (c *batchRecordingClient) BatchRegisterInstance(param vo.BatchRegisterInstanceParam) (bool, error) {
@@ -72,6 +74,7 @@ func (c *batchRecordingClient) DeregisterInstance(param vo.DeregisterInstancePar
 		return false, errors.New("nacos unavailable")
 	}
 	c.deregistered = append(c.deregistered, fmt.Sprintf("%s:%d", param.Ip, param.Port))
+	c.deregisteredServices = append(c.deregisteredServices, param.ServiceName)
 	return true, nil
 }
 
@@ -214,6 +217,24 @@ func TestNacosDestroyRebatchesThenDeregisters(t *testing.T) {
 	assert.Len(t, rebatches[0], 2)
 	assert.Len(t, rebatches[1], 1)
 	assert.Len(t, deregistered, 1, "the last instance is deregistered")
+	assert.Empty(t, sd.registryInstances)
+}
+
+func TestNacosDestroyDeregistersEveryServiceSharingAnID(t *testing.T) {
+	sd, client := newBatchRecordingDiscovery(t)
+	a := batchTestInstance("127.0.0.1:20000", "127.0.0.1", 20000, "r1")
+	a.ServiceName = "app-a"
+	b := batchTestInstance("127.0.0.1:20000", "127.0.0.1", 20000, "r1")
+	b.ServiceName = "app-b"
+	require.NoError(t, sd.Register(a))
+	require.NoError(t, sd.Register(b))
+	require.Len(t, sd.registryInstances, 2)
+
+	require.NoError(t, sd.Destroy())
+
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	assert.ElementsMatch(t, []string{"app-a", "app-b"}, client.deregisteredServices)
 	assert.Empty(t, sd.registryInstances)
 }
 
