@@ -35,25 +35,28 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/graceful_shutdown"
 	"dubbo.apache.org/dubbo-go/v3/internal"
+	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 	"dubbo.apache.org/dubbo-go/v3/protocol"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/proxy"
+	"dubbo.apache.org/dubbo-go/v3/qos"
 	"dubbo.apache.org/dubbo-go/v3/registry"
 	"dubbo.apache.org/dubbo-go/v3/tls"
 )
 
 type ReferenceOptions struct {
-	codecConfigs map[string]any
-	Reference    *global.ReferenceConfig
-	Consumer     *global.ConsumerConfig
-	Application  *global.ApplicationConfig
-	Shutdown     *global.ShutdownConfig
-	Metrics      *global.MetricsConfig
-	Otel         *global.OtelConfig
-	TLS          *global.TLSConfig
-	Protocols    map[string]*global.ProtocolConfig
-	Registries   map[string]*global.RegistryConfig
-	Routers      []*global.RouterConfig
+	serializationDefault bool
+	codecConfigs         map[string]any
+	Reference            *global.ReferenceConfig
+	Consumer             *global.ConsumerConfig
+	Application          *global.ApplicationConfig
+	Shutdown             *global.ShutdownConfig
+	Metrics              *global.MetricsConfig
+	Otel                 *global.OtelConfig
+	TLS                  *global.TLSConfig
+	Protocols            map[string]*global.ProtocolConfig
+	Registries           map[string]*global.RegistryConfig
+	Routers              []*global.RouterConfig
 
 	pxy          *proxy.Proxy
 	id           string
@@ -137,8 +140,11 @@ func (refOpts *ReferenceOptions) init(opts ...ReferenceOption) error {
 	}
 
 	// init serialization
-	if refConf.Serialization == "" {
+	if refConf.Serialization == "" || (refOpts.serializationDefault && refConf.Serialization == constant.ProtobufSerialization && refConf.Protocol == constant.DubboProtocol) {
 		refConf.Serialization = constant.ProtobufSerialization
+		if refConf.Protocol == constant.DubboProtocol {
+			refConf.Serialization = constant.Hessian2Serialization
+		}
 	}
 
 	// validate generic type, fail fast on unknown value instead of
@@ -405,6 +411,7 @@ func WithVersion(version string) ReferenceOption {
 func WithSerializationJSON() ReferenceOption {
 	return func(opts *ReferenceOptions) {
 		opts.Reference.Serialization = constant.JSONSerialization
+		opts.serializationDefault = false
 	}
 }
 
@@ -414,6 +421,7 @@ func WithSerializationJSON() ReferenceOption {
 func WithSerialization(serialization string) ReferenceOption {
 	return func(opts *ReferenceOptions) {
 		opts.Reference.Serialization = serialization
+		opts.serializationDefault = false
 	}
 }
 
@@ -532,6 +540,8 @@ func WithProtocol(protocol string) ReferenceOption {
 // WithRequestTimeout limits how long each invocation on this reference may wait before it
 // fails with a timeout. Set it to the service's expected latency budget so stalled providers do
 // not hold resources indefinitely. A call-level WithCallRequestTimeout takes precedence.
+// Triple applies it to unary calls only: a Triple stream is bounded by the deadline of the
+// context it is started with, which covers the whole stream.
 func WithRequestTimeout(timeout time.Duration) ReferenceOption {
 	return func(opts *ReferenceOptions) {
 		opts.Reference.RequestTimeout = timeout.String()
@@ -671,15 +681,16 @@ func setRouters(routers []*global.RouterConfig) ReferenceOption {
 }
 
 type ClientOptions struct {
-	Consumer    *global.ConsumerConfig
-	Application *global.ApplicationConfig
-	Registries  map[string]*global.RegistryConfig
-	Shutdown    *global.ShutdownConfig
-	Metrics     *global.MetricsConfig
-	Otel        *global.OtelConfig
-	TLS         *global.TLSConfig
-	Protocols   map[string]*global.ProtocolConfig
-	Routers     []*global.RouterConfig
+	serializationDefault bool
+	Consumer             *global.ConsumerConfig
+	Application          *global.ApplicationConfig
+	Registries           map[string]*global.RegistryConfig
+	Shutdown             *global.ShutdownConfig
+	Metrics              *global.MetricsConfig
+	Otel                 *global.OtelConfig
+	TLS                  *global.TLSConfig
+	Protocols            map[string]*global.ProtocolConfig
+	Routers              []*global.RouterConfig
 
 	overallReference *global.ReferenceConfig
 	extensionOptions []extension.Option
@@ -745,6 +756,7 @@ func (cliOpts *ClientOptions) init(opts ...ClientOption) error {
 	}
 	// init serialization
 	if cliOpts.overallReference.Serialization == "" {
+		cliOpts.serializationDefault = true
 		cliOpts.overallReference.Serialization = constant.ProtobufSerialization
 	}
 
@@ -775,7 +787,14 @@ func (cliOpts *ClientOptions) init(opts ...ClientOption) error {
 
 	// init graceful_shutdown
 	graceful_shutdown.Init(graceful_shutdown.SetShutdownConfig(cliOpts.Shutdown))
-	return nil
+	// The probe configuration lets a client that starts QoS first, as
+	// dubbo.Load does, reject a probe port that could not be shared before
+	// it binds the port.
+	var probeCfg *global.ProbeConfig
+	if cliOpts.Metrics != nil {
+		probeCfg = cliOpts.Metrics.Probe
+	}
+	return qos.Start(cliOpts.Application, false, probe.BuildProbeConfig(probeCfg))
 }
 
 type ClientOption func(*ClientOptions)
@@ -1199,6 +1218,8 @@ func WithClientProtocol(opts ...protocol.ClientOption) ClientOption {
 // WithClientRequestTimeout limits how long client calls wait by default before failing with
 // a timeout. Set it to the application's usual dependency latency budget so stalled calls do
 // not retain resources indefinitely. Reference and call-level timeouts take precedence.
+// Triple applies it to unary calls only: a Triple stream is bounded by the deadline of the
+// context it is started with, which covers the whole stream.
 func WithClientRequestTimeout(timeout time.Duration) ClientOption {
 	return func(opts *ClientOptions) {
 		opts.Consumer.RequestTimeout = timeout.String()
@@ -1315,6 +1336,8 @@ func newDefaultCallOptions() *CallOptions {
 // WithCallRequestTimeout limits one Triple or Dubbo invocation. Use it when an individual call
 // has a tighter or looser latency budget than the service default. It overrides WithRequestTimeout
 // and WithClientRequestTimeout for that call.
+// Triple applies it to unary calls only: a Triple stream is bounded by the deadline of the
+// context it is started with, which covers the whole stream.
 func WithCallRequestTimeout(timeout time.Duration) CallOption {
 	return func(opts *CallOptions) {
 		opts.RequestTimeout = timeout.String()

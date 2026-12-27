@@ -33,6 +33,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/internal"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/health/triple_health"
+	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
 	"dubbo.apache.org/dubbo-go/v3/server"
 )
 
@@ -71,6 +72,7 @@ func (srv *HealthTripleServer) Check(ctx context.Context, req *triple_health.Hea
 }
 
 func (srv *HealthTripleServer) Watch(ctx context.Context, request *triple_health.HealthCheckRequest, server triple_health.Health_WatchServer) error {
+	defer tri.PauseStream(ctx)()
 	service := request.Service
 	// update channel is used for getting service status updates.
 	update := make(chan triple_health.HealthCheckResponse_ServingStatus, 1)
@@ -110,6 +112,9 @@ func (srv *HealthTripleServer) Watch(ctx context.Context, request *triple_health
 		// Context done. Removes the update channel from the updates map.
 		case <-ctx.Done():
 			return status.Error(codes.Canceled, "Stream has ended.")
+		// The server is stopping; end the watch so a graceful stop can drain.
+		case <-tri.ServerStopping(ctx):
+			return nil
 		}
 	}
 }

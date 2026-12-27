@@ -92,20 +92,28 @@ func MergeObservabilityFilters(defaults, explicit, traceFilter string, metrics *
 			}
 		}
 	}
-	if addTracing && traceFilter == constant.OTELServerTraceKey {
-		// Provider filters run inside the server span, including their logs.
-		defaults = traceFilter + "," + defaults
-	} else if addTracing && exemplars {
+	if traceFilter == constant.OTELServerTraceKey {
+		// Metrics must see provider limit rejections as well as service results.
+		if addMetrics {
+			defaults = constant.MetricsFilterKey + "," + defaults
+		}
+		if addTracing {
+			defaults = traceFilter + "," + defaults
+		}
+		// Leave -name markers for the provider's extension and adaptive filters.
+		if addMetrics && !addTracing {
+			return orderAutomaticObservabilityFilter(defaults, traceFilter, false)
+		}
+		return defaults
+	}
+	if addTracing && exemplars {
 		defaults += "," + traceFilter
 	}
 	if addMetrics {
 		defaults += "," + constant.MetricsFilterKey
 	}
-	if addTracing && !exemplars && traceFilter != constant.OTELServerTraceKey {
+	if addTracing && !exemplars {
 		defaults += "," + traceFilter
-	}
-	if explicit == "" {
-		explicit, defaults = defaults, ""
 	}
 	chain := MergeValue(explicit, "", defaults)
 	if !exemplars || addTracing == addMetrics {

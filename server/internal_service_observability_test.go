@@ -66,6 +66,26 @@ func TestGetUrlMapObservabilityFilters(t *testing.T) {
 	}
 }
 
+// TestGetUrlMapInternalServicesSkipLimits verifies that limits configured for
+// the application's services do not apply to framework services such as the
+// health check, which would otherwise reject health probes.
+func TestGetUrlMapInternalServicesSkipLimits(t *testing.T) {
+	configured := "echo,tps,execute"
+	filters := serviceFilters(observabilityTestServiceOptions(configured, false))
+	assert.Contains(t, filters, constant.TpsLimitFilterKey)
+	assert.Contains(t, filters, constant.ExecuteLimitFilterKey)
+
+	filters = serviceFilters(observabilityTestServiceOptions(configured, true))
+	assert.NotContains(t, filters, constant.TpsLimitFilterKey)
+	assert.NotContains(t, filters, constant.ExecuteLimitFilterKey)
+	assert.Contains(t, filters, constant.EchoFilterKey)
+
+	// The default provider filter chain includes both limits as well.
+	filters = serviceFilters(observabilityTestServiceOptions("", true))
+	assert.NotContains(t, filters, constant.TpsLimitFilterKey)
+	assert.NotContains(t, filters, constant.ExecuteLimitFilterKey)
+}
+
 func TestInternalServicesExportWithoutObservabilityFilters(t *testing.T) {
 	resetInternalProviderServicesForTest(t)
 	var exportCount atomic.Int32

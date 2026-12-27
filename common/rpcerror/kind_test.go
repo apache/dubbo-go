@@ -167,3 +167,15 @@ func TestRecordKindForRequiresOwnInvocation(t *testing.T) {
 	}
 	RecordKindFor(context.Background(), own, KindLimit)
 }
+
+func TestKindNetworkClassifiesAsNetwork(t *testing.T) {
+	if KindNetwork.String() != "network" {
+		t.Fatalf("got %q", KindNetwork.String())
+	}
+	if got := Classify(NewKindError(KindNetwork, "status 70")).Category; got != CategoryNetwork {
+		t.Fatalf("got %v, want network", got)
+	}
+	if got := (Completion{Err: NewKindError(KindUnknown, "x"), Kind: KindNetwork}).Classify().Category; got != CategoryNetwork {
+		t.Fatalf("completion kind: got %v, want network", got)
+	}
+}

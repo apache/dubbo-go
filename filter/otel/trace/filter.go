@@ -19,6 +19,9 @@ package trace
 
 import (
 	"context"
+	"fmt"
+	"sync/atomic"
+	"time"
 )
 
 import (
@@ -35,6 +38,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/filter"
 	"dubbo.apache.org/dubbo-go/v3/internal/rpcexemplar"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
@@ -108,20 +112,52 @@ func (f *otelServerFilter) Invoke(ctx context.Context, invoker base.Invoker, inv
 		trace.WithSpanKind(trace.SpanKindServer),
 		trace.WithAttributes(rpcSpanAttributes(invoker.GetURL(), methodName)...),
 	)
-	defer span.End()
 
 	if f.captureExemplars {
 		var release func()
 		ctx, release = rpcexemplar.WithSpan(ctx, invocation, span, trace.SpanKindServer)
 		defer release()
 	}
-	res := invoker.Invoke(ctx, invocation)
-
-	if res.Error() != nil {
-		recordSpanError(span, res.Error(), errorType(res.Error()))
-	} else {
-		span.SetStatus(codes.Ok, codes.Ok.String())
+	var messages *streamMessages
+	if relay := base.ServerStreamMessagesOf(ctx); relay != nil {
+		if m := newStreamMessages(span, false); m != nil && relay.Observe(m.observe) {
+			messages = m
+		}
 	}
+
+	ctx, observation, owner := rpcerror.EnsureObservation(ctx, invocation, false)
+	finished := false
+	defer func() {
+		if !finished {
+			if r := recover(); r != nil {
+				span.RecordError(fmt.Errorf("%v", r))
+				if owner {
+					observation.FinishInvoke(nil, false)
+				}
+				panic(r)
+			}
+			if owner {
+				observation.FinishInvoke(nil, false)
+			}
+		}
+	}()
+	ctx = rpcerror.WithSpanOwner(ctx, span.SpanContext().SpanID().String())
+	if span.SpanContext().IsValid() {
+		observation.RecordTraceID(span.SpanContext().TraceID().String())
+	}
+	observation.OnComplete(func(c rpcerror.Completion) {
+		recordSpanCompletion(span, messages, c)
+	})
+	res := invoker.Invoke(ctx, invocation)
+	finished = true
+	if owner {
+		var err error
+		if res != nil {
+			err = res.Error()
+		}
+		observation.FinishInvoke(err, res != nil)
+	}
+
 	return res
 }
 
@@ -158,34 +194,58 @@ func (f *otelClientFilter) Invoke(ctx context.Context, invoker base.Invoker, inv
 		ctx, release = rpcexemplar.WithSpan(ctx, invocation, span, trace.SpanKindClient)
 		defer release()
 	}
-	if base.IsStreamingCall(invocation) {
-		return f.invokeStream(ctx, span, invoker, invocation)
-	}
-	defer span.End()
 
 	f.inject(ctx, invocation)
-	res := invoker.Invoke(ctx, invocation)
-	setClientSpanStatus(span, res.Error())
-	return res
-}
-
-// invokeStream ends the span of an open stream when the stream ends.
-func (f *otelClientFilter) invokeStream(ctx context.Context, span trace.Span, invoker base.Invoker, invocation base.Invocation) result.Result {
-	ctx, streamClaimed := base.WatchStream(ctx, invocation, func(err error) {
-		setClientSpanStatus(span, err)
-		span.End()
-	})
+	ctx, observation, owner := rpcerror.EnsureObservation(ctx, invocation, true)
+	finished := false
 	defer func() {
-		if !streamClaimed() {
-			span.End()
+		if !finished {
+			if r := recover(); r != nil {
+				span.RecordError(fmt.Errorf("%v", r))
+				if owner {
+					observation.FinishInvoke(nil, false)
+				}
+				panic(r)
+			}
+			if owner {
+				observation.FinishInvoke(nil, false)
+			}
 		}
 	}()
-
-	f.inject(ctx, invocation)
-	res := invoker.Invoke(ctx, invocation)
-	if !streamClaimed() {
-		setClientSpanStatus(span, res.Error())
+	ctx = rpcerror.WithSpanOwner(ctx, span.SpanContext().SpanID().String())
+	if span.SpanContext().IsValid() {
+		observation.RecordTraceID(span.SpanContext().TraceID().String())
 	}
+	var messages *streamMessages
+	var streamClaimed func() bool
+	if base.IsStreamingCall(invocation) {
+		messages = newStreamMessages(span, true)
+		if messages != nil {
+			ctx = base.ObserveStreamMessages(ctx, invocation, messages.observe)
+		}
+		if owner {
+			ctx, streamClaimed = base.WatchStream(ctx, invocation, func(err error) {
+				observation.FinishInvoke(err, true)
+			})
+		}
+	}
+	observation.OnComplete(func(c rpcerror.Completion) {
+		recordSpanCompletion(span, messages, c)
+	})
+	res := invoker.Invoke(ctx, invocation)
+	if streamClaimed != nil && streamClaimed() {
+		finished = true
+		return res
+	}
+	finished = true
+	if owner {
+		var err error
+		if res != nil {
+			err = res.Error()
+		}
+		observation.FinishInvoke(err, res != nil)
+	}
+
 	return res
 }
 
@@ -200,10 +260,62 @@ func (f *otelClientFilter) inject(ctx context.Context, invocation base.Invocatio
 	}
 }
 
-func setClientSpanStatus(span trace.Span, err error) {
-	if err != nil {
-		recordSpanError(span, err, errorType(err))
+func recordSpanCompletion(span trace.Span, messages *streamMessages, c rpcerror.Completion) {
+	defer span.End()
+	messages.setAttributes(span)
+	if !c.Known {
+		return
+	}
+	if c.Err != nil {
+		classification := c.Classify()
+		recordSpanError(span, c.Err, classification.Category.String())
+		span.SetAttributes(attribute.String("rpc.error.origin", classification.Origin.String()))
 	} else {
 		span.SetStatus(codes.Ok, codes.Ok.String())
+	}
+}
+
+// streamMessages counts the messages of one stream for its span: requests go
+// from the consumer to the provider and responses back.
+type streamMessages struct {
+	start     time.Time
+	consumer  bool
+	requests  atomic.Int64
+	responses atomic.Int64
+	// firstResponse is the time from start to the first response.
+	firstResponse atomic.Int64
+}
+
+// newStreamMessages returns the counter of the stream that span covers on the
+// consumer or the provider side, or nil if span is not recorded.
+func newStreamMessages(span trace.Span, consumer bool) *streamMessages {
+	if !span.IsRecording() {
+		return nil
+	}
+	return &streamMessages{start: time.Now(), consumer: consumer}
+}
+
+func (m *streamMessages) observe(sent bool) {
+	if sent == m.consumer {
+		m.requests.Add(1)
+		return
+	}
+	if m.responses.Add(1) == 1 {
+		m.firstResponse.Store(int64(time.Since(m.start)))
+	}
+}
+
+// setAttributes records the message counts and the time to the first response
+// on span. A nil counter records nothing.
+func (m *streamMessages) setAttributes(span trace.Span) {
+	if m == nil {
+		return
+	}
+	span.SetAttributes(
+		attribute.Int64(constant.DubboStreamRequestMessagesKey, m.requests.Load()),
+		attribute.Int64(constant.DubboStreamResponseMessagesKey, m.responses.Load()),
+	)
+	if first := m.firstResponse.Load(); first > 0 {
+		span.SetAttributes(attribute.Float64(constant.DubboStreamTimeToFirstResponseKey, time.Duration(first).Seconds()))
 	}
 }

@@ -26,4 +26,14 @@ const (
 	DubboGroupKey = "dubbo.group"
 	// DubboVersionKey identifies the Dubbo service version selected for an RPC.
 	DubboVersionKey = "dubbo.version"
+
+	// DubboStreamRequestMessagesKey counts the messages that the consumer sent
+	// on a streaming call, as seen by the side that records the span.
+	DubboStreamRequestMessagesKey = "dubbo.stream.request_messages"
+	// DubboStreamResponseMessagesKey counts the messages that the provider sent
+	// on a streaming call, as seen by the side that records the span.
+	DubboStreamResponseMessagesKey = "dubbo.stream.response_messages"
+	// DubboStreamTimeToFirstResponseKey is the time in seconds from the start of
+	// a streaming call's span to its first response message.
+	DubboStreamTimeToFirstResponseKey = "dubbo.stream.time_to_first_response"
 )

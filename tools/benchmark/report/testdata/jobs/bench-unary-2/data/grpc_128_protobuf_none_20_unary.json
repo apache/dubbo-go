@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "name": "grpc_128_protobuf_none_20_unary",
+  "timestamp": "2026-12-16T05:21:47Z",
+  "params": {
+    "framework": "grpc",
+    "call_mode": "unary",
+    "load": "closed",
+    "serialization": "protobuf",
+    "compression": "none",
+    "payload_size": 128,
+    "concurrency": 20,
+    "warmup": "1s",
+    "duration": "3s",
+    "timeout": "30s"
+  },
+  "env": {
+    "go_version": "go1.26.1",
+    "goos": "darwin",
+    "goarch": "arm64",
+    "cpu_model": "Apple M4",
+    "host_cpus": 10,
+    "num_cpu": 10,
+    "gomaxprocs": 10
+  },
+  "result": {
+    "qps": 98924,
+    "window_start": "2026-12-16T05:21:48.790512Z",
+    "window_seconds": 3,
+    "success": 296772,
+    "failure": 0,
+    "dropped": 0,
+    "total": 296772,
+    "success_rate": 100,
+    "latency_ms": {
+      "min": 0.026042,
+      "avg": 0.200639,
+      "p50": 0.180125,
+      "p90": 0.316583,
+      "p95": 0.379791,
+      "p99": 0.49975,
+      "p999": 0.724,
+      "max": 1.631042
+    },
+    "client": {
+      "cpu_cores": 2.3342695278010956,
+      "cpu_util": 0.23342695278010955,
+      "gomaxprocs": 10,
+      "sched_latency_p99_ms": 0.08192,
+      "goroutines": 52,
+      "rss_mb": 50.921875
+    },
+    "server": {
+      "cpu_cores": 2.498575433696934,
+      "rss_mb": 34.09375
+    },
+    "bottleneck": {
+      "bottleneck": "neither",
+      "reason": "server CPU allotment unknown; pass --pid with --server-pprof or --server-cpus"
+    }
+  }
+}

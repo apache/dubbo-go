@@ -65,7 +65,8 @@ func WithClientOptions(options ...ClientOption) ClientOption {
 	return &clientOptionsOption{options}
 }
 
-// WithTriple configures clients to use the Triple protocol.
+// WithTriple selects the Triple wire protocol, which supports only unary RPCs.
+// For streaming RPCs, use the default gRPC wire protocol.
 func WithTriple() ClientOption {
 	return &tripleOption{}
 }
@@ -96,12 +97,12 @@ func (o *withoutUnaryFastPathOption) applyToClient(config *clientConfig) {
 // Buffering is on by default; disable it to restore the baseline write path, or
 // as a rollback switch when buffering misbehaves under a specific workload.
 //
-// Buffering trades a little first-byte latency for throughput: the first Send
-// no longer puts the request headers on the wire, they leave with the first
-// flush. The win comes from streams that queue several sends before reading, or
-// that only flush when the request side closes; a strictly alternating
-// Send-then-Receive pattern flushes one message per Receive, so the batch size
-// collapses to one and saves no syscalls.
+// With buffering, Send copies the message into a 32 KiB request buffer and
+// returns, and the HTTP transport takes everything buffered on each read. A
+// message sent while the transport is idle goes out at once; messages sent
+// while it is still writing earlier ones leave together, so a burst of small
+// messages costs one transport write per batch. Without buffering, each Send
+// waits until the transport has read its message.
 //
 // It applies to every call routed through duplexHTTPCall, covering both the
 // gRPC and the Triple wire, streaming calls, and unary calls that don't take
@@ -155,9 +156,10 @@ func WithSendGzip() ClientOption {
 	return WithSendCompression(compressionGzip)
 }
 
-// WithTimeout configures the default timeout of client call including unary
-// and stream. If you want to specify the timeout of a specific request, please
-// use context.WithTimeout, then default timeout would be overridden.
+// WithTimeout configures the default timeout of unary calls; a deadline on the
+// call's context takes precedence. Streaming calls do not use it: a stream is
+// bounded by the deadline of the context it is started with, which covers the
+// whole stream.
 func WithTimeout(timeout time.Duration) ClientOption {
 	return &timeoutOption{Timeout: timeout}
 }
@@ -226,6 +228,19 @@ func WithRecover(handle func(context.Context, Spec, http.Header, any) error) Han
 // This option has no effect if the client uses the gRPC or gRPC-Web protocols.
 func WithRequireTripleProtocolHeader() HandlerOption {
 	return &requireTripleProtocolHeaderOption{}
+}
+
+// WithCompressAcceptedResponses makes a handler compress responses with the
+// first algorithm the client accepts (Grpc-Accept-Encoding on the gRPC wire,
+// Accept-Encoding on the Triple wire), also when the request itself is
+// uncompressed. Without it, a response uses the compression of its request,
+// so an uncompressed request gets an uncompressed response, as in grpc-go,
+// grpc-java and Dubbo Java. Clients list the algorithms they can decompress
+// whether or not they need compression, so only the server knows when it
+// pays off. Responses smaller than [WithCompressMinBytes] stay uncompressed
+// either way.
+func WithCompressAcceptedResponses() HandlerOption {
+	return &compressAcceptedResponsesOption{}
 }
 
 // WithCORS configures CORS for the handler.
@@ -312,6 +327,19 @@ func WithReadMaxBytes(max int) Option {
 // handlers default to allowing any message size.
 func WithSendMaxBytes(max int) Option {
 	return &sendMaxBytesOption{Max: max}
+}
+
+// WithStreamSendTimeout bounds how long one Send on a stream may wait for the
+// peer to read. Clients apply it to the messages they send, handlers to their
+// responses. A Send that cannot hand its message to the transport within
+// timeout fails with CodeDeadlineExceeded and the stream is reset; a message
+// may have been partly written, so the stream cannot continue. The time to
+// encode and compress the message counts; time between Sends does not.
+//
+// Zero or less, the default, lets Send wait for as long as the peer applies
+// backpressure.
+func WithStreamSendTimeout(timeout time.Duration) Option {
+	return &streamSendTimeoutOption{timeout: timeout}
 }
 
 // todo(DMwangnima): consider how to expose this functionality to users
@@ -482,6 +510,18 @@ func (o *sendMaxBytesOption) applyToHandler(config *handlerConfig) {
 	config.SendMaxBytes = o.Max
 }
 
+type streamSendTimeoutOption struct {
+	timeout time.Duration
+}
+
+func (o *streamSendTimeoutOption) applyToClient(config *clientConfig) {
+	config.StreamSendTimeout = o.timeout
+}
+
+func (o *streamSendTimeoutOption) applyToHandler(config *handlerConfig) {
+	config.StreamSendTimeout = o.timeout
+}
+
 type handlerOptionsOption struct {
 	options []HandlerOption
 }
@@ -496,6 +536,12 @@ type requireTripleProtocolHeaderOption struct{}
 
 func (o *requireTripleProtocolHeaderOption) applyToHandler(config *handlerConfig) {
 	config.RequireTripleProtocolHeader = true
+}
+
+type compressAcceptedResponsesOption struct{}
+
+func (o *compressAcceptedResponsesOption) applyToHandler(config *handlerConfig) {
+	config.CompressAcceptedResponses = true
 }
 
 type corsOption struct {

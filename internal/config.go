@@ -193,12 +193,9 @@ func ValidateMethodConfig(method *global.MethodConfig) error {
 	}
 
 	if method.TpsLimitRate != "" {
-		tpsLimitRate, err := strconv.ParseInt(method.TpsLimitRate, 0, 0)
-		if err != nil {
+		// A rate of 0 or below leaves the method unlimited, as in Dubbo Java.
+		if _, err := strconv.ParseInt(method.TpsLimitRate, 0, 0); err != nil {
 			return fmt.Errorf("[MethodConfig] Cannot parse the configuration tps.limit.rate for method %s, please check your configuration", qualifiedMethodName)
-		}
-		if tpsLimitRate < 0 {
-			return fmt.Errorf("[MethodConfig] The configuration tps.limit.rate for method %s must be positive, please check your configuration", qualifiedMethodName)
 		}
 	}
 

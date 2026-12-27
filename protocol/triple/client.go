@@ -46,6 +46,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/http3config"
+	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/transportstat"
 	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
 	"dubbo.apache.org/dubbo-go/v3/serialization"
 	dubbotls "dubbo.apache.org/dubbo-go/v3/tls"
@@ -54,7 +55,39 @@ import (
 const (
 	httpPrefix  string = "http://"
 	httpsPrefix string = "https://"
+
+	// clientMaxReadFrameSize is the largest HTTP/2 frame a Triple client
+	// accepts: 64 KiB, so that servers can send a 16 KiB message, with its
+	// envelope, in one DATA frame rather than splitting it at the 16 KiB
+	// default, while the client's per-connection read buffer, which grows to
+	// the largest frame received, stays small.
+	clientMaxReadFrameSize = 64 << 10
 )
+
+// newHTTP2Transport returns the HTTP/2 transport of a Triple client, over
+// TLS when cfg is set and cleartext otherwise. It configures keepalive
+// (ReadIdleTimeout/PingTimeout), TLS and the frame size; all other knobs keep
+// the http2.Transport defaults.
+func newHTTP2Transport(cfg *tls.Config, keepAliveInterval, keepAliveTimeout time.Duration) *http2.Transport {
+	if cfg != nil {
+		return &http2.Transport{
+			TLSClientConfig:  cfg,
+			ReadIdleTimeout:  keepAliveInterval,
+			PingTimeout:      keepAliveTimeout,
+			MaxReadFrameSize: clientMaxReadFrameSize,
+			DialTLSContext:   countedDialTLSContext,
+		}
+	}
+	return &http2.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			return countedDialContext(ctx, network, addr)
+		},
+		AllowHTTP:        true,
+		ReadIdleTimeout:  keepAliveInterval,
+		PingTimeout:      keepAliveTimeout,
+		MaxReadFrameSize: clientMaxReadFrameSize,
+	}
+}
 
 // clientManager owns the service-level Triple clients used by unary, streaming,
 // and health-check calls for a Reference.
@@ -74,7 +107,9 @@ func (cm *clientManager) callUnary(ctx context.Context, method string, req, resp
 		*responseHeader = triResp.Header().Clone()
 	}
 	if responseTrailer != nil {
-		*responseTrailer = triResp.Trailer().Clone()
+		// The trailers belong to this call alone, so they are handed over
+		// without a copy.
+		*responseTrailer = triResp.Trailer()
 	}
 	return err
 }
@@ -211,6 +246,23 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		cliOpts = append(cliOpts, tri.WithoutWriteBuffering())
 	}
 
+	requestCompression, err := resolveRequestCompression(tripleConf)
+	if err != nil {
+		return nil, err
+	}
+	if requestCompression != "" {
+		cliOpts = append(cliOpts, tri.WithSendCompression(requestCompression))
+	}
+
+	// Without a stream send timeout, Send waits under backpressure.
+	sendTimeout, err := resolveStreamSendTimeout(tripleConf)
+	if err != nil {
+		return nil, err
+	}
+	if sendTimeout > 0 {
+		cliOpts = append(cliOpts, tri.WithStreamSendTimeout(sendTimeout))
+	}
+
 	// Build the HTTP transport used by the Triple client.
 	var transport http.RoundTripper
 
@@ -230,30 +282,11 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		// trailers.
 		transport = &http.Transport{
 			TLSClientConfig: cfg,
+			DialContext:     countedDialContext,
 		}
 		cliOpts = append(cliOpts, tri.WithTriple())
 	case constant.CallHTTP2:
-		// HTTP/2 transport only configures keepalive (ReadIdleTimeout/PingTimeout) and TLS;
-		// All other knobs keep the http2.Transport defaults.
-		if tlsFlag {
-			transport = &http2.Transport{
-				TLSClientConfig: cfg,
-				ReadIdleTimeout: keepAliveInterval,
-				PingTimeout:     keepAliveTimeout,
-				DialTLSContext: func(ctx context.Context, network, addr string, tlsConfig *tls.Config) (net.Conn, error) {
-					return (&tls.Dialer{Config: tlsConfig}).DialContext(ctx, network, addr)
-				},
-			}
-		} else {
-			transport = &http2.Transport{
-				DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-					return (&net.Dialer{}).DialContext(ctx, network, addr)
-				},
-				AllowHTTP:       true,
-				ReadIdleTimeout: keepAliveInterval,
-				PingTimeout:     keepAliveTimeout,
-			}
-		}
+		transport = newHTTP2Transport(cfg, keepAliveInterval, keepAliveTimeout)
 	case constant.CallHTTP3:
 		if !tlsFlag {
 			return nil, fmt.Errorf("TRIPLE http3 client must have TLS config, but TLS config is nil")
@@ -298,8 +331,18 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		return nil, fmt.Errorf("unsupported http protocol: %s", callProtocol)
 	}
 
+	healthTransport := transport
+	if dt, ok := transport.(*dualTransport); ok {
+		healthTransport = dt.rawHTTP2Transport
+	}
+	if callProtocol == constant.CallHTTP || callProtocol == constant.CallHTTP2 {
+		transport = transportstat.RoundTripper(transport, &transportstat.ConsumerStreams)
+	}
 	httpClient := &http.Client{
 		Transport: transport,
+	}
+	healthHTTPClient := &http.Client{
+		Transport: healthTransport,
 	}
 
 	var baseTriURL string
@@ -321,7 +364,7 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("JoinPath failed for base %s, health interface %s", baseTriURL, constant.HealthCheckServiceInterface)
 	}
-	healthClient := tri.NewClient(httpClient, healthURL, tri.WithTimeout(timeout))
+	healthClient := tri.NewClient(healthHTTPClient, healthURL, tri.WithTimeout(timeout))
 
 	initialized = true
 	return &clientManager{
@@ -386,4 +429,47 @@ func resolveClientKeepAliveOptions(url *common.URL, tripleConf *global.TripleCon
 	}
 
 	return clientKeepAliveOpts, keepAliveInterval, keepAliveTimeout, nil
+}
+
+// resolveRequestCompression returns the algorithm that compresses request
+// messages, or "" to send them uncompressed. Only the algorithms every Triple
+// client registers are accepted, so a typo fails when the client is created
+// rather than on the first call.
+func resolveRequestCompression(tripleConf *global.TripleConfig) (string, error) {
+	if tripleConf == nil {
+		return "", nil
+	}
+	switch name := tripleConf.RequestCompression; name {
+	case "", "identity":
+		return "", nil
+	case "gzip":
+		return name, nil
+	default:
+		return "", fmt.Errorf("unsupported triple request-compression %q: expected gzip or identity", name)
+	}
+}
+
+// countedDialContext dials a TCP connection counted as an open consumer
+// connection until it is closed.
+func countedDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	return transportstat.Conn(conn, &transportstat.ConsumerConnections), nil
+}
+
+// countedDialTLSContext dials a TLS connection whose TCP connection is counted
+// as an open consumer connection until it is closed.
+func countedDialTLSContext(ctx context.Context, network, addr string, tlsConfig *tls.Config) (net.Conn, error) {
+	conn, err := countedDialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	tlsConn := tls.Client(conn, tlsConfig)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return tlsConn, nil
 }

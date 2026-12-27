@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -1260,4 +1261,66 @@ func extractUnexportedValue(field reflect.Value) (reflect.Value, bool) {
 		return reflect.Value{}, false
 	}
 	return reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem(), true
+}
+
+func TestResolveServerTransportRejectsInvalidKeepAlive(t *testing.T) {
+	for _, conf := range []*global.TripleConfig{
+		{KeepAliveInterval: "10sec"},
+		{KeepAliveTimeout: "later"},
+	} {
+		url := common.NewURLWithOptions(
+			common.WithLocation("127.0.0.1:20000"),
+			common.WithAttribute(constant.TripleConfigKey, conf),
+		)
+		_, err := resolveServerTransport(url)
+		require.ErrorContains(t, err, "invalid triple keep-alive", "config %+v", conf)
+	}
+}
+
+// TestKeepAliveConfigSharedByConsumerAndProvider verifies that a keepalive
+// configuration the consumer accepts is accepted by the provider as well, since
+// a process can use the same TripleConfig for both.
+func TestKeepAliveConfigSharedByConsumerAndProvider(t *testing.T) {
+	for _, conf := range []*global.TripleConfig{
+		{KeepAliveInterval: "10s", KeepAliveTimeout: "0s"},
+		{KeepAliveInterval: "-1s"},
+		{KeepAliveInterval: "0s", KeepAliveTimeout: "-1s"},
+	} {
+		url := common.NewURLWithOptions(
+			common.WithLocation("127.0.0.1:20000"),
+			common.WithAttribute(constant.TripleConfigKey, conf),
+		)
+		_, _, _, err := resolveClientKeepAliveOptions(url, conf)
+		require.NoError(t, err, "consumer, config %+v", conf)
+		_, err = resolveServerTransport(url)
+		require.NoError(t, err, "provider, config %+v", conf)
+	}
+}
+
+func TestResolveStreamSendTimeout(t *testing.T) {
+	timeout, err := resolveStreamSendTimeout(nil)
+	require.NoError(t, err)
+	require.Zero(t, timeout)
+
+	timeout, err = resolveStreamSendTimeout(&global.TripleConfig{StreamSendTimeout: "5s"})
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Second, timeout)
+
+	_, err = resolveStreamSendTimeout(&global.TripleConfig{StreamSendTimeout: "soon"})
+	require.ErrorContains(t, err, "stream-send-timeout")
+}
+
+func TestStreamSendTimeoutRejectedAtExportAndRefer(t *testing.T) {
+	conf := &global.TripleConfig{StreamSendTimeout: "soon"}
+
+	_, err := resolveHandlerOptions(common.NewURLWithOptions(
+		common.WithAttribute(constant.TripleConfigKey, conf),
+	))
+	require.ErrorContains(t, err, "stream-send-timeout")
+
+	url, err := common.NewURL("tri://127.0.0.1:20000/" + constant.HealthCheckServiceInterface)
+	require.NoError(t, err)
+	url.SetAttribute(constant.TripleConfigKey, conf)
+	_, err = newClientManager(url)
+	require.ErrorContains(t, err, "stream-send-timeout")
 }

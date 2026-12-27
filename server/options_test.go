@@ -175,8 +175,11 @@ func TestExemplarServerFilterOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name, configured, want string
 	}{
+		{"suppress metrics", "custom,-metrics", "otelServerTrace,custom"},
+		{"suppress tracing", "custom,-otelServerTrace", "metrics,custom"},
+		{"automatic", "", "otelServerTrace,metrics," + constant.DefaultServiceFilters},
 		{"explicit metrics", "custom,metrics", "otelServerTrace,custom,metrics"},
-		{"explicit tracing", "otelServerTrace,custom", "otelServerTrace,custom,metrics"},
+		{"explicit tracing", "otelServerTrace,custom", "otelServerTrace,metrics,custom"},
 		{"explicit pair", "metrics,otelServerTrace", "metrics,otelServerTrace"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -399,7 +402,7 @@ func TestServiceOptionsInitFailsOnInvalidMethodConfig(t *testing.T) {
 		opts.Service.Methods = []*global.MethodConfig{
 			{
 				Name:         "testMethod",
-				TpsLimitRate: "-1",
+				TpsLimitRate: "bad",
 			},
 		}
 	})

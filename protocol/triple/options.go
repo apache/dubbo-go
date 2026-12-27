@@ -71,6 +71,31 @@ func WithServerCompressMinBytes(min int) Option {
 	}
 }
 
+// ServerCompressOnAcceptParam overrides, for one exported service, whether
+// responses are compressed whenever the caller accepts it. The
+// value is a boolean ("true" or "false"). It takes precedence over
+// protocol-level configuration.
+const ServerCompressOnAcceptParam = "server-compress-on-accept"
+
+// WithServerCompressOnAccept makes the server compress responses with an
+// algorithm the caller accepts, also when the request is uncompressed. By default a response uses the compression of its request.
+// The threshold of WithServerCompressMinBytes still applies.
+func WithServerCompressOnAccept() Option {
+	return func(opts *Options) {
+		enabled := true
+		opts.Triple.ServerCompressOnAccept = &enabled
+	}
+}
+
+// WithRequestCompression makes the consumer compress request messages with
+// the named algorithm: "gzip", or "identity" for none, which is the default.
+// A dubbo-go provider answers a gzipped request with gzipped responses.
+func WithRequestCompression(name string) Option {
+	return func(opts *Options) {
+		opts.Triple.RequestCompression = name
+	}
+}
+
 // WithKeepAlive sets the keep-alive interval and timeout for the Triple protocol.
 // interval: The duration between keep-alive pings.
 // timeout: The duration to wait for a keep-alive response before considering the connection dead.
@@ -97,6 +122,18 @@ func WithKeepAliveInterval(interval time.Duration) Option {
 func WithKeepAliveTimeout(timeout time.Duration) Option {
 	return func(opts *Options) {
 		opts.Triple.KeepAliveTimeout = timeout.String()
+	}
+}
+
+// WithStreamSendTimeout bounds how long one Send on a stream may wait for the
+// peer to read: a server's responses, or a client's requests. A Send that
+// cannot hand its message to the transport within timeout fails with
+// deadline_exceeded and the stream is reset. The time to encode and compress
+// the message counts; time between Sends does not.
+// If not set, Send waits for as long as the peer applies backpressure.
+func WithStreamSendTimeout(timeout time.Duration) Option {
+	return func(opts *Options) {
+		opts.Triple.StreamSendTimeout = timeout.String()
 	}
 }
 

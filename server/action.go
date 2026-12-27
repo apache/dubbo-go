@@ -74,20 +74,17 @@ func (svcOpts *ServiceOptions) check() error {
 	if srv.TpsLimitInterval != "" {
 		tpsLimitInterval, err := strconv.ParseInt(srv.TpsLimitInterval, 0, 0)
 		if err != nil {
-			return fmt.Errorf("[ServiceConfig] Cannot parse the configuration tps.limit.interval for service %svcOpts, please check your configuration", srv.Interface)
+			return fmt.Errorf("[ServiceConfig] Cannot parse the configuration tps.limit.interval for service %s, please check your configuration", srv.Interface)
 		}
 		if tpsLimitInterval < 0 {
-			return fmt.Errorf("[ServiceConfig] The configuration tps.limit.interval for service %svcOpts must be positive, please check your configuration", srv.Interface)
+			return fmt.Errorf("[ServiceConfig] The configuration tps.limit.interval for service %s must be positive, please check your configuration", srv.Interface)
 		}
 	}
 
 	if srv.TpsLimitRate != "" {
-		tpsLimitRate, err := strconv.ParseInt(srv.TpsLimitRate, 0, 0)
-		if err != nil {
-			return fmt.Errorf("[ServiceConfig] Cannot parse the configuration tps.limit.rate for service %svcOpts, please check your configuration", srv.Interface)
-		}
-		if tpsLimitRate < 0 {
-			return fmt.Errorf("[ServiceConfig] The configuration tps.limit.rate for service %svcOpts must be positive, please check your configuration", srv.Interface)
+		// A rate of 0 or below leaves the service unlimited, as in Dubbo Java.
+		if _, err := strconv.ParseInt(srv.TpsLimitRate, 0, 0); err != nil {
+			return fmt.Errorf("[ServiceConfig] Cannot parse the configuration tps.limit.rate for service %s, please check your configuration", srv.Interface)
 		}
 	}
 	return nil
@@ -254,6 +251,9 @@ func (svcOpts *ServiceOptions) Export() error {
 
 		// post process the URL to be exported
 		svcOpts.postProcessConfig(ivkURL)
+		if protocolConf.Codec != "" {
+			ivkURL.SetParam("codec", protocolConf.Codec)
+		}
 		extension.SnapshotSerializationPolicy(ivkURL)
 		if err := extension.PrepareCodecURL(ivkURL, "provider"); err != nil {
 			return err
@@ -404,13 +404,34 @@ func (svcOpts *ServiceOptions) getUrlMap() url.Values {
 	if svcConf.Filter == "" {
 		filters = constant.DefaultServiceFilters
 	}
-	filters = extension.MergeFilterNames(filters, svcOpts.srvOpts.extensionFilterNames)
-	if svcOpts.adaptiveService {
-		filters += fmt.Sprintf(",%s", constant.AdaptiveServiceProviderFilterKey)
+	exemplars := metrics.RPCExemplarsEnabled()
+	if exemplars {
+		// Assemble before merging extensions, which consumes suppression markers.
+		filters = commonCfg.MergeObservabilityFilters(filters, "", constant.OTELServerTraceKey, metrics, tracing)
+	} else if metrics.Enable != nil && *metrics.Enable {
+		// Before the other provider filters (after tracing, as in Dubbo Java),
+		// so limit-filter rejections are counted by provider metrics.
+		// MergeFilterNames below deduplicates an already listed metrics filter
+		// and honors -metrics suppression.
+		filters = constant.MetricsFilterKey + "," + filters
 	}
-	filters = commonCfg.MergeObservabilityFilters(filters, "", constant.OTELServerTraceKey, metrics, tracing)
+	filters = extension.MergeFilterNames(filters, svcOpts.srvOpts.extensionFilterNames)
+	if svcOpts.Provider != nil && svcOpts.Provider.AdaptiveService {
+		// Merge rather than append: a service that already lists the filter
+		// must run it once, or each call would take two limiter slots.
+		filters = extension.MergeFilterNames(filters, []string{constant.AdaptiveServiceProviderFilterKey})
+	}
+	if !exemplars && tracing.Enable != nil && *tracing.Enable {
+		// First, as in Dubbo Java, so the other provider filters run inside the
+		// server span and their logs can carry its trace.
+		filters = constant.OTELServerTraceKey + "," + filters
+	}
+	// Provider URLs are consumed directly by protocolwrapper. Normalize the
+	// suppression markers here because provider filter chains do not pass through
+	// the consumer-side MergeValue path that removes them.
+	filters = commonCfg.MergeValue(filters, "", "")
 	if svcOpts.internal {
-		filters = withoutProviderObservabilityFilters(filters)
+		filters = withoutApplicationOnlyFilters(filters)
 	}
 	urlMap.Set(constant.ServiceFilterKey, filters)
 
@@ -446,24 +467,26 @@ func (svcOpts *ServiceOptions) getUrlMap() url.Values {
 		urlMap.Set(prefix+constant.TPSLimitIntervalKey, v.TpsLimitInterval)
 		urlMap.Set(prefix+constant.TPSLimitRateKey, v.TpsLimitRate)
 
-		urlMap.Set(constant.ExecuteLimitKey, v.ExecuteLimit)
-		urlMap.Set(constant.ExecuteRejectedExecutionHandlerKey, v.ExecuteLimitRejectedHandler)
+		urlMap.Set(prefix+constant.ExecuteLimitKey, v.ExecuteLimit)
+		urlMap.Set(prefix+constant.ExecuteRejectedExecutionHandlerKey, v.ExecuteLimitRejectedHandler)
 	}
 
 	return urlMap
 }
 
-// withoutProviderObservabilityFilters removes the provider metrics and OTel
-// server trace filters, however they were configured. Framework services such
-// as the health check are not application RPCs: as in Dubbo Java, whose Triple
-// builtin services bypass the provider filter chain, the provider neither
-// counts nor traces them.
-func withoutProviderObservabilityFilters(filters string) string {
+// withoutApplicationOnlyFilters removes the provider metrics, OTel server
+// trace, TPS limit and execute limit filters, however they were configured.
+// Framework services such as the health check are not application RPCs: as in
+// Dubbo Java, whose Triple builtin services bypass the provider filter chain,
+// the provider neither counts, traces nor limits them. Limits sized for the
+// application's calls would otherwise reject health probes.
+func withoutApplicationOnlyFilters(filters string) string {
 	names := strings.Split(filters, ",")
 	kept := names[:0]
 	for _, name := range names {
 		switch strings.TrimSpace(name) {
-		case constant.MetricsFilterKey, constant.OTELServerTraceKey:
+		case constant.MetricsFilterKey, constant.OTELServerTraceKey,
+			constant.TpsLimitFilterKey, constant.ExecuteLimitFilterKey:
 		default:
 			kept = append(kept, name)
 		}

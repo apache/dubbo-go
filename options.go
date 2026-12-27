@@ -39,6 +39,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/metrics"
 	"dubbo.apache.org/dubbo-go/v3/otel/trace"
 	"dubbo.apache.org/dubbo-go/v3/protocol"
+	"dubbo.apache.org/dubbo-go/v3/qos"
 	"dubbo.apache.org/dubbo-go/v3/registry"
 	"dubbo.apache.org/dubbo-go/v3/tls"
 )
@@ -530,6 +531,23 @@ func WithMetrics(opts ...metrics.Option) InstanceOption {
 
 	return func(cfg *InstanceOptions) {
 		cfg.Metrics = metricOpts.Metrics
+	}
+}
+
+// WithQos configures the QoS server, which serves Dubbo Java's operations
+// commands such as live, ready and startup on port 22222. It is off unless
+// qos.WithEnabled is given.
+//
+// Its metrics command serves the registry the Prometheus exporter serves, in
+// Prometheus text, at GET /metrics for Dubbo Admin. It needs metrics enabled
+// with WithMetrics(metrics.WithEnabled()). Admin scrapes from another host,
+// so it also needs qos.WithAcceptForeignIPWhitelist, anonymous level
+// PROTECTED, or qos.WithAnonymousAllowCommands("metrics").
+func WithQos(opts ...qos.Option) InstanceOption {
+	return func(insOpts *InstanceOptions) {
+		for _, opt := range opts {
+			opt(insOpts.Application)
+		}
 	}
 }
 

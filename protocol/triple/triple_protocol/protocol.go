@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 )
 
 // The names of the Triple, gRPC, and gRPC-Web protocols (as exposed by
@@ -38,9 +39,11 @@ const (
 )
 
 const (
-	headerContentType = "Content-Type"
-	headerUserAgent   = "User-Agent"
-	headerTrailer     = "Trailer"
+	headerContentType   = "Content-Type"
+	headerContentLength = "Content-Length"
+	headerDate          = "Date"
+	headerUserAgent     = "User-Agent"
+	headerTrailer       = "Trailer"
 
 	discardLimit = 1024 * 1024 * 4 // 4MiB
 )
@@ -80,9 +83,11 @@ type protocolHandlerParams struct {
 	MessageCodecs               map[string]Codec
 	CompressionPools            readOnlyCompressionPools
 	CompressMinBytes            int
+	CompressAcceptedResponses   bool
 	BufferPool                  *bufferPool
 	ReadMaxBytes                int
 	SendMaxBytes                int
+	StreamSendTimeout           time.Duration
 	RequireTripleProtocolHeader bool
 	IdempotencyLevel            IdempotencyLevel
 }
@@ -129,6 +134,7 @@ type protocolClientParams struct {
 	BufferPool            *bufferPool
 	ReadMaxBytes          int
 	SendMaxBytes          int
+	StreamSendTimeout     time.Duration
 	EnableGet             bool
 	GetURLMaxBytes        int
 	GetUseFallback        bool
@@ -281,10 +287,13 @@ func discard(reader io.Reader) error {
 
 // negotiateCompression determines and validates the request compression and
 // response compression using the available compressors and protocol-specific
-// Content-Encoding and Accept-Encoding headers.
+// Content-Encoding and Accept-Encoding headers. The response uses the request's
+// compression. When the request is uncompressed and compressAccepted is set,
+// the response uses the first algorithm in accept that the handler supports.
 func negotiateCompression( //nolint:nonamedreturns
 	availableCompressors readOnlyCompressionPools,
 	sent, accept string,
+	compressAccepted bool,
 ) (requestCompression, responseCompression string, clientVisibleErr *Error) {
 	requestCompression = compressionIdentity
 	if sent != "" && sent != compressionIdentity {
@@ -311,7 +320,7 @@ func negotiateCompression( //nolint:nonamedreturns
 	responseCompression = requestCompression
 	// If we're not already planning to compress the response, check whether the
 	// client requested a compression algorithm we support.
-	if responseCompression == compressionIdentity && accept != "" {
+	if compressAccepted && responseCompression == compressionIdentity && accept != "" {
 		for _, name := range strings.FieldsFunc(accept, isCommaOrSpace) {
 			if availableCompressors.Contains(name) {
 				// We found a mutually supported compression algorithm. Unlike standard

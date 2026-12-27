@@ -49,6 +49,7 @@ func TestClassifyErrorDeclaredKinds(t *testing.T) {
 		rpcerror.KindServiceUnavailable: ErrorTypeServiceUnavailable,
 		rpcerror.KindBusiness:           ErrorTypeBusinessFailed,
 		rpcerror.KindCodec:              ErrorTypeCodec,
+		rpcerror.KindNetwork:            ErrorTypeNetworkFailure,
 	} {
 		err := fmt.Errorf("wrapped: %w", rpcerror.WithKind(cause, kind))
 		if got := classifyError(err); got != want {

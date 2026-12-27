@@ -56,6 +56,11 @@ func (invoker *broadcastClusterInvoker) Invoke(ctx context.Context, invocation p
 
 	var res result.Result
 	for _, ivk := range invokers {
+		if ctx != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return &result.RPCResult{Err: ctxErr}
+			}
+		}
 		res = ivk.Invoke(ctx, invocation)
 		if res.Error() != nil {
 			logger.CtxWarnf(ctx, "[Cluster][Broadcast] invoke failed, err=%v invoker=%v", res.Error(), ivk)

@@ -815,7 +815,11 @@ func (c *URL) GetRawParam(key string) string {
 
 // GetParamBool judge whether @key exists or not
 func (c *URL) GetParamBool(key string, d bool) bool {
-	r, err := strconv.ParseBool(c.GetParam(key, ""))
+	v := c.GetParam(key, "")
+	if v == "" {
+		return d
+	}
+	r, err := strconv.ParseBool(v)
 	if err != nil {
 		return d
 	}
@@ -824,7 +828,11 @@ func (c *URL) GetParamBool(key string, d bool) bool {
 
 // GetParamInt gets int64 value by @key
 func (c *URL) GetParamInt(key string, d int64) int64 {
-	r, err := strconv.ParseInt(c.GetParam(key, ""), 10, 64)
+	v := c.GetParam(key, "")
+	if v == "" {
+		return d
+	}
+	r, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
 		return d
 	}
@@ -833,7 +841,11 @@ func (c *URL) GetParamInt(key string, d int64) int64 {
 
 // GetParamInt32 gets int32 value by @key
 func (c *URL) GetParamInt32(key string, d int32) int32 {
-	r, err := strconv.ParseInt(c.GetParam(key, ""), 10, 32)
+	v := c.GetParam(key, "")
+	if v == "" {
+		return d
+	}
+	r, err := strconv.ParseInt(v, 10, 32)
 	if err != nil {
 		return d
 	}
@@ -842,7 +854,11 @@ func (c *URL) GetParamInt32(key string, d int32) int32 {
 
 // GetParamByIntValue gets int value by @key
 func (c *URL) GetParamByIntValue(key string, d int) int {
-	r, err := strconv.ParseInt(c.GetParam(key, ""), 10, 0)
+	v := c.GetParam(key, "")
+	if v == "" {
+		return d
+	}
+	r, err := strconv.ParseInt(v, 10, 0)
 	if err != nil {
 		return d
 	}
@@ -851,7 +867,11 @@ func (c *URL) GetParamByIntValue(key string, d int) int {
 
 // GetMethodParamInt gets int method param
 func (c *URL) GetMethodParamInt(method string, key string, d int64) int64 {
-	r, err := strconv.ParseInt(c.GetParam("methods."+method+"."+key, ""), 10, 64)
+	v := c.GetParam("methods."+method+"."+key, "")
+	if v == "" {
+		return d
+	}
+	r, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
 		return d
 	}
@@ -860,7 +880,11 @@ func (c *URL) GetMethodParamInt(method string, key string, d int64) int64 {
 
 // GetMethodParamIntValue gets int method param
 func (c *URL) GetMethodParamIntValue(method string, key string, d int) int {
-	r, err := strconv.ParseInt(c.GetParam("methods."+method+"."+key, ""), 10, 0)
+	v := c.GetParam("methods."+method+"."+key, "")
+	if v == "" {
+		return d
+	}
+	r, err := strconv.ParseInt(v, 10, 0)
 	if err != nil {
 		return d
 	}

@@ -30,18 +30,17 @@ package triple_protocol
 //     size. Only the write strategy differs.
 //     * BenchmarkStreamWritePerMessage (BEFORE): one os.Pipe.Write per message,
 //       mirroring the duplexHTTPCall behavior before write buffering.
-//     * BenchmarkStreamWriteBuffered (AFTER): newStreamBufferWriter coalesces
-//       messages into the 32 KiB buffer and flushes the batch, mirroring the
-//       CloseRequest-time flush that finishes the tail.
+//     * BenchmarkStreamWriteBuffered (AFTER): messages go into a bufferedPipe
+//       and a reader goroutine, standing in for the HTTP transport, writes
+//       whatever has accumulated in one write per read.
 //   - Metrics: ns/op, B/op, allocs/op via -benchmem (L1); write(2)/writev(2)
 //     syscall counts via strace -c (L2).
 //
 // Interpretation: buffering does NOT reduce allocations (it may even keep a
 // resident 32 KiB buffer). It reduces per-message syscalls and cross-goroutine
-// handshakes, so its win shows up as ns/op throughput, not as allocs. Every
-// rung stays well below the 32 KiB threshold, so a flush always covers
-// floor(32 KiB / size) messages: 256 messages at 128 B down to 8 at 4 KiB,
-// i.e. a 256x down to 8x drop in write(2) syscalls is the expected L2 signal.
+// handshakes, so its win shows up as ns/op throughput, not as allocs. A batch
+// holds whatever the sender wrote while the reader was busy with the previous
+// write, up to floor(32 KiB / size) messages: 256 at 128 B down to 8 at 4 KiB.
 
 import (
 	"io"
@@ -84,9 +83,10 @@ func BenchmarkStreamWritePerMessage(b *testing.B) {
 	}
 }
 
-// BenchmarkStreamWriteBuffered measures the AFTER strategy: newStreamBufferWriter
-// accumulates messages of the current payload size and flushes each full
-// 32 KiB batch in one write (the tail goes out on Flush).
+// BenchmarkStreamWriteBuffered measures the AFTER strategy: messages of the
+// current payload size go into a bufferedPipe, and a reader goroutine standing
+// in for the HTTP transport copies whatever has accumulated to the fd in one
+// write per read.
 func BenchmarkStreamWriteBuffered(b *testing.B) {
 	for _, size := range benchMsgSizes {
 		b.Run(strconv.Itoa(size), func(b *testing.B) {
@@ -96,19 +96,23 @@ func BenchmarkStreamWriteBuffered(b *testing.B) {
 			}
 			go func() { _, _ = io.Copy(io.Discard, r) }() //nolint:errcheck
 
-			buf := newStreamBufferWriter(w)
+			pr, pw := newBufferedPipe()
+			copied := make(chan struct{})
+			go func() {
+				_, _ = io.Copy(w, pr)
+				close(copied)
+			}()
 			msg := make([]byte, size)
 			b.ReportAllocs()
 			b.SetBytes(int64(size))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := buf.Write(msg); err != nil {
+				if _, err := pw.Write(msg); err != nil {
 					b.Fatal(err)
 				}
 			}
-			if err := buf.Flush(); err != nil {
-				b.Fatal(err)
-			}
+			_ = pw.Close()
+			<-copied
 			_ = r.Close()
 			_ = w.Close()
 		})

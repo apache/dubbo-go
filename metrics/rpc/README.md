@@ -122,7 +122,7 @@ Every RPC series carries exactly these labels, on both sides:
 | `hostname` | Local host name | 1 per process |
 | `ip` | Local IP | 1 per process |
 | `interface` | Service interface, e.g. `org.apache.dubbo.UserService` | Bounded by code |
-| `method` | RPC method name | Bounded by code |
+| `method` | RPC method name; on the provider, the method a generic call invokes when the service exports it and `$invoke` otherwise, and `unknown` when the service does not export a requested method; `$echo` keeps its name | Bounded by code |
 | `group` | Service group, empty when unset | Bounded by config |
 | `version` | Service version, empty when unset | Bounded by config |
 | `protocol` | RPC protocol from the service URL: `dubbo`, `tri`, ... | Bounded by config |
@@ -141,9 +141,13 @@ Deliberately **not** labels:
 The series count of one RPC metric is roughly
 `instances x interfaces x methods x groups x versions x protocols`.
 `interface`, `method` and `protocol` are bounded by your code and
-configuration. The real cardinality risks are (a) generic invocations whose
-method names come from untrusted input and (b) dynamically generated groups or
-versions. Avoid both, or drop those labels with Prometheus `metric_relabel_configs`.
+configuration. The real cardinality risks are (a) generic invocations on the
+consumer, whose method names come from untrusted input, and (b) dynamically
+generated groups or versions. Avoid both, or drop those labels with Prometheus
+`metric_relabel_configs`. On the provider, a request naming a method the
+service does not export is labeled `$invoke` (generic) or `unknown` (any other
+call), so a caller cannot grow the series count with arbitrary method names.
+The `$echo` health check is a fixed exception and keeps its name.
 Series are created lazily: success-only traffic never creates failure series.
 
 ### Failure taxonomy (#3337)
@@ -154,12 +158,12 @@ Provider and consumer share one taxonomy. It mirrors Java Dubbo's
 | Category | Metric suffix | Java code | Sources in dubbo-go |
 | --- | --- | --- | --- |
 | timeout | `requests_timeout_total` | `TIMEOUT_EXCEPTION`, `TIMEOUT_TERMINATE` | Triple `DeadlineExceeded`; expired `context` deadline; Getty client read timeout; Dubbo `CLIENT_TIMEOUT`/`SERVER_TIMEOUT` status |
-| limit | `requests_limit_total` | `LIMIT_EXCEEDED_EXCEPTION` | Triple `ResourceExhausted`; Sentinel default fallback (consumer side, see known limits) |
+| limit | `requests_limit_total` | `LIMIT_EXCEEDED_EXCEPTION` | Triple `ResourceExhausted`; provider `tps` and `execute` rejections; Sentinel default fallback (provider and consumer) |
 | service_unavailable | `requests_failed_service_unavailable_total` | `FORBIDDEN_EXCEPTION`, `NO_INVOKER_AVAILABLE_AFTER_FILTER`, `METHOD_NOT_FOUND` | Triple `Unavailable`/`PermissionDenied`; destroyed invoker; closed remoting client; provider service or method not found; Dubbo `SERVICE_NOT_FOUND` status |
 | business | `requests_business_failed_total` | `BIZ_EXCEPTION` | Triple `BizError`; error returned by the provider service implementation; Dubbo exception payload with status `OK` |
-| network | `requests_failed_network_total` | `NETWORK_EXCEPTION` | Confirmed transport failure (`net.OpError` at Getty write / Triple HTTP Do); no Getty session; closed Getty client |
+| network | `requests_failed_network_total` | `NETWORK_EXCEPTION` | Confirmed transport failure (`net.OpError` at Getty write / Triple HTTP Do); no Getty session; closed Getty client; Dubbo `SERVICE_ERROR`/`SERVER_THREADPOOL_EXHAUSTED_ERROR` status |
 | codec | `requests_failed_codec_total` | `SERIALIZATION_EXCEPTION` | Local serializer failure; Dubbo `SERIALIZATION_ERROR`/`BAD_REQUEST`/`BAD_RESPONSE` status |
-| unknown | `requests_unknown_failed_total` | `UNKNOWN_EXCEPTION` | Everything else, e.g. a provider panic, Dubbo `SERVICE_ERROR`/`SERVER_ERROR`/`CLIENT_ERROR`, a canceled context |
+| unknown | `requests_unknown_failed_total` | `UNKNOWN_EXCEPTION` | Everything else, e.g. a provider panic, Dubbo `SERVER_ERROR`/`CLIENT_ERROR`, a canceled context |
 
 Producers declare categories in one of two ways. Neither changes the error
 message or breaks `errors.Is`/`errors.As`:
@@ -184,12 +188,25 @@ Known limits:
   payload. The wire cannot tell them apart from application exceptions, so the
   consumer counts them as business. The provider counts them precisely.
 - A failure is only visible to metrics if the metrics filter wraps the filter
-  that produced it. The framework places the metrics filter with the default
-  filters: on the consumer, configured reference filters such as
-  `sentinel-consumer` run inside it, so their rejections count as limit. On the
-  provider, a configured `service.filter` such as `sentinel-provider` runs
-  outside it, so the provider does not count those rejections, and a Dubbo
-  consumer sees them as business (status `OK` plus an exception payload).
+  that produced it.
+  - Provider: `metrics` runs before every other filter, after
+    `otelServerTrace`, so rejections by `tps`, `execute`, `sentinel-provider`
+    and the adaptive service filter are counted. `tps` and `execute`
+    rejections count as limit; adaptive service rejections count as unknown.
+  - Consumer: configured reference filters such as `sentinel-consumer` run
+    inside `metrics` unless they are placed before `default`.
+- A custom rejected handler for `tps` or `execute` still counts as limit when
+  it returns a plain error. An error that carries its own classification, such
+  as a Triple `ResourceExhausted` status or an `rpcerror` kind, keeps it.
+- Consumers see a provider's `tps` or `execute` rejection differently by
+  protocol. A Triple consumer sees both as service_unavailable
+  (`UNAVAILABLE`). A Dubbo protocol consumer sees an `execute` rejection as
+  network (status `SERVICE_ERROR`, as Java's `ExecuteLimitFilter` throws it)
+  and a `tps` rejection as business (status `OK` plus an exception payload, as
+  Java's `TpsLimitFilter` returns it).
+- A Dubbo protocol consumer counts `BAD_REQUEST`/`BAD_RESPONSE` as codec,
+  `SERVICE_NOT_FOUND` as service_unavailable and `SERVER_ERROR`/`CLIENT_ERROR`
+  as unknown. Java counts all of them as network.
 - Failures raised by the cluster before a provider invoker is selected, such
   as "no provider available", happen outside the per-invoker filter chain, so
   consumer metrics do not count them. Java counts them as service_unavailable.
@@ -264,8 +281,16 @@ sum by (interface) (rate(dubbo_provider_requests_business_failed_total[5m]))
   - Missing Getty sessions and closed Getty clients go to network.
   - Dubbo `SERIALIZATION_ERROR`/`BAD_REQUEST`/`BAD_RESPONSE` go to codec.
   - Sentinel default-fallback rejections counted by the consumer go to limit.
+  - Dubbo `SERVICE_ERROR`/`SERVER_THREADPOOL_EXHAUSTED_ERROR` responses go to
+    network, as Java's `MetricsSupport` counts them.
 
   `requests_failed_total` is unchanged.
+- **New `method` label value.** A Dubbo provider call to a method the service
+  does not export is now labeled `method="unknown"` instead of the requested
+  name. It still counts as service_unavailable. Dashboards that selected such
+  calls by the requested method name should use `unknown`; label values are now
+  bounded by the exported methods. The `$echo` health check keeps
+  `method="$echo"`.
 - **No renames.** No metric is renamed or removed. A few names still differ
   from the [Dubbo standard metrics](https://cn.dubbo.apache.org/zh-cn/overview/reference/metrics/standard_metrics/),
   and dubbo-go keeps its own names for compatibility:
@@ -316,6 +341,23 @@ ends the same way.
 
 A provider's streaming handler runs inside the filter chain until the stream
 ends, so the provider already records the whole stream.
+
+When a streaming call ends, its client span and the provider's server span
+also record how many messages the stream carried and how soon the first
+response came, as span attributes:
+
+| Attribute | Meaning |
+| --- | --- |
+| `dubbo.stream.request_messages` | messages sent from the consumer to the provider |
+| `dubbo.stream.response_messages` | messages sent from the provider to the consumer |
+| `dubbo.stream.time_to_first_response` | seconds from the start of the span to the first response message; absent if there was none |
+
+These are attributes rather than per-message span events: the OpenTelemetry
+semantic conventions deprecated the RPC `message` event in v1.40.0, and span
+events are bounded by the SDK event limit (128 by default), which drops the
+earliest events of a long stream. The provider sends the response of a client
+streaming call after its method returns, so its server span counts no
+response. Unary calls carry none of these attributes.
 
 ## Verification
 

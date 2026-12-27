@@ -392,11 +392,13 @@ func newRetryTimerTask(loadbalance loadbalance.LoadBalance, invocation protocolb
 		clusterInvoker: cInvoker,
 	}
 
+	task.maxRetries = cInvoker.maxRetries
+	// The client API sends an empty retries attachment when no call option is set,
+	// so only a valid value may override the configured retries.
 	if retries, ok := invocation.GetAttachment(constant.RetriesKey); ok {
-		rInt, _ := strconv.Atoi(retries)
-		task.maxRetries = int64(rInt)
-	} else {
-		task.maxRetries = cInvoker.maxRetries
+		if rInt, err := strconv.Atoi(retries); err == nil && rInt >= 0 {
+			task.maxRetries = int64(rInt)
+		}
 	}
 
 	return task

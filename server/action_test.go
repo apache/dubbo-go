@@ -18,6 +18,8 @@
 package server
 
 import (
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -30,6 +32,8 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	_ "dubbo.apache.org/dubbo-go/v3/filter/metrics"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 )
@@ -117,7 +121,8 @@ func TestCheckInvalidTpsLimitRate(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// Test check with negative TpsLimitRate
+// TestCheckNegativeTpsLimitRate verifies that a negative rate passes the check:
+// as in Dubbo Java, a rate of 0 or below leaves the service unlimited.
 func TestCheckNegativeTpsLimitRate(t *testing.T) {
 	svcOpts := &ServiceOptions{
 		Service: &global.ServiceConfig{
@@ -127,7 +132,7 @@ func TestCheckNegativeTpsLimitRate(t *testing.T) {
 	}
 
 	err := svcOpts.check()
-	assert.Error(t, err)
+	assert.NoError(t, err)
 }
 
 // Test check with valid TpsLimitInterval
@@ -333,6 +338,112 @@ func TestGetUrlMapBasic(t *testing.T) {
 	assert.Equal(t, constant.JSONSerialization, urlMap.Get(constant.SerializationKey))
 }
 
+func TestGetUrlMapWithAdaptiveService(t *testing.T) {
+	newSvcOpts := func(adaptive bool) *ServiceOptions {
+		return &ServiceOptions{
+			Service:     &global.ServiceConfig{Interface: "com.example.Service", Params: map[string]string{}},
+			Provider:    &global.ProviderConfig{AdaptiveService: adaptive},
+			Application: &global.ApplicationConfig{},
+			srvOpts: &ServerOptions{
+				Metrics: &global.MetricsConfig{},
+				Otel:    &global.OtelConfig{TracingConfig: &global.OtelTraceConfig{}},
+			},
+		}
+	}
+
+	filters := strings.Split(newSvcOpts(true).getUrlMap().Get(constant.ServiceFilterKey), ",")
+	assert.Contains(t, filters, constant.AdaptiveServiceProviderFilterKey)
+
+	filters = strings.Split(newSvcOpts(false).getUrlMap().Get(constant.ServiceFilterKey), ",")
+	assert.NotContains(t, filters, constant.AdaptiveServiceProviderFilterKey)
+
+	// A service that already lists the filter keeps a single instance.
+	svcOpts := newSvcOpts(true)
+	svcOpts.Service.Filter = constant.AdaptiveServiceProviderFilterKey + ",echo"
+	assert.Equal(t, constant.AdaptiveServiceProviderFilterKey+",echo",
+		svcOpts.getUrlMap().Get(constant.ServiceFilterKey))
+}
+
+func TestGetUrlMapWithMetricsFilterOrder(t *testing.T) {
+	newSvcOpts := func(metricsEnable, tracingEnable bool, serviceFilter string) *ServiceOptions {
+		return &ServiceOptions{
+			Service: &global.ServiceConfig{
+				Interface: "com.example.Service",
+				Filter:    serviceFilter,
+				Params:    map[string]string{},
+			},
+			Provider:    &global.ProviderConfig{},
+			Application: &global.ApplicationConfig{},
+			srvOpts: &ServerOptions{
+				Metrics: &global.MetricsConfig{Enable: &metricsEnable},
+				Otel: &global.OtelConfig{
+					TracingConfig: &global.OtelTraceConfig{Enable: &tracingEnable},
+				},
+			},
+		}
+	}
+
+	t.Run("default filters with tracing off", func(t *testing.T) {
+		filters := strings.Split(newSvcOpts(true, false, "").getUrlMap().Get(constant.ServiceFilterKey), ",")
+		metricsIdx := slices.Index(filters, constant.MetricsFilterKey)
+		tpsIdx := slices.Index(filters, constant.TpsLimitFilterKey)
+		execIdx := slices.Index(filters, constant.ExecuteLimitFilterKey)
+		assert.Equal(t, 0, metricsIdx)
+		assert.Less(t, metricsIdx, tpsIdx)
+		assert.Less(t, metricsIdx, execIdx)
+		assert.NotContains(t, filters, constant.OTELServerTraceKey)
+	})
+
+	t.Run("default filters with tracing on", func(t *testing.T) {
+		filters := strings.Split(newSvcOpts(true, true, "").getUrlMap().Get(constant.ServiceFilterKey), ",")
+		traceIdx := slices.Index(filters, constant.OTELServerTraceKey)
+		metricsIdx := slices.Index(filters, constant.MetricsFilterKey)
+		tpsIdx := slices.Index(filters, constant.TpsLimitFilterKey)
+		execIdx := slices.Index(filters, constant.ExecuteLimitFilterKey)
+		assert.Equal(t, 0, traceIdx)
+		assert.Equal(t, 1, metricsIdx)
+		assert.Less(t, metricsIdx, tpsIdx)
+		assert.Less(t, metricsIdx, execIdx)
+	})
+
+	t.Run("service filter with -metrics removes metrics", func(t *testing.T) {
+		require.True(t, extension.HasFilter(constant.MetricsFilterKey))
+		for _, tc := range []struct {
+			name          string
+			tracingEnable bool
+			serviceFilter string
+		}{
+			{name: "with other filter", tracingEnable: false, serviceFilter: "echo,-" + constant.MetricsFilterKey},
+			{name: "only -metrics", tracingEnable: false, serviceFilter: "-" + constant.MetricsFilterKey},
+			{name: "with tracing on", tracingEnable: true, serviceFilter: "echo,-" + constant.MetricsFilterKey},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := newSvcOpts(true, tc.tracingEnable, tc.serviceFilter).getUrlMap().Get(constant.ServiceFilterKey)
+				filters := strings.Split(raw, ",")
+				assert.NotContains(t, filters, constant.MetricsFilterKey)
+				assert.NotContains(t, filters, "-"+constant.MetricsFilterKey)
+			})
+		}
+	})
+
+	t.Run("service filter already listing metrics keeps it once", func(t *testing.T) {
+		for _, serviceFilter := range []string{
+			"echo," + constant.MetricsFilterKey + "," + constant.TpsLimitFilterKey,
+			constant.MetricsFilterKey + ",echo," + constant.TpsLimitFilterKey,
+		} {
+			filters := strings.Split(newSvcOpts(true, false, serviceFilter).getUrlMap().Get(constant.ServiceFilterKey), ",")
+			count := 0
+			for _, f := range filters {
+				if f == constant.MetricsFilterKey {
+					count++
+				}
+			}
+			assert.Equal(t, 1, count, "filters=%v", filters)
+			assert.Equal(t, 0, slices.Index(filters, constant.MetricsFilterKey), "filters=%v", filters)
+		}
+	})
+}
+
 // Test getUrlMap with custom params
 func TestGetUrlMapWithParams(t *testing.T) {
 	svcOpts := &ServiceOptions{
@@ -432,6 +543,39 @@ func TestGetUrlMapWithMethods(t *testing.T) {
 	assert.Equal(t, "random", urlMap.Get("methods.testMethod."+constant.LoadbalanceKey))
 	assert.Equal(t, "5", urlMap.Get("methods.testMethod."+constant.RetriesKey))
 	assert.Equal(t, "200", urlMap.Get("methods.testMethod."+constant.WeightKey))
+}
+
+// TestGetUrlMapMethodLimits verifies that a method's execute limit and its
+// rejected handler go to that method's keys, where the execute filter reads
+// them, and that method entries leave the service-level limit in place.
+func TestGetUrlMapMethodLimits(t *testing.T) {
+	svcOpts := &ServiceOptions{
+		Service: &global.ServiceConfig{
+			Interface:                   "com.example.Service",
+			Params:                      map[string]string{},
+			ExecuteLimit:                "200",
+			ExecuteLimitRejectedHandler: "service-handler",
+			Methods: []*global.MethodConfig{
+				{Name: "limited", ExecuteLimit: "20", ExecuteLimitRejectedHandler: "method-handler"},
+				{Name: "retried", Retries: "2"},
+			},
+		},
+		Provider:    &global.ProviderConfig{},
+		Application: &global.ApplicationConfig{Name: "test-app"},
+		srvOpts: &ServerOptions{
+			Metrics: &global.MetricsConfig{},
+			Otel: &global.OtelConfig{
+				TracingConfig: &global.OtelTraceConfig{},
+			},
+		},
+	}
+
+	urlMap := svcOpts.getUrlMap()
+	assert.Equal(t, "200", urlMap.Get(constant.ExecuteLimitKey))
+	assert.Equal(t, "service-handler", urlMap.Get(constant.ExecuteRejectedExecutionHandlerKey))
+	assert.Equal(t, "20", urlMap.Get("methods.limited."+constant.ExecuteLimitKey))
+	assert.Equal(t, "method-handler", urlMap.Get("methods.limited."+constant.ExecuteRejectedExecutionHandlerKey))
+	assert.Empty(t, urlMap.Get("methods.retried."+constant.ExecuteLimitKey))
 }
 
 // Test loadProtocol with matching IDs

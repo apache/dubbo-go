@@ -33,6 +33,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/filter"
 	"dubbo.apache.org/dubbo-go/v3/internal/rpcexemplar"
 	dubboLogger "dubbo.apache.org/dubbo-go/v3/logger"
@@ -122,6 +123,7 @@ func (f *genericFilter) Invoke(ctx context.Context, invoker base.Invoker, inv ba
 			newIvc.SetAttribute(constant.CallTypeKey, constant.CallUnary)
 		}
 
+		rpcerror.RebindObservation(ctx, inv, newIvc)
 		ctx = base.TransferRetryAttempt(ctx, inv, newIvc)
 		if f.captureExemplars {
 			ctx = rpcexemplar.Rebind(ctx, inv, newIvc)
@@ -153,6 +155,7 @@ func (f *genericFilter) Invoke(ctx context.Context, invoker base.Invoker, inv ba
 			newIvc.SetAttribute(constant.CallTypeKey, constant.CallUnary)
 		}
 
+		rpcerror.RebindObservation(ctx, inv, newIvc)
 		ctx = base.TransferRetryAttempt(ctx, inv, newIvc)
 		if f.captureExemplars {
 			ctx = rpcexemplar.Rebind(ctx, inv, newIvc)

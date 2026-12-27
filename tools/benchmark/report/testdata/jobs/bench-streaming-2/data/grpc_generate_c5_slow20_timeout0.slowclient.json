@@ -1,0 +1,12 @@
+{
+  "addr": "127.0.0.1:50051",
+  "streams": 20,
+  "conns": 1,
+  "hold": "3s",
+  "window": 65536,
+  "opened": 64,
+  "reset_by_server": 0,
+  "held_to_end": 44,
+  "stalled": 0,
+  "open_failures": 0
+}

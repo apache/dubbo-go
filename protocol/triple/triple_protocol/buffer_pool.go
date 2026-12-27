@@ -19,6 +19,7 @@ package triple_protocol
 
 import (
 	"bytes"
+	"fmt"
 	"sync"
 )
 
@@ -61,25 +62,44 @@ func (b *bufferPool) Put(buffer *bytes.Buffer) {
 }
 
 // marshalToPool serializes message with appender into a *bytes.Buffer drawn
-// from pool and returns it. If the pooled array is too small and the appender
-// grows the slice, the larger array is swapped in so it can be recycled once
-// the caller returns the buffer. On failure the buffer is put back and a
-// CodeInternal error is returned.
-func marshalToPool(pool *bufferPool, appender marshalAppender, message any) (*bytes.Buffer, *Error) {
+// from pool and returns it. The message starts after headroom bytes, which
+// the caller fills in later, such as with an envelope prefix. If the pooled
+// array is too small and the appender grows the slice, the larger array is
+// swapped in so it can be recycled once the caller returns the buffer. On
+// failure the buffer is put back and a CodeInternal error is returned. An
+// appender that visibly drops the headroom it was given also fails; see
+// keptHeadroom for the limits of that check.
+func marshalToPool(pool *bufferPool, appender marshalAppender, message any, headroom int) (*bytes.Buffer, *Error) {
 	buffer := pool.Get()
-	raw, err := appender.MarshalAppend(buffer.Bytes(), message)
+	buffer.Grow(headroom)
+	dst := buffer.AvailableBuffer()[:headroom]
+	clear(dst)
+	raw, err := appender.MarshalAppend(dst, message)
+	if err == nil && !keptHeadroom(raw, headroom) {
+		err = fmt.Errorf("%T.MarshalAppend did not keep the %d bytes already in the destination", appender, headroom)
+	}
 	if err != nil {
 		pool.Put(buffer)
 		return nil, errorf(CodeInternal, "marshal message: %w", rpcerror.Mark(err, rpcerror.Codec))
 	}
-	if cap(raw) > buffer.Cap() {
-		// MarshalAppend grew the slice: swap the larger array in so it can be
-		// recycled next time.
-		*buffer = *bytes.NewBuffer(raw)
-	} else {
-		// No reallocation occurred; adopt the bytes the appender already wrote
-		// into the pooled array.
-		buffer.Write(raw)
-	}
+	// Adopt the bytes the appender wrote, in the pooled array or in the larger
+	// one it grew into.
+	*buffer = *bytes.NewBuffer(raw)
 	return buffer, nil
+}
+
+// keptHeadroom reports whether raw still starts with the headroom zero bytes
+// that marshalToPool passed to the appender. It is a best-effort check of the
+// MarshalAppend contract: an appender that ignores dst and returns bytes that
+// happen to start with as many zeros passes it.
+func keptHeadroom(raw []byte, headroom int) bool {
+	if len(raw) < headroom {
+		return false
+	}
+	for _, b := range raw[:headroom] {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
 }

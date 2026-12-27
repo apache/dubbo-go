@@ -81,8 +81,8 @@ func TestEnvelopeWritePathProbe(t *testing.T) {
 	const payloadSize = 128
 	msg := newMarshalPerfMessage(payloadSize)
 
-	// A) gRPC wire framing: the 5-byte prefix and the payload are two
-	// independent Write calls on the envelope writer.
+	// A) gRPC wire framing: the 5-byte prefix and the payload go out in a
+	// single Write call on the envelope writer.
 	grpcOut := &writeCounter{}
 	grpcEnv := &envelopeWriter{
 		writer:     grpcOut,
@@ -105,8 +105,8 @@ func TestEnvelopeWritePathProbe(t *testing.T) {
 		t.Fatalf("Triple wire marshal: %v", err)
 	}
 
-	// C) Default unary client fast path: the very same two envelope writes land
-	// in one pooled buffer, and the transport is handed a single body with a
+	// C) Default unary client fast path: the envelope write lands in one
+	// pooled buffer, and the transport is handed a single body with a
 	// Content-Length covering prefix + payload.
 	client := &probeHTTPClient{}
 	call := newUnaryFastPathCall(
@@ -136,15 +136,15 @@ func TestEnvelopeWritePathProbe(t *testing.T) {
 	t.Logf("C) fast path  : envelope writes=%v -> transport saw bodyLen=%d, contentLength=%d",
 		fastOut.sizes, client.bodyLen, client.contentLength)
 
-	if len(grpcOut.sizes) != 2 || grpcOut.sizes[0] != 5 {
-		t.Fatalf("expected gRPC wire to emit prefix(5)+body as 2 writes, got %v", grpcOut.sizes)
+	if len(grpcOut.sizes) != 1 || grpcOut.sizes[0] <= 5 {
+		t.Fatalf("expected gRPC wire to emit prefix(5)+body as 1 write, got %v", grpcOut.sizes)
 	}
 	if len(tripleOut.sizes) != 1 {
 		t.Fatalf("expected Triple wire to emit a single write, got %v", tripleOut.sizes)
 	}
-	want := int64(grpcOut.sizes[0] + grpcOut.sizes[1])
-	if client.contentLength != want || int64(client.bodyLen) != want {
-		t.Fatalf("expected fast path to absorb the split into one %d-byte body, got bodyLen=%d contentLength=%d",
+	want := int64(grpcOut.sizes[0])
+	if len(fastOut.sizes) != 1 || client.contentLength != want || int64(client.bodyLen) != want {
+		t.Fatalf("expected fast path to send one %d-byte body, got bodyLen=%d contentLength=%d",
 			want, client.bodyLen, client.contentLength)
 	}
 }

@@ -1,0 +1,15 @@
+{
+  "addr": "127.0.0.1:20000",
+  "streams": 20,
+  "conns": 1,
+  "hold": "3s",
+  "window": 65536,
+  "opened": 87,
+  "reset_by_server": 54,
+  "held_to_end": 13,
+  "stalled": 0,
+  "open_failures": 0,
+  "reset_codes": {
+    "Internal": 54
+  }
+}

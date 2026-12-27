@@ -19,6 +19,7 @@ package probe
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
@@ -33,8 +34,11 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/global"
+	"dubbo.apache.org/dubbo-go/v3/internal/probestart"
 )
 
+// Config is the resolved metrics.probe configuration. A server serves it
+// through the QoS server.
 type Config struct {
 	Enabled          bool
 	Port             string
@@ -44,31 +48,78 @@ type Config struct {
 	UseInternalState bool
 }
 
-var (
-	startOnce sync.Once
-)
+var internalStateOnce sync.Once
 
+// UseInternalState registers the readiness and startup checks backed by the
+// internal state flags, which the server sets once its services are exported
+// and clears when graceful shutdown starts. Both start unset, so the checks
+// fail until the server is up. Later calls do nothing, so a second caller does
+// not clear state the server has already set.
+func UseInternalState() {
+	internalStateOnce.Do(func() {
+		EnableInternalState(true)
+		SetReady(false)
+		SetStartupComplete(false)
+		RegisterReadiness("internal", func(ctx context.Context) error {
+			if internalReady() {
+				return nil
+			}
+			return errNotReady
+		})
+		RegisterStartup("internal", func(ctx context.Context) error {
+			if internalStartup() {
+				return nil
+			}
+			return errNotStarted
+		})
+	})
+}
+
+// Handlers returns the probe handlers keyed by their configured paths, for a
+// server that serves them in place of the probe server. It returns an error
+// when two probes are configured on the same path, a configuration the probe
+// server could not serve either.
+func Handlers(cfg *Config) (map[string]http.HandlerFunc, error) {
+	handlers := make(map[string]http.HandlerFunc, 3)
+	owners := make(map[string]string, 3)
+	probes := []struct {
+		key, path string
+		handler   http.HandlerFunc
+	}{
+		{"liveness-path", cfg.LivenessPath, livenessHandler},
+		{"readiness-path", cfg.ReadinessPath, readinessHandler},
+		{"startup-path", cfg.StartupPath, startupHandler},
+	}
+	for _, p := range probes {
+		if p.path == "" {
+			continue
+		}
+		if owner, dup := owners[p.path]; dup {
+			return nil, fmt.Errorf("metrics.probe.%s and metrics.probe.%s are both %s; each probe needs a path of its own",
+				owner, p.key, p.path)
+		}
+		owners[p.path] = p.key
+		handlers[p.path] = p.handler
+	}
+	return handlers, nil
+}
+
+// Init starts a standalone probe server for cfg. It shares one start per
+// process with the metrics.probe paths a server serves: whichever comes
+// first decides the port, the paths and use-internal-state, and a later one
+// does nothing. It logs the deprecation of metrics.probe once per process.
+//
+// Deprecated: a server serves metrics.probe through the QoS server. Init
+// starts a listener of its own and is kept for callers that start it
+// themselves; it will be removed in the next major version.
 func Init(cfg *Config) {
 	if cfg == nil || !cfg.Enabled {
 		return
 	}
-	startOnce.Do(func() {
+	probestart.WarnDeprecated()
+	probestart.Do(func() {
 		if cfg.UseInternalState {
-			EnableInternalState(true)
-			SetReady(false)
-			SetStartupComplete(false)
-			RegisterReadiness("internal", func(ctx context.Context) error {
-				if internalReady() {
-					return nil
-				}
-				return errNotReady
-			})
-			RegisterStartup("internal", func(ctx context.Context) error {
-				if internalStartup() {
-					return nil
-				}
-				return errNotStarted
-			})
+			UseInternalState()
 		}
 
 		mux := http.NewServeMux()
@@ -111,13 +162,14 @@ func BuildProbeConfig(probeCfg *global.ProbeConfig) *Config {
 		return nil
 	}
 
-	useInternal := probeCfg.UseInternalState == nil || *probeCfg.UseInternalState
+	useInternal := UsesInternalState(probeCfg)
 	port := probeCfg.Port
 
 	if port == "" {
 		port = constant.ProbeDefaultPort
 	} else if p, err := strconv.Atoi(port); p < 1 || p > 65535 || err != nil {
-		logger.Errorf("[Metrics][Probe] unsupported probe server port, set to default %s", constant.ProbeDefaultPort)
+		logger.Errorf("[Metrics][Probe] unsupported probe server port %q, set to default %s", port, constant.ProbeDefaultPort)
+		port = constant.ProbeDefaultPort
 	}
 
 	livenessPath := probeCfg.LivenessPath
@@ -141,4 +193,12 @@ func BuildProbeConfig(probeCfg *global.ProbeConfig) *Config {
 		StartupPath:      startupPath,
 		UseInternalState: useInternal,
 	}
+}
+
+// UsesInternalState reports whether probeCfg lets readiness and startup
+// report the server's state, on the probe paths and in the QoS commands ready
+// and startup. It does unless use-internal-state is set to false, also when
+// probeCfg is nil or metrics.probe is disabled.
+func UsesInternalState(probeCfg *global.ProbeConfig) bool {
+	return probeCfg == nil || probeCfg.UseInternalState == nil || *probeCfg.UseInternalState
 }

@@ -184,6 +184,10 @@ func (b *unaryRequestBody) Read(p []byte) (int, error) {
 	return b.buf.Read(p)
 }
 
+// ClosesResponse tells the transport metrics that the call always closes its
+// response body; see transportstat.ResponseCloser.
+func (b *unaryRequestBody) ClosesResponse() {}
+
 func (b *unaryRequestBody) Close() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()

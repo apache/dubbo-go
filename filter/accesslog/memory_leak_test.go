@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync"
@@ -117,7 +118,7 @@ func findProcessLogsGoroutineID(stack []byte) (int64, bool) {
 func TestAccessLogFilterFileHandleManagement(t *testing.T) {
 	resetGlobalState()
 
-	tempFile := "/tmp/test_access_log.log"
+	tempFile := filepath.Join(t.TempDir(), "test_access_log.log")
 	defer os.Remove(tempFile)
 
 	// Create filter

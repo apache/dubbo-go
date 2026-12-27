@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -47,6 +48,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	_ "dubbo.apache.org/dubbo-go/v3/filter/generic"
 	_ "dubbo.apache.org/dubbo-go/v3/filter/otel/trace"
 	"dubbo.apache.org/dubbo-go/v3/internal/rpcexemplar"
@@ -204,16 +206,35 @@ func TestFilterToRPCExemplars(t *testing.T) {
 				require.NoError(t, chain.Invoke(context.Background(), scenario.newInvocation(scenario.method)).Error())
 				ended := spans.Ended()
 				current := ended[len(ended)-1].SpanContext()
-				methodLabel := scenario.method
-				if scenario.chainKey == constant.ReferenceFilterKey {
-					methodLabel = constant.Generic
-				}
-				observed := histogram(methodLabel)
+				observed := histogram(scenario.method)
 				require.NotEmpty(t, observed)
 				require.Contains(t, observed, fmt.Sprintf("trace_id=%q", current.TraceID().String()))
 				require.Contains(t, observed, fmt.Sprintf("span_id=%q", current.SpanID().String()))
 			})
 		}
+	})
+
+	integrationApplication = "exemplar-fixture"
+	t.Run("generic failure shares classification and exemplar", func(t *testing.T) {
+		const method = "Limited"
+		url := fixtureURL(t, "127.0.0.1:1")
+		url.SetParam(constant.GenericKey, constant.GenericSerializationDefault)
+		url.SetParam(constant.ReferenceFilterKey, "otelClientTrace,generic,metrics")
+		failure := errors.New("rejected")
+		endpoint := &functionInvoker{BaseInvoker: base.NewBaseInvoker(url),
+			call: func(ctx context.Context, inv base.Invocation) result.Result {
+				rpcerror.RecordKindFor(ctx, inv, rpcerror.KindLimit)
+				return &result.RPCResult{Err: failure}
+			}}
+		chain := protocolwrapper.BuildInvokerChain(endpoint, constant.ReferenceFilterKey)
+		require.ErrorIs(t, chain.Invoke(context.Background(), genericExemplarInvocation(method)).Error(), failure)
+
+		ended := spans.Ended()
+		span := ended[len(ended)-1]
+		require.Contains(t, span.Attributes(), attribute.String("error.type", "limit"))
+		checkClassifiedMetrics(t, registry, method, 1, 1, 0, 0, "requests_limit_total")
+		assertHistogramCount(t, registry, method, 1)
+		require.Contains(t, histogram(method), fmt.Sprintf("span_id=%q", span.SpanContext().SpanID().String()))
 	})
 
 	t.Run("nested invocation", func(t *testing.T) {
@@ -240,7 +261,6 @@ func TestFilterToRPCExemplars(t *testing.T) {
 	})
 
 	t.Run("asynchronous completion", func(t *testing.T) {
-		integrationApplication = "exemplar-fixture"
 		for _, expire := range []bool{false, true} {
 			method := fmt.Sprintf("AsyncExpire%v", expire)
 			url := fixtureURL(t, "127.0.0.1:1")
@@ -259,7 +279,8 @@ func TestFilterToRPCExemplars(t *testing.T) {
 			t.Cleanup(cancel)
 			require.NoError(t, chain.Invoke(ctx, inv).Error())
 			id := <-transport.sent
-			span := spans.Ended()[len(spans.Ended())-1].SpanContext()
+			started := spans.Started()
+			span := started[len(started)-1].SpanContext()
 			require.Empty(t, histogram(method))
 			if expire {
 				cancel()

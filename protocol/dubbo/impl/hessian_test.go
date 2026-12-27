@@ -34,6 +34,7 @@ import (
 
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
+	hessianstream "dubbo.apache.org/dubbo-go/v3/serialization/hessian2"
 )
 
 const (
@@ -974,4 +975,98 @@ func TestHessianSerializer_Unmarshal(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "test", rspObj)
 	})
+}
+
+func TestPlainErrorEncodesAsRuntimeException(t *testing.T) {
+	serializers := []struct {
+		name       string
+		serializer Serializer
+	}{
+		{name: "HessianSerializer", serializer: HessianSerializer{}},
+		{name: "StreamSerializer", serializer: StreamSerializer{Codec: &hessianstream.Codec{}}},
+	}
+
+	for _, tc := range serializers {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg := DubboPackage{
+				Header: DubboHeader{
+					Type:           PackageResponse,
+					ResponseStatus: Response_OK,
+					SerialID:       2,
+				},
+				Body: &ResponsePayload{
+					Exception:   errors.New("plain provider error"),
+					Attachments: map[string]any{},
+				},
+			}
+
+			data, err := tc.serializer.Marshal(pkg)
+			require.NoError(t, err)
+
+			decoder := hessian.NewDecoder(data)
+			rspType, err := decoder.Decode()
+			require.NoError(t, err)
+			assert.EqualValues(t, RESPONSE_WITH_EXCEPTION, rspType)
+
+			expt, err := decoder.Decode()
+			require.NoError(t, err)
+			throwabler, ok := expt.(java_exception.Throwabler)
+			require.True(t, ok, "expected java_exception.Throwabler, got %T", expt)
+			assert.Equal(t, "java.lang.RuntimeException", throwabler.JavaClassName())
+			assert.Equal(t, "plain provider error", throwabler.Error())
+
+			for _, dec := range serializers {
+				decoded := &DubboPackage{
+					Header: pkg.Header,
+					Body:   &ResponsePayload{},
+				}
+				require.NoError(t, dec.serializer.Unmarshal(data, decoded))
+				payload := EnsureResponsePayload(decoded.Body)
+				require.Error(t, payload.Exception)
+				assert.Contains(t, payload.Exception.Error(), "plain provider error")
+				ge, ok := payload.Exception.(*hessian.GenericException)
+				require.True(t, ok, "expected *hessian.GenericException from %s, got %T", dec.name, payload.Exception)
+				assert.Equal(t, "java.lang.RuntimeException", ge.ExceptionClass)
+				assert.Equal(t, "plain provider error", ge.ExceptionMessage)
+			}
+		})
+
+		t.Run(tc.name+" preserves Throwabler and GenericException", func(t *testing.T) {
+			throwablePkg := DubboPackage{
+				Header: DubboHeader{Type: PackageResponse, ResponseStatus: Response_OK, SerialID: 2},
+				Body:   &ResponsePayload{Exception: java_exception.NewThrowable("explicit throwable")},
+			}
+			data, err := tc.serializer.Marshal(throwablePkg)
+			require.NoError(t, err)
+			decoder := hessian.NewDecoder(data)
+			_, err = decoder.Decode()
+			require.NoError(t, err)
+			expt, err := decoder.Decode()
+			require.NoError(t, err)
+			throwabler, ok := expt.(java_exception.Throwabler)
+			require.True(t, ok)
+			assert.Equal(t, "java.lang.Throwable", throwabler.JavaClassName())
+
+			genericPkg := DubboPackage{
+				Header: DubboHeader{Type: PackageResponse, ResponseStatus: Response_OK, SerialID: 2},
+				Body: &ResponsePayload{
+					Exception: &hessian.GenericException{
+						ExceptionClass:   "com.example.BizException",
+						ExceptionMessage: "biz failure",
+					},
+				},
+			}
+			data, err = tc.serializer.Marshal(genericPkg)
+			require.NoError(t, err)
+			decoder = hessian.NewDecoder(data)
+			_, err = decoder.Decode()
+			require.NoError(t, err)
+			expt, err = decoder.Decode()
+			require.NoError(t, err)
+			dge, ok := expt.(*java_exception.DubboGenericException)
+			require.True(t, ok)
+			assert.Equal(t, "com.example.BizException", dge.ExceptionClass)
+			assert.Equal(t, "biz failure", dge.ExceptionMessage)
+		})
+	}
 }

@@ -108,13 +108,27 @@ func TestAdaptiveServiceProviderFilter_OnResponse(t *testing.T) {
 		assert.True(t, isErrAdaptiveSvcInterrupted(ret.Error()))
 	})
 
-	t.Run("SuccessWithAttachments", func(t *testing.T) {
+	t.Run("EnabledOnlyInResponseShouldSkip", func(t *testing.T) {
 		invoc := invocation.NewRPCInvocation(methodName, nil, nil)
+		res := &result.RPCResult{Rest: "ok"}
+		res.AddAttachment(constant.AdaptiveServiceEnabledKey, constant.AdaptiveServiceIsEnabled)
+		invoker := mock.NewMockInvoker(ctrl)
+
+		ret := filter.OnResponse(context.Background(), res, invoker, invoc)
+		require.NoError(t, ret.Error())
+		assert.Nil(t, ret.Attachment(constant.AdaptiveServiceRemainingKey, nil))
+	})
+
+	// Triple IDL handlers return results that carry only the attachments
+	// written by the handler, so the flag lives on the request alone.
+	t.Run("SuccessWithAttachments", func(t *testing.T) {
+		invoc := invocation.NewRPCInvocation(methodName, nil, map[string]any{
+			constant.AdaptiveServiceEnabledKey: []string{constant.AdaptiveServiceIsEnabled},
+		})
 		updater := &mockUpdater{}
 		invoc.SetAttribute(constant.AdaptiveServiceUpdaterKey, updater)
 
 		res := &result.RPCResult{Rest: "ok"}
-		res.AddAttachment(constant.AdaptiveServiceEnabledKey, constant.AdaptiveServiceIsEnabled)
 
 		invoker := mock.NewMockInvoker(ctrl)
 		invoker.EXPECT().GetURL().Return(u).AnyTimes()

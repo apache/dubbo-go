@@ -43,10 +43,28 @@ type contextTestSession struct {
 	mu         sync.Mutex
 	closeCount int
 	remote     string
+	attrs      map[any]any
 }
 
 func (s *contextTestSession) WritePkg(pkg any, _ time.Duration) (int, int, error) {
 	return 0, 0, nil
+}
+
+// SetAttribute and GetAttribute mirror getty's per-session attribute store,
+// which RpcServerHandler uses to reach the session's *rpcSession.
+func (s *contextTestSession) SetAttribute(key, value any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.attrs == nil {
+		s.attrs = make(map[any]any)
+	}
+	s.attrs[key] = value
+}
+
+func (s *contextTestSession) GetAttribute(key any) any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.attrs[key]
 }
 
 func (s *contextTestSession) IsClosed() bool { return false }
@@ -65,6 +83,7 @@ func (s *contextTestSession) RemoteAddr() string {
 func (s *contextTestSession) Close() {
 	s.mu.Lock()
 	s.closeCount++
+	s.attrs = nil
 	s.mu.Unlock()
 }
 

@@ -106,10 +106,9 @@ func main() {
 		*addr, *buffering, *payloadSize, *msgCount, *concurrency, testDur, warmDur,
 		"========================================")
 
-	stats := benchEngine.Run(func(ctx context.Context) (time.Duration, error) {
-		start := time.Now()
+	stats := benchEngine.Run(func(ctx context.Context) error {
 		_, err := oneStreamCall(ctx, client, payload, *msgCount)
-		return time.Since(start), err
+		return err
 	})
 
 	fmt.Println(stats.String())

@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 import (
@@ -119,6 +120,11 @@ func resolveServerTransport(url *common.URL) (*transportSettings, error) {
 
 	tripleConf, err := resolveTripleConfig(url)
 	if err != nil {
+		return nil, err
+	}
+	// Reject invalid keepalive settings here, before the service is exported:
+	// the listener applies them only when it starts serving.
+	if _, err = tri.ServerHTTP2Config(tripleConf); err != nil {
 		return nil, err
 	}
 
@@ -422,8 +428,54 @@ func resolveHandlerOptions(url *common.URL) ([]tri.HandlerOption, error) {
 		logger.Debugf("[Triple][Server] gzip compression minimum reduced from %d to %d for sendMaxBytes=%d", minBytes, effectiveMinBytes, sendMaxBytes)
 	}
 	handlerOpts = append(handlerOpts, tri.WithCompressMinBytes(effectiveMinBytes))
+	compressOnAccept, err := resolveServerCompressOnAccept(url, tripleConf)
+	if err != nil {
+		return nil, err
+	}
+	if compressOnAccept {
+		handlerOpts = append(handlerOpts, tri.WithCompressAcceptedResponses())
+	}
+	// Without a stream send timeout, Send waits under backpressure.
+	sendTimeout, err := resolveStreamSendTimeout(tripleConf)
+	if err != nil {
+		return nil, err
+	}
+	if sendTimeout > 0 {
+		handlerOpts = append(handlerOpts, tri.WithStreamSendTimeout(sendTimeout))
+	}
 	handlerOpts = append(handlerOpts, codecOpts...)
+	// Relay the messages of each served stream to the provider filters.
+	handlerOpts = append(handlerOpts, tri.WithInterceptors(streamMessageInterceptor{}))
 	return handlerOpts, nil
+}
+
+// resolveServerCompressOnAccept reports whether responses are compressed
+// whenever the caller accepts it. The service parameter takes
+// precedence over TripleConfig.ServerCompressOnAccept; both default to false,
+// so a response uses the compression of its request.
+func resolveServerCompressOnAccept(url *common.URL, tripleConf *global.TripleConfig) (bool, error) {
+	if raw := url.GetParam(ServerCompressOnAcceptParam, ""); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return false, fmt.Errorf("invalid service parameter %s %q: expected true or false", ServerCompressOnAcceptParam, raw)
+		}
+		return enabled, nil
+	}
+	return tripleConf != nil && tripleConf.ServerCompressOnAccept != nil && *tripleConf.ServerCompressOnAccept, nil
+}
+
+// resolveStreamSendTimeout parses TripleConfig.StreamSendTimeout. Unset, it
+// is 0, and so is any value of 0 or less in effect: Send then waits for as
+// long as the peer applies backpressure.
+func resolveStreamSendTimeout(tripleConf *global.TripleConfig) (time.Duration, error) {
+	if tripleConf == nil || tripleConf.StreamSendTimeout == "" {
+		return 0, nil
+	}
+	timeout, err := time.ParseDuration(tripleConf.StreamSendTimeout)
+	if err != nil {
+		return 0, fmt.Errorf("invalid triple stream-send-timeout %q: %w", tripleConf.StreamSendTimeout, err)
+	}
+	return timeout, nil
 }
 
 // serverCompressMinBytes caps the threshold at sendMaxBytes+1 so the send limit
@@ -811,7 +863,11 @@ func (s *Server) GracefulStop() {
 	defer cancel()
 
 	if err := s.triServer.GracefulStop(shutdownCtx); err != nil {
-		logger.Errorf("[Triple][Server] triple server shutdown failed, err=%v", err)
+		// Streams still open at the deadline would keep their connections.
+		logger.Errorf("[Triple][Server] triple server shutdown failed, closing the remaining connections, err=%v", err)
+		if err := s.triServer.Stop(); err != nil {
+			logger.Errorf("[Triple][Server] triple server close failed, err=%v", err)
+		}
 	}
 	s.closeCodecs()
 }

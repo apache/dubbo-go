@@ -193,6 +193,9 @@ func (refOpts *ReferenceOptions) refer(srv common.RPCService, info *ClientInfo) 
 		cfgURL.SetParam(constant.ForceUseTag, "true")
 	}
 	refOpts.postProcessConfig(cfgURL)
+	if ref.ProtocolClientConfig.Codec != "" {
+		cfgURL.SetParam("codec", ref.ProtocolClientConfig.Codec)
+	}
 
 	extension.SnapshotSerializationPolicy(cfgURL)
 
@@ -503,6 +506,11 @@ func (refOpts *ReferenceOptions) getURLMap() url.Values {
 	if ref.Generic != "" {
 		defaultReferenceFilter = constant.GenericFilterKey + "," + defaultReferenceFilter
 	}
+	if usesAdaptiveLoadBalance(ref) {
+		// First, so it sees the invocation the load balance marked even when a
+		// later filter, such as generic, replaces it.
+		defaultReferenceFilter = constant.AdaptiveLoadBalanceConsumerFilterKey + "," + defaultReferenceFilter
+	}
 	filters := commonCfg.MergeObservabilityFilters(defaultReferenceFilter, ref.Filter, constant.OTELClientTraceKey, metrics, tracing)
 	urlMap.Set(constant.ReferenceFilterKey, filters)
 
@@ -538,4 +546,18 @@ func (refOpts *ReferenceOptions) postProcessConfig(url *common.URL) {
 	for _, p := range extension.GetConfigPostProcessors() {
 		p.PostProcessReferenceConfig(url)
 	}
+}
+
+// usesAdaptiveLoadBalance reports whether the reference or one of its methods
+// balances with the adaptive load balance, which needs its consumer filter.
+func usesAdaptiveLoadBalance(ref *global.ReferenceConfig) bool {
+	if ref.Loadbalance == constant.LoadBalanceKeyAdaptive {
+		return true
+	}
+	for _, m := range ref.MethodsConfig {
+		if m != nil && m.LoadBalance == constant.LoadBalanceKeyAdaptive {
+			return true
+		}
+	}
+	return false
 }

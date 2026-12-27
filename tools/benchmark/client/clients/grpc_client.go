@@ -19,7 +19,10 @@ package clients
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"time"
 )
 
 import (
@@ -28,18 +31,22 @@ import (
 )
 
 import (
+	"dubbo.apache.org/dubbo-go/v3/tools/benchmark/internal/response"
 	benchmark "dubbo.apache.org/dubbo-go/v3/tools/benchmark/proto"
 )
 
 type GrpcClient struct {
 	conn     *grpc.ClientConn
 	client   benchmark.BenchmarkServiceClient
-	payload  []byte
 	callMode string
 }
 
-func NewGrpcClient(addr string, callMode string, payload []byte) (*GrpcClient, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+func NewGrpcClient(addr, callMode string) (*GrpcClient, error) {
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// Match the message limit of the benchmark servers.
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(response.MessageLimit), grpc.MaxCallSendMsgSize(response.MessageLimit)),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gRPC client: %v", err)
 	}
@@ -49,36 +56,34 @@ func NewGrpcClient(addr string, callMode string, payload []byte) (*GrpcClient, e
 	return &GrpcClient{
 		conn:     conn,
 		client:   client,
-		payload:  payload,
 		callMode: callMode,
 	}, nil
 }
 
-func (c *GrpcClient) Call(ctx context.Context) error {
+// Call sends payload and asks for respSize response bytes; zero asks the
+// server to echo the payload.
+func (c *GrpcClient) Call(ctx context.Context, payload []byte, respSize int32) error {
+	req := &benchmark.BenchmarkRequest{Payload: payload, ResponseSize: respSize}
 	switch c.callMode {
-	case "unary":
-		return c.unaryCall(ctx)
 	case "streaming":
-		return c.streamCall(ctx)
+		return c.streamCall(ctx, req)
 	default:
-		return c.unaryCall(ctx)
+		return c.unaryCall(ctx, req)
 	}
 }
 
-func (c *GrpcClient) unaryCall(ctx context.Context) error {
-	req := &benchmark.BenchmarkRequest{Payload: c.payload}
+func (c *GrpcClient) unaryCall(ctx context.Context, req *benchmark.BenchmarkRequest) error {
 	_, err := c.client.UnaryCall(ctx, req)
 	return err
 }
 
-func (c *GrpcClient) streamCall(ctx context.Context) error {
+func (c *GrpcClient) streamCall(ctx context.Context, req *benchmark.BenchmarkRequest) error {
 	stream, err := c.client.StreamCall(ctx)
 	if err != nil {
 		return err
 	}
 	defer stream.CloseSend()
 
-	req := &benchmark.BenchmarkRequest{Payload: c.payload}
 	if sendErr := stream.Send(req); sendErr != nil {
 		return sendErr
 	}
@@ -87,10 +92,31 @@ func (c *GrpcClient) streamCall(ctx context.Context) error {
 	return err
 }
 
+// Generate opens a Generate stream and hands every chunk to onChunk with the
+// time it arrived. It returns the stream's error, nil after a clean end.
+func (c *GrpcClient) Generate(ctx context.Context, req *benchmark.GenerateRequest, onChunk func(*benchmark.GenerateChunk, time.Time)) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := c.client.Generate(ctx, req)
+	if err != nil {
+		return err
+	}
+	for {
+		chunk, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		onChunk(chunk, time.Now())
+	}
+}
+
 func (c *GrpcClient) Close() error {
 	return c.conn.Close()
 }
 
 func (c *GrpcClient) String() string {
-	return fmt.Sprintf("gRPC Client: callMode=%s, payloadSize=%d", c.callMode, len(c.payload))
+	return fmt.Sprintf("gRPC Client: callMode=%s", c.callMode)
 }

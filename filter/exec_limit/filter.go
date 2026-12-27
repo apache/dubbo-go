@@ -23,15 +23,15 @@
    protocol : "dubbo"
    interface : "com.ikurento.user.UserProvider"
    ... # other configuration
-   execute.limit: 200 # the name of MethodServiceTpsLimiterImpl. if the value < 0, invocation will be ignored.
-   execute.limit.rejected.handle: "default" # the name of rejected handler
+   execute.limit: 200 # the max number of concurrent invocations. if the value < 0, invocation will be ignored.
+   execute.limit.rejected.handler: "default" # the name of rejected handler
    methods:
     - name: "GetUser"
       execute.limit: 20, # in this case, this configuration in service-level will be ignored.
     - name: "UpdateUser"
       execute.limit: -1, # If the rate<0, the method will be ignored
     - name: "DeleteUser"
-      execute.limit.rejected.handle: "customHandler" # Using the custom handler to do something when the request was rejected.
+      execute.limit.rejected.handler: "customHandler" # Using the custom handler to do something when the request was rejected.
     - name: "AddUser"
  From the example, the configuration in service-level is 200, and the configuration of method GetUser is 20.
  it means that, the GetUser will be counted separately.
@@ -59,6 +59,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/filter"
 	_ "dubbo.apache.org/dubbo-go/v3/filter/handler"
 	dubboLogger "dubbo.apache.org/dubbo-go/v3/logger"
@@ -117,7 +118,18 @@ func (f *executeLimitFilter) Invoke(ctx context.Context, invoker base.Invoker, i
 		spanErr := fmt.Errorf("[Filter][ExecLimit] the configuration of execute.limit is invalid, target=%s", limitTarget)
 		logger.CtxErrorf(dubboLogger.WithSpanError(ctx, spanErr),
 			"[Filter][ExecLimit] the configuration of execute.limit is invalid, limitRateConfig=%s", limitRateConfig)
-		return &result.RPCResult{}
+		// Fail the call with an error that names the configuration, as Dubbo Java
+		// does when it cannot parse the limit, instead of an empty result. The
+		// error goes to the consumer, so it leaves out the configured value, which
+		// the log line above keeps. It is a plain error, reported over Triple as
+		// Unknown like Java's NumberFormatException, so a configuration error stays
+		// apart from a rejection by the limit, which is Unavailable.
+		// Java's NumberFormatException leaves the filter chain, so the Dubbo
+		// protocol writes it as SERVICE_ERROR. It is not a limit rejection.
+		rpcerror.RecordServiceError(ctx, invocation)
+		return &result.RPCResult{
+			Err: fmt.Errorf("the configuration of execute.limit is invalid, target=%s", limitTarget),
+		}
 	}
 
 	if limitRate < 0 {
@@ -128,9 +140,10 @@ func (f *executeLimitFilter) Invoke(ctx context.Context, invoker base.Invoker, i
 		concurrentCount: 0,
 	})
 
-	concurrentCount := state.(*ExecuteState).increase()
-	defer state.(*ExecuteState).decrease()
-	if concurrentCount > limitRate {
+	executeState := state.(*ExecuteState)
+	if executeState.tryAcquire(limitRate) {
+		defer executeState.release()
+	} else {
 		// The URL can hold credentials, so the span gets the limit target only.
 		spanErr := fmt.Errorf("[Filter][ExecLimit] the invocation was rejected due to over the execute limitation, target=%s", limitTarget)
 		logger.CtxErrorf(dubboLogger.WithSpanError(ctx, spanErr),
@@ -140,8 +153,19 @@ func (f *executeLimitFilter) Invoke(ctx context.Context, invoker base.Invoker, i
 		rejectedExecutionHandler, err := extension.GetRejectedExecutionHandler(rejectedHandlerConfig)
 		if err != nil {
 			logger.CtxWarnf(ctx, "[Filter][ExecLimit] get rejected execution handler failed, err=%v", err)
+			// The call runs anyway, so it counts as running.
+			atomic.AddInt64(&executeState.concurrentCount, 1)
+			defer executeState.release()
 		} else {
-			return rejectedExecutionHandler.RejectedExecution(ivkURL, invocation)
+			rpcerror.RecordKind(ctx, rpcerror.KindLimit)
+			res := rejectedExecutionHandler.RejectedExecution(ivkURL, invocation)
+			// Java's ExecuteLimitFilter throws the rejection out of the filter
+			// chain, so the Dubbo protocol writes it as SERVICE_ERROR. A handler
+			// that answers with a result instead keeps the normal response.
+			if res != nil && res.Error() != nil {
+				rpcerror.RecordServiceError(ctx, invocation)
+			}
+			return res
 		}
 	}
 
@@ -153,10 +177,23 @@ func (f *executeLimitFilter) OnResponse(_ context.Context, result result.Result,
 	return result
 }
 
-func (state *ExecuteState) increase() int64 {
-	return atomic.AddInt64(&state.concurrentCount, 1)
+// tryAcquire takes a slot only when fewer than limit calls run, with a
+// compare-and-set loop like Dubbo Java's RpcStatus.beginCount. A rejected call
+// leaves the count alone, so it cannot crowd out calls that fit under the
+// limit.
+func (state *ExecuteState) tryAcquire(limit int64) bool {
+	for {
+		count := atomic.LoadInt64(&state.concurrentCount)
+		if count >= limit {
+			return false
+		}
+		if atomic.CompareAndSwapInt64(&state.concurrentCount, count, count+1) {
+			return true
+		}
+	}
 }
 
-func (state *ExecuteState) decrease() {
+// release frees the slot of an admitted call.
+func (state *ExecuteState) release() {
 	atomic.AddInt64(&state.concurrentCount, -1)
 }

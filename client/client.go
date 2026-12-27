@@ -210,6 +210,7 @@ func (cli *Client) DialWithDefinition(interfaceName string, definition *ClientDe
 func (cli *Client) dial(interfaceName string, info *ClientInfo, srv any, opts ...ReferenceOption) (*Connection, error) {
 	newRefOpts := defaultReferenceOptions()
 	newRefOpts.codecConfigs = cli.cliOpts.codecConfigs
+	newRefOpts.serializationDefault = cli.cliOpts.serializationDefault
 	finalOpts := []ReferenceOption{
 		setReference(cli.cliOpts.overallReference.Clone()),
 		setApplication(cli.cliOpts.Application),
@@ -260,10 +261,8 @@ func filterRegistriesByIDs(ids []string, regs map[string]*global.RegistryConfig)
 }
 
 func generateInvocation(ctx context.Context, methodName string, reqs []any, resp any, callType string, opts *CallOptions) (base.Invocation, error) {
-	var paramsRawVals []any
-
+	paramsRawVals := make([]any, 0, len(reqs)+1)
 	paramsRawVals = append(paramsRawVals, reqs...)
-
 	if resp != nil {
 		paramsRawVals = append(paramsRawVals, resp)
 	}

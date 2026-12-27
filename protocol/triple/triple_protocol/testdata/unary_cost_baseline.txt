@@ -1,0 +1,32 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Cost of one Triple unary call (protobuf, uncompressed, one call at a time),
+# checked by TestUnaryCallCost in this package. Update it with the counts
+# printed by the "Triple Unary Cost" job of the CI workflow.
+go go1.25.0
+
+# count per call             128B     1KiB    16KiB
+client_allocs              132.58   132.82   134.41  # profiled heap allocations on the client goroutines
+server_allocs              120.69   121.22   126.18  # profiled heap allocations on the server goroutines
+dubbo_other_allocs           0.00     0.00     0.00  # profiled heap allocations on other dubbo-go goroutines
+background_allocs            0.17     0.21     0.23  # profiled heap allocations on other background goroutines
+server_reads                 1.19     1.52     2.34  # reads of the server's socket, not checked
+server_small_reads           0.00     0.00     0.00  # reads of the server's socket into less than 4 KiB
+server_writes                3.03     3.25     4.00  # writes to the server's socket
+server_flushes               0.00     0.00     0.00  # flushes of the response by the server handler
+response_header_fields       3.00     3.00     3.00  # fields in the response HEADERS, pseudo-headers included
+response_trailer_fields      1.00     1.00     1.00  # fields in the response trailers
+response_data_frames         1.00     1.00     1.00  # DATA frames in the response

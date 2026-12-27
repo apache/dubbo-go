@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "name": "dubbo-go_generate_c5_slow0_timeout2s",
+  "timestamp": "2026-12-16T05:22:30Z",
+  "params": {
+    "framework": "dubbo-go",
+    "call_mode": "generate",
+    "load": "closed",
+    "serialization": "protobuf",
+    "compression": "none",
+    "payload_size": 1024,
+    "concurrency": 5,
+    "warmup": "1s",
+    "duration": "5s",
+    "timeout": "30s",
+    "generate": {
+      "first_chunk_delay": "100ms",
+      "chunks": 100,
+      "chunk_size": 64,
+      "chunk_interval": "20ms"
+    }
+  },
+  "env": {
+    "go_version": "go1.26.1",
+    "goos": "darwin",
+    "goarch": "arm64",
+    "cpu_model": "Apple M4",
+    "host_cpus": 10,
+    "num_cpu": 10,
+    "gomaxprocs": 10
+  },
+  "result": {
+    "qps": 2,
+    "window_start": "2026-12-16T05:22:31.627532Z",
+    "window_seconds": 5,
+    "success": 10,
+    "failure": 0,
+    "dropped": 0,
+    "total": 10,
+    "success_rate": 100,
+    "latency_ms": {
+      "min": 2080.628458,
+      "avg": 2081.872154,
+      "p50": 2081.705125,
+      "p90": 2082.641167,
+      "p95": 2083.397625,
+      "p99": 2083.397625,
+      "p999": 2083.397625,
+      "max": 2083.397625
+    },
+    "client": {
+      "cpu_cores": 0.04227989220000021,
+      "cpu_util": 0.004227989220000021,
+      "gomaxprocs": 10,
+      "sched_latency_p99_ms": 0.028672,
+      "goroutines": 47,
+      "rss_mb": 39.09375
+    },
+    "server": {
+      "cpu_cores": 0.06805094181398456,
+      "cpu_util": 0.006805094181398456,
+      "gomaxprocs": 10,
+      "sched_latency_p99_ms": 0.098304,
+      "goroutines": 40,
+      "rss_mb": 54.609375
+    },
+    "bottleneck": {
+      "bottleneck": "neither",
+      "reason": "neither side is saturated; Generate streams spend most of their time waiting on their schedule"
+    },
+    "stream": {
+      "streams": 10,
+      "streams_per_sec": 2,
+      "chunks": 1000,
+      "ttft_ms": {
+        "p50": 101.810833,
+        "p90": 102.599167,
+        "p99": 103.120333,
+        "max": 103.120333
+      },
+      "ttft_overhead_ms": {
+        "p50": 1.810833,
+        "p90": 2.599167,
+        "p99": 3.120333,
+        "max": 3.120333
+      },
+      "chunk_gap_ms": {
+        "p50": 20.006875,
+        "p90": 20.461125,
+        "p99": 21.260208,
+        "max": 21.612584
+      },
+      "chunk_lag_ms": {
+        "p50": 0.199,
+        "p90": 0.381,
+        "p99": 0.775,
+        "max": 1.526
+      },
+      "stretch": {
+        "p50": 1.000818789,
+        "p90": 1.00126927,
+        "p99": 1.001630829,
+        "max": 1.001630829
+      }
+    }
+  },
+  "timeline_start": "2026-12-16T05:22:30.627513Z",
+  "server_timeline": [
+    {
+      "t": 0.0000395,
+      "goroutines": 33,
+      "rss_mb": 39.6875
+    },
+    {
+      "t": 1.000520958,
+      "goroutines": 34,
+      "rss_mb": 34.828125
+    },
+    {
+      "t": 2.000172125,
+      "goroutines": 40,
+      "rss_mb": 54.421875
+    },
+    {
+      "t": 3.000138166,
+      "goroutines": 40,
+      "rss_mb": 54.3125
+    },
+    {
+      "t": 4.000252,
+      "goroutines": 40,
+      "rss_mb": 54.515625
+    },
+    {
+      "t": 5.000442166,
+      "goroutines": 40,
+      "rss_mb": 54.625
+    }
+  ]
+}

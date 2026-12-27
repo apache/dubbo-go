@@ -54,14 +54,14 @@ func init() {
  *   interface : "com.ikurento.user.UserProvider"
  *   ... # other configuration
  *   tps.limiter: "method-service" or "default" # the name of MethodServiceTpsLimiter. It's the default limiter too.
- *   tps.limit.interval: 5000 # interval, the time unit is ms
- *   tps.limit.rate: 300 # the max value in the interval. <0 means that the service will not be limited.
+ *   tps.limit.interval: 5000 # interval, the time unit is ms, 60000 by default
+ *   tps.limit.rate: 300 # the max value in the interval. <=0 means that the service will not be limited.
  *   methods:
  *    - name: "GetUser"
- *      tps.interval: 3000
+ *      tps.limit.interval: 3000
  *      tps.limit.rate: 20, # in this case, this configuration in service-level will be ignored.
  *    - name: "UpdateUser"
- *      tps.limit.rate: -1, # If the rate<0, the method will be ignored
+ *      tps.limit.rate: -1, # If the rate<=0, the method will be ignored
  *
  *
  * More examples:
@@ -72,8 +72,8 @@ func init() {
  *   interface : "com.ikurento.user.UserProvider"
  *   ... # other configuration
  *   tps.limiter: "method-service" or "default" # the name of MethodServiceTpsLimiter. It's the default limiter too.
- *   tps.limit.interval: 5000 # interval, the time unit is ms
- *   tps.limit.rate: 300 # the max value in the interval. <0 means that the service will not be limited.
+ *   tps.limit.interval: 5000 # interval, the time unit is ms, 60000 by default
+ *   tps.limit.rate: 300 # the max value in the interval. <=0 means that the service will not be limited.
  *   methods:
  *    - name: "GetUser"
  *    - name: "UpdateUser"
@@ -88,14 +88,14 @@ func init() {
  *   interface : "com.ikurento.user.UserProvider"
  *   ... # other configuration
  *   tps.limiter: "method-service" or "default" # the name of MethodServiceTpsLimiter. It's the default limiter too.
- *   tps.limit.interval: 5000 # interval, the time unit is ms
- *   tps.limit.rate: 300 # the max value in the interval. <0 means that the service will not be limited.
+ *   tps.limit.interval: 5000 # interval, the time unit is ms, 60000 by default
+ *   tps.limit.rate: 300 # the max value in the interval. <=0 means that the service will not be limited.
  *   methods:
  *    - name: "GetUser"
  *    - name: "UpdateUser"
  *      tps.limit.rate: 30,
  * In this case, the GetUser will be limited by service-level configuration(300 times in 5000ms),
- * but UpdateUser will be limited by its configuration (30 times in 60000ms)
+ * but UpdateUser will be limited by its configuration (30 times in 5000ms, the service-level interval)
  *
  * case3:
  * "UserProvider":
@@ -149,9 +149,9 @@ func (limiter MethodServiceTpsLimiter) IsAllowable(url *common.URL, invocation b
 		constant.TPSLimitRateKey,
 		constant.DefaultTPSLimitRate)
 
-	if limitRate < 0 {
-		// the limitTarget is not necessary to be limited.
-		logger.Errorf("[Filter][TPS] found error configuration value of tps.limit.rate for the invocation, ignores TPS Limiter, invocation=%s", url.ServiceKey()+"#"+invocation.MethodName())
+	if limitRate <= 0 {
+		// As in Dubbo Java, a rate of 0 or below, which is also the default,
+		// leaves the target unlimited.
 		return true
 	}
 
@@ -198,8 +198,11 @@ func getLimitConfig(methodLevelConfig string,
 	}
 
 	// actually there is no method-level configuration, so we use the service-level configuration
-
-	result, err := strconv.ParseInt(url.GetParam(configKey, ""), 0, 0)
+	serviceLevelConfig := url.GetParam(configKey, "")
+	if serviceLevelConfig == "" {
+		return defaultVal
+	}
+	result, err := strconv.ParseInt(serviceLevelConfig, 0, 0)
 	if err != nil {
 		logger.Errorf("[Filter][TPS] can not parse the configuration, please check your configuration, configKey=%s", configKey)
 		return defaultVal

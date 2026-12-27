@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 )
 
 import (
@@ -52,6 +53,13 @@ type Handler struct {
 	allowMethod      string      // Allow header
 	acceptPost       string      // Accept-Post header
 	cors             *CorsConfig // CORS policy
+}
+
+// newHandlerContext exposes request headers and the response connection to
+// the context-based metadata helpers for both unary and streaming handlers.
+func newHandlerContext(ctx context.Context, conn StreamingHandlerConn) context.Context {
+	ctx = newIncomingContext(ctx, conn.RequestHeader())
+	return context.WithValue(ctx, handlerOutgoingKey{}, conn)
 }
 
 // NewUnaryHandler constructs a [Handler] for a request-response procedure.
@@ -119,9 +127,7 @@ func generateUnaryHandlerFunc(
 		request.spec = conn.Spec()
 		request.peer = conn.Peer()
 		request.header = conn.RequestHeader()
-		// Expose incoming headers through context for user logic via FromIncomingContext.
-		ctx = newIncomingContext(ctx, conn.RequestHeader())
-		ctx = context.WithValue(ctx, handlerOutgoingKey{}, conn)
+		ctx = newHandlerContext(ctx, conn)
 
 		response, err := untyped(ctx, request)
 
@@ -143,7 +149,51 @@ func generateUnaryHandlerFunc(
 	return implementation
 }
 
+// headerTrackingConn observes the first Send, including a header-only Send(nil).
+// Keep this state private so existing StreamingHandlerConn implementations
+// and interceptor wrappers don't need to implement another method.
+type headerTrackingConn struct {
+	StreamingHandlerConn
+	headerSent bool
+}
+
+func (c *headerTrackingConn) Send(msg any) error {
+	// A failed send may already have committed the headers to the transport.
+	c.headerSent = true
+	return c.StreamingHandlerConn.Send(msg)
+}
+
+func (c *headerTrackingConn) checkHeaderWrite() error {
+	// Unary handlers use the same header helpers without a stream tracker.
+	if c != nil && c.headerSent {
+		return errorf(CodeInternal, "triple: response headers already sent")
+	}
+	return nil
+}
+
+type streamHeaderKey struct{}
+
+func streamHeaderTracker(ctx context.Context) *headerTrackingConn {
+	tracked, _ := ctx.Value(streamHeaderKey{}).(*headerTrackingConn)
+	return tracked
+}
+
+func wrapStreamingHandler(implementation StreamingHandlerFunc, interceptor Interceptor) StreamingHandlerFunc {
+	if interceptor != nil {
+		implementation = interceptor.WrapStreamingHandler(implementation)
+	}
+	return func(ctx context.Context, conn StreamingHandlerConn) error {
+		// Track sends before invoking interceptors. Keep the tracker in the
+		// context because an interceptor can wrap the connection passed to next.
+		tracked := &headerTrackingConn{StreamingHandlerConn: conn}
+		return implementation(context.WithValue(ctx, streamHeaderKey{}, tracked), tracked)
+	}
+}
+
 // NewClientStreamHandler constructs a [Handler] for a client streaming procedure.
+// After [SendHeader], leave the returned [Response] headers empty. Returning
+// additional headers fails the RPC with [CodeInternal]. Use [Response.Trailer]
+// for metadata that becomes available after sending headers.
 func NewClientStreamHandler(
 	procedure string,
 	streamFunc func(context.Context, *ClientStream) (*Response, error),
@@ -175,8 +225,7 @@ func generateClientStreamHandlerFunc(
 ) StreamingHandlerFunc {
 	implementation := func(ctx context.Context, conn StreamingHandlerConn) error {
 		stream := &ClientStream{conn: conn}
-		// Expose incoming headers through context for user logic via FromIncomingContext.
-		ctx = newIncomingContext(ctx, conn.RequestHeader())
+		ctx = newHandlerContext(ctx, conn)
 		res, err := streamFunc(ctx, stream)
 
 		if outgoingData := ExtractFromOutgoingContext(ctx); outgoingData != nil {
@@ -192,15 +241,15 @@ func generateClientStreamHandlerFunc(
 			panic(fmt.Sprintf("%s returned nil *triple.Response and nil error", procedure)) //nolint: forbidigo
 		}
 
-		mergeHeaders(conn.ResponseHeader(), res.header)
 		mergeHeaders(conn.ResponseTrailer(), res.trailer)
+		if len(res.header) > 0 {
+			if err := SetHeader(ctx, res.header); err != nil {
+				return err
+			}
+		}
 		return conn.Send(res.Msg)
 	}
-	if interceptor != nil {
-		implementation = interceptor.WrapStreamingHandler(implementation)
-	}
-
-	return implementation
+	return wrapStreamingHandler(implementation, interceptor)
 }
 
 // NewServerStreamHandler constructs a [Handler] for a server streaming procedure.
@@ -240,8 +289,7 @@ func generateServerStreamHandlerFunc(
 		if err := conn.Receive(req); err != nil {
 			return err
 		}
-		// Expose incoming headers through context for user logic via FromIncomingContext.
-		ctx = newIncomingContext(ctx, conn.RequestHeader())
+		ctx = newHandlerContext(ctx, conn)
 		err := streamFunc(
 			ctx,
 			&Request{
@@ -260,11 +308,7 @@ func generateServerStreamHandlerFunc(
 		}
 		return nil
 	}
-	if interceptor != nil {
-		implementation = interceptor.WrapStreamingHandler(implementation)
-	}
-
-	return implementation
+	return wrapStreamingHandler(implementation, interceptor)
 }
 
 // NewBidiStreamHandler constructs a [Handler] for a bidirectional streaming procedure.
@@ -298,8 +342,7 @@ func generateBidiStreamHandlerFunc(
 	interceptor Interceptor,
 ) StreamingHandlerFunc {
 	implementation := func(ctx context.Context, conn StreamingHandlerConn) error {
-		// Expose incoming headers through context for user logic via FromIncomingContext.
-		ctx = newIncomingContext(ctx, conn.RequestHeader())
+		ctx = newHandlerContext(ctx, conn)
 		err := streamFunc(ctx, &BidiStream{conn: conn})
 		if err != nil {
 			return err
@@ -309,11 +352,7 @@ func generateBidiStreamHandlerFunc(
 		}
 		return nil
 	}
-	if interceptor != nil {
-		implementation = interceptor.WrapStreamingHandler(implementation)
-	}
-
-	return implementation
+	return wrapStreamingHandler(implementation, interceptor)
 }
 
 func (h *Handler) processImplementation(identifier string, implementation StreamingHandlerFunc) {
@@ -474,6 +513,7 @@ type handlerConfig struct {
 	InnerCodecs                 map[string]Codec
 	MessageCodecs               map[string]Codec
 	CompressMinBytes            int
+	CompressAcceptedResponses   bool
 	Interceptor                 Interceptor
 	Procedure                   string
 	HandleGRPC                  bool
@@ -482,6 +522,7 @@ type handlerConfig struct {
 	BufferPool                  *bufferPool
 	ReadMaxBytes                int
 	SendMaxBytes                int
+	StreamSendTimeout           time.Duration
 	Group                       string
 	Version                     string
 	Cors                        *CorsConfig
@@ -541,9 +582,11 @@ func (c *handlerConfig) newProtocolHandlers(streamType StreamType) []protocolHan
 			InnerCodecs:       c.InnerCodecs, MessageCodecs: c.MessageCodecs,
 			// Config content
 			CompressMinBytes:            c.CompressMinBytes,
+			CompressAcceptedResponses:   c.CompressAcceptedResponses,
 			BufferPool:                  c.BufferPool,
 			ReadMaxBytes:                c.ReadMaxBytes,
 			SendMaxBytes:                c.SendMaxBytes,
+			StreamSendTimeout:           c.StreamSendTimeout,
 			RequireTripleProtocolHeader: c.RequireTripleProtocolHeader,
 			IdempotencyLevel:            c.IdempotencyLevel,
 		}))

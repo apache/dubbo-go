@@ -110,3 +110,32 @@ func TestBroadcastInvokeFailed(t *testing.T) {
 	result := clusterInvoker.Invoke(context.Background(), &invocation.RPCInvocation{})
 	assert.Equal(t, mockFailedResult.Err, result.Error())
 }
+
+func TestBroadcastInvokeAlreadyCanceledContext(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	clusterInvoker := registerBroadcast(
+		mock.NewMockInvoker(ctrl),
+		mock.NewMockInvoker(ctrl),
+		mock.NewMockInvoker(ctrl),
+	)
+	res := clusterInvoker.Invoke(ctx, &invocation.RPCInvocation{})
+	assert.ErrorIs(t, res.Error(), context.Canceled)
+}
+
+func TestBroadcastInvokeStopsWhenContextCanceledMidway(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	first := mock.NewMockInvoker(ctrl)
+	first.EXPECT().Invoke(ctx, gomock.Any()).DoAndReturn(func(context.Context, base.Invocation) result.Result {
+		cancel()
+		return &result.RPCResult{}
+	})
+	clusterInvoker := registerBroadcast(first, mock.NewMockInvoker(ctrl), mock.NewMockInvoker(ctrl))
+	res := clusterInvoker.Invoke(ctx, &invocation.RPCInvocation{})
+	assert.ErrorIs(t, res.Error(), context.Canceled)
+}

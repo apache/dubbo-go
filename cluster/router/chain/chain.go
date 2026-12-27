@@ -19,6 +19,8 @@ package chain
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -209,8 +211,11 @@ func NewRouterChain(url *common.URL) (*RouterChain, error) {
 
 	routers := make([]router.PriorityRouter, 0, len(routerFactories))
 
-	for key, routerFactory := range routerFactories {
-		r, err := routerFactory().NewPriorityRouter(url)
+	// sortRouter keeps this order among routers of the same priority after
+	// the routers that use the address cache; build them in the order of
+	// their factory names, not the random order of the map.
+	for _, key := range slices.Sorted(maps.Keys(routerFactories)) {
+		r, err := routerFactories[key]().NewPriorityRouter(url)
 		if err != nil {
 			logger.Errorf("[Router][Chain] build router chain failed: key=%s, error=%v", key, err)
 			continue
@@ -238,14 +243,24 @@ func NewRouterChain(url *common.URL) (*RouterChain, error) {
 	return chain, nil
 }
 
-// sortRouter Sort router instance by priority with stable algorithm
+// sortRouter sorts routers by priority with a stable algorithm. Among routers
+// of the same priority, those that use the address cache (router.CacheAccessor)
+// come first: the chain disables the cache after the first router, so only a
+// router that runs first can route from its address pool.
 func sortRouter(routers []router.PriorityRouter) {
 	sort.Stable(byPriority(routers))
 }
 
-// byPriority Sort by priority
+// byPriority sorts by priority, then puts routers that use the address cache first.
 type byPriority []router.PriorityRouter
 
-func (a byPriority) Len() int           { return len(a) }
-func (a byPriority) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
-func (a byPriority) Less(i, j int) bool { return a[i].Priority() < a[j].Priority() }
+func (a byPriority) Len() int      { return len(a) }
+func (a byPriority) Swap(i, j int) { a[i], a[j] = a[j], a[i] }
+func (a byPriority) Less(i, j int) bool {
+	if pi, pj := a[i].Priority(), a[j].Priority(); pi != pj {
+		return pi < pj
+	}
+	_, ci := a[i].(router.CacheAccessor)
+	_, cj := a[j].(router.CacheAccessor)
+	return ci && !cj
+}

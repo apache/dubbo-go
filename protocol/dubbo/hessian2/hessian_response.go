@@ -175,7 +175,7 @@ func packResponse(header DubboHeader, ret any) ([]byte, error) {
 				case java_exception.Throwabler:
 					err = encoder.Encode(ex)
 				default:
-					err = encoder.Encode(java_exception.NewThrowable(response.Exception.Error()))
+					err = encoder.Encode(java_exception.NewRuntimeException(response.Exception.Error()))
 				}
 				if err != nil {
 					return nil, fmt.Errorf("encoding exception failed: %v", err)

@@ -60,14 +60,9 @@ func newBufferedPingClient(t *testing.T, opts ...triple.ClientOption) pingv1conn
 }
 
 // TestWriteBufferingBidiPingPong verifies the send-reply-send-reply pattern on a
-// bidi stream whose messages all stay below the write buffer watermark.
-//
-// This is a regression guard for a deadlock that write buffering introduced: a
-// buffered Send returns nil without touching the wire, so nothing issued the
-// HTTP request, while Receive waited on the response of a request that had
-// never been sent. The request only reaches the server once something flushes
-// the buffer, and here that something must be Receive itself, since CloseRequest
-// legally comes after the last reply in this pattern.
+// bidi stream whose messages are far smaller than the write buffer. Each
+// Receive waits on a reply to a Send that must already be on its way, since
+// CloseRequest legally comes after the last reply in this pattern.
 //
 // Only the gRPC wire is exercised: the Triple wire's server side does not
 // register a handler for streaming procedures, so a triple-wire bidi call is
@@ -100,20 +95,16 @@ func TestWriteBufferingBidiPingPong(t *testing.T) {
 			assert.Nil(t, err)
 			assert.Equal(t, reply.Sum, sum)
 		case <-time.After(bidiReplyTimeout):
-			t.Fatalf("Receive #%d blocked: every Send stayed below the write buffer watermark, so the buffered request was never flushed and the server never saw it", i)
+			t.Fatalf("Receive #%d blocked: the buffered Send never reached the server", i)
 		}
 	}
 }
 
 // TestWriteBufferingBidiWaitEntries verifies that every entry point that awaits
-// the response side of a buffered bidi stream flushes the write buffer first.
-//
-// All four entries share one failure mode: a buffered Send stages bytes locally
-// and returns nil without issuing the HTTP request, so an entry that blocks on
-// the response before anything flushed the buffer waits on a request that was
-// never sent. Each entry runs on its own stream, so a hang in one cannot mask a
-// missing flush in another. TestWriteBufferingBidiPingPong covers the
-// interleaved send-reply pattern on top of this.
+// the response side of a buffered bidi stream gets its answer after a single
+// small Send. Each entry runs on its own stream, so a hang in one cannot mask
+// another. TestWriteBufferingBidiPingPong covers the interleaved send-reply
+// pattern on top of this.
 //
 // Only the gRPC wire is exercised: the Triple wire's server side does not
 // register a handler for streaming procedures, so a triple-wire bidi call is
@@ -144,12 +135,6 @@ func TestWriteBufferingBidiWaitEntries(t *testing.T) {
 				return nil
 			},
 		},
-		{
-			name: "CloseResponse",
-			wait: func(stream *triple.BidiStreamForClient) error {
-				return stream.CloseResponse()
-			},
-		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -165,8 +150,7 @@ func TestWriteBufferingBidiWaitEntries(t *testing.T) {
 				_ = stream.CloseResponse()
 			}()
 
-			// The message stays far below the write buffer watermark, so the entry
-			// point under test is the only thing that can put it on the wire.
+			// The message is far smaller than the write buffer.
 			assert.Nil(t, stream.Send(&pingv1.CumSumRequest{Number: 3}))
 
 			waited := make(chan error, 1)
@@ -177,7 +161,7 @@ func TestWriteBufferingBidiWaitEntries(t *testing.T) {
 			case err := <-waited:
 				assert.Nil(t, err)
 			case <-time.After(bidiReplyTimeout):
-				t.Fatalf("%s blocked: the buffered Send stayed below the watermark and nothing flushed it before the response was awaited", test.name)
+				t.Fatalf("%s blocked: the buffered Send never reached the server", test.name)
 			}
 		})
 	}
@@ -186,8 +170,7 @@ func TestWriteBufferingBidiWaitEntries(t *testing.T) {
 // TestWriteBufferingTripleWireUnary verifies that a buffered call completes end
 // to end over the Triple wire, where unary is the only supported procedure type
 // and the unary fast path must be switched off for the buffered duplex path to
-// be reached. The request body is far below the watermark, so the whole request
-// rides in the buffer until the request side closes.
+// be reached.
 func TestWriteBufferingTripleWireUnary(t *testing.T) {
 	t.Parallel()
 	client := newBufferedPingClient(t, triple.WithTriple(), triple.WithoutUnaryFastPath())

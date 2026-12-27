@@ -144,6 +144,7 @@ func (h *tripleHandler) NewConn(
 		h.CompressionPools,
 		contentEncoding,
 		acceptEncoding,
+		h.CompressAcceptedResponses,
 	)
 	if failed == nil {
 		version := getHeaderCanonical(request.Header, tripleHeaderProtocolVersion)
@@ -212,6 +213,7 @@ func (h *tripleHandler) NewConn(
 			sendMaxBytes:     h.SendMaxBytes,
 		},
 		unmarshaler: tripleUnaryUnmarshaler{
+			ctx:             request.Context(),
 			reader:          requestBody,
 			codec:           codecSession,
 			compressionPool: h.CompressionPools.Get(requestCompression),
@@ -270,35 +272,22 @@ func (c *tripleClient) NewConn(
 		}
 	}
 	var call unaryClientCall
-	var streamWriter io.Writer
-	var writeBuffer *streamBufferWriter
 	if spec.StreamType == StreamTypeUnary && c.UnaryFastPath {
 		// Unary fast path: no io.Pipe, no per-request goroutine. Streaming
 		// calls always keep using duplexHTTPCall.
 		call = newUnaryFastPathCall(ctx, c.HTTPClient, c.URL, spec, header, c.BufferPool)
-		streamWriter = call
 	} else {
-		call = newDuplexHTTPCall(ctx, c.HTTPClient, c.URL, spec, header)
-		streamWriter = call
-		if c.WriteBuffering {
-			// Aggregate small streamed messages to amortize the per-Send
-			// io.Pipe handshake. The gRPC wire client (protocol_grpc.go)
-			// buffers the same way; the unary fast path above is left
-			// unbuffered.
-			writeBuffer = newStreamBufferWriter(call)
-			streamWriter = writeBuffer
-		}
+		call = newDuplexHTTPCall(ctx, c.HTTPClient, c.URL, spec, header, c.WriteBuffering)
 	}
 	unaryConn := &tripleUnaryClientConn{
 		spec:             spec,
 		peer:             c.Peer(),
 		call:             call,
-		writeBuffer:      writeBuffer,
 		compressionPools: c.CompressionPools,
 		bufferPool:       c.BufferPool,
 		marshaler: tripleUnaryRequestMarshaler{
 			tripleUnaryMarshaler: tripleUnaryMarshaler{
-				writer:           streamWriter,
+				writer:           call,
 				codec:            c.Codec,
 				compressMinBytes: c.CompressMinBytes,
 				compressionName:  c.CompressionName,
@@ -325,7 +314,6 @@ type tripleUnaryClientConn struct {
 	spec             Spec
 	peer             Peer
 	call             unaryClientCall
-	writeBuffer      *streamBufferWriter
 	compressionPools readOnlyCompressionPools
 	bufferPool       *bufferPool
 	marshaler        tripleUnaryRequestMarshaler
@@ -354,41 +342,10 @@ func (cc *tripleUnaryClientConn) RequestHeader() http.Header {
 }
 
 func (cc *tripleUnaryClientConn) CloseRequest() error {
-	// Flush and seal the write buffer before the write side closes. Sealing
-	// means a concurrent Send is no longer accepted into the buffer and fails
-	// with io.EOF instead. No-op when write buffering is disabled.
-	var flushErr error
-	if cc.writeBuffer != nil {
-		flushErr = cc.writeBuffer.Close()
-	}
-	// CloseWrite runs even if the flush failed: the write side must always be
-	// closed so the peer does not wait on it.
-	closeErr := cc.call.CloseWrite()
-	if flushErr != nil && !errors.Is(flushErr, io.EOF) {
-		return flushErr
-	}
-	return closeErr
-}
-
-// flushBeforeWait pushes buffered request bytes to the wire before the caller
-// blocks on the response side. Small Sends stay in the write buffer until the
-// watermark or CloseRequest, so without this a stream whose messages all fit in
-// the buffer would never issue its HTTP request and BlockUntilResponseReady
-// would wait forever. No-op when write buffering is off, and flushing an empty
-// buffer is a no-op too.
-func (cc *tripleUnaryClientConn) flushBeforeWait() {
-	if cc.writeBuffer == nil {
-		return
-	}
-	if err := cc.writeBuffer.Flush(); err != nil && !errors.Is(err, io.EOF) {
-		// A closed request pipe can accompany a server response. Preserve
-		// the response status instead of replacing it with the write-side EOF.
-		cc.call.SetError(err)
-	}
+	return cc.call.CloseWrite()
 }
 
 func (cc *tripleUnaryClientConn) Receive(msg any) error {
-	cc.flushBeforeWait()
 	cc.call.BlockUntilResponseReady()
 	if err := cc.unmarshaler.Unmarshal(msg); err != nil {
 		return err
@@ -397,19 +354,16 @@ func (cc *tripleUnaryClientConn) Receive(msg any) error {
 }
 
 func (cc *tripleUnaryClientConn) ResponseHeader() http.Header {
-	cc.flushBeforeWait()
 	cc.call.BlockUntilResponseReady()
 	return cc.responseHeader
 }
 
 func (cc *tripleUnaryClientConn) ResponseTrailer() http.Header {
-	cc.flushBeforeWait()
 	cc.call.BlockUntilResponseReady()
 	return cc.responseTrailer
 }
 
 func (cc *tripleUnaryClientConn) CloseResponse() error {
-	cc.flushBeforeWait()
 	return cc.call.CloseRead()
 }
 
@@ -576,7 +530,7 @@ func (m *tripleUnaryMarshaler) Marshal(message any) *Error {
 // marshalAndWrite serializes message into a pooled *bytes.Buffer, compressing if
 // necessary, and writes it.
 func (m *tripleUnaryMarshaler) marshalAndWrite(message any, appender marshalAppender) *Error {
-	buffer, err := marshalToPool(m.bufferPool, appender, message)
+	buffer, err := marshalToPool(m.bufferPool, appender, message, 0)
 	if err != nil {
 		return err
 	}
@@ -628,6 +582,9 @@ func (m *tripleUnaryRequestMarshaler) Marshal(message any) *Error {
 }
 
 type tripleUnaryUnmarshaler struct {
+	// ctx is the request context on the handler side, used to report reads cut
+	// off by the end of the call; see peerEndedError. Unset on the client.
+	ctx             context.Context
 	reader          io.Reader
 	codec           Codec
 	compressionPool *compressionPool
@@ -661,12 +618,18 @@ func (u *tripleUnaryUnmarshaler) UnmarshalFunc(message any, unmarshal func([]byt
 		if readMaxBytesErr := asMaxBytesError(err, "read first %d bytes of message", bytesRead); readMaxBytesErr != nil {
 			return readMaxBytesErr
 		}
+		if tripleErr := peerEndedError(u.ctx, err); tripleErr != nil {
+			return tripleErr
+		}
 		return errorf(CodeUnknown, "read message: %w", err)
 	}
 	if u.readMaxBytes > 0 && bytesRead > int64(u.readMaxBytes) {
 		// Attempt to read to end in order to allow connection re-use
 		discardedBytes, err := io.Copy(io.Discard, u.reader)
 		if err != nil {
+			if tripleErr := peerEndedError(u.ctx, err); tripleErr != nil {
+				return tripleErr
+			}
 			return errorf(CodeResourceExhausted, "message is larger than configured max %d - unable to determine message size: %w", u.readMaxBytes, err)
 		}
 		return errorf(CodeResourceExhausted, "message size %d is larger than configured max %d", bytesRead+discardedBytes, u.readMaxBytes)

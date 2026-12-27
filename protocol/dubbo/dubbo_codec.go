@@ -19,6 +19,7 @@ package dubbo
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strconv"
@@ -41,6 +42,7 @@ import (
 	invct "dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
 	"dubbo.apache.org/dubbo-go/v3/remoting"
+	"dubbo.apache.org/dubbo-go/v3/serialization"
 )
 
 // SerialID serial ID
@@ -49,13 +51,26 @@ type SerialID byte
 func init() {
 	codec := &DubboCodec{}
 	remoting.RegistryCodec("dubbo", codec)
+	remoting.MustRegisterCodec(remoting.CodecRegistration{Protocol: "dubbo", Name: "dubbo", New: newConfiguredDubboCodec})
 }
 
 // DubboCodec  implements remoting.Codec
-type DubboCodec struct{}
+type DubboCodec struct {
+	resources      *serialization.Resources
+	serializers    map[byte]impl.Serializer
+	names          map[string]byte
+	selectedID     byte
+	sendSerializer impl.Serializer
+}
 
 // EncodeRequest encodes request for transport
 func (c *DubboCodec) EncodeRequest(request *remoting.Request) (*bytes.Buffer, error) {
+	if c.resources.HasClosers() {
+		if !c.resources.Begin() {
+			return nil, fmt.Errorf("dubbo codec is closed")
+		}
+		defer c.resources.End()
+	}
 	if request.Event {
 		return c.encodeHeartbeatRequest(request)
 	}
@@ -83,11 +98,14 @@ func (c *DubboCodec) EncodeRequest(request *remoting.Request) (*bytes.Buffer, er
 
 	header := impl.DubboHeader{}
 	serialization := invocation.GetAttachmentWithDefaultValue(constant.SerializationKey, constant.Hessian2Serialization)
-	if serialization == constant.ProtobufSerialization {
+	if c.serializers != nil {
+		header.SerialID = c.selectedID
+	} else if serialization == constant.ProtobufSerialization {
 		header.SerialID = constant.SProto
 	} else {
 		header.SerialID = constant.SHessian2
 	}
+
 	header.ID = request.ID
 	if request.TwoWay {
 		header.Type = impl.PackageRequest_TwoWay
@@ -100,10 +118,10 @@ func (c *DubboCodec) EncodeRequest(request *remoting.Request) (*bytes.Buffer, er
 		Service: svc,
 		Body:    impl.NewRequestPayload(invocation.Arguments(), invocation.Attachments()),
 		Err:     nil,
-		Codec:   impl.NewDubboCodec(nil),
+		Codec:   c.newPackage(nil).Codec,
 	}
 
-	if err := impl.LoadSerializer(pkg); err != nil {
+	if err := c.loadSerializer(pkg); err != nil {
 		return nil, perrors.WithStack(err)
 	}
 
@@ -114,7 +132,7 @@ func (c *DubboCodec) EncodeRequest(request *remoting.Request) (*bytes.Buffer, er
 func (c *DubboCodec) encodeHeartbeatRequest(request *remoting.Request) (*bytes.Buffer, error) {
 	header := impl.DubboHeader{
 		Type:     impl.PackageHeartbeat,
-		SerialID: constant.SHessian2,
+		SerialID: c.heartbeatID(),
 		ID:       request.ID,
 	}
 
@@ -123,10 +141,10 @@ func (c *DubboCodec) encodeHeartbeatRequest(request *remoting.Request) (*bytes.B
 		Service: impl.Service{},
 		Body:    impl.NewRequestPayload([]any{}, nil),
 		Err:     nil,
-		Codec:   impl.NewDubboCodec(nil),
+		Codec:   c.newPackage(nil).Codec,
 	}
 
-	if err := impl.LoadSerializer(pkg); err != nil {
+	if err := c.loadSerializer(pkg); err != nil {
 		return nil, err
 	}
 	return pkg.Marshal()
@@ -134,6 +152,12 @@ func (c *DubboCodec) encodeHeartbeatRequest(request *remoting.Request) (*bytes.B
 
 // EncodeResponse encodes response
 func (c *DubboCodec) EncodeResponse(response *remoting.Response) (*bytes.Buffer, error) {
+	if c.resources.HasClosers() {
+		if !c.resources.Begin() {
+			return nil, fmt.Errorf("dubbo codec is closed")
+		}
+		defer c.resources.End()
+	}
 	ptype := impl.PackageResponse
 	if response.IsHeartbeat() {
 		ptype = impl.PackageHeartbeat
@@ -151,14 +175,29 @@ func (c *DubboCodec) EncodeResponse(response *remoting.Response) (*bytes.Buffer,
 		if err != nil {
 			return nil, err
 		}
-		resp.Body = &impl.ResponsePayload{
+		payload := &impl.ResponsePayload{
 			RspObj:      rpcResult.Rest,
 			Exception:   rpcResult.Err,
 			Attachments: rpcResult.Attrs,
 		}
+		// Only doHandleRequest creates a serviceError, at the top level of the
+		// result, so a direct type assertion is enough and an errors.As would
+		// also match one wrapped by some other path.
+		if se, ok := rpcResult.Err.(*serviceError); ok {
+			resp.Header.ResponseStatus = impl.Response_SERVICE_ERROR
+			payload.Exception = se.cause
+		}
+		resp.Body = payload
 	}
 
-	codec := impl.NewDubboCodec(nil)
+	codec := c.newPackage(nil).Codec
+	if c.serializers != nil {
+		serializer, ok := c.serializers[resp.Header.SerialID]
+		if !ok {
+			return nil, fmt.Errorf("unsupported response serialization ID %d", resp.Header.SerialID)
+		}
+		codec.SetSerializer(serializer)
+	}
 
 	pkg, err := codec.Encode(*resp)
 	if err != nil {
@@ -167,6 +206,17 @@ func (c *DubboCodec) EncodeResponse(response *remoting.Response) (*bytes.Buffer,
 
 	return bytes.NewBuffer(pkg), nil
 }
+
+// serviceError is a provider failure that Java Dubbo throws out of the filter
+// chain, such as an ExecuteLimitFilter rejection. The codec writes it as a
+// SERVICE_ERROR response whose body is a string, as Java's
+// HeaderExchangeHandler does, so Java consumers fail over to another provider.
+// The string is the error text only; Java writes StringUtils.toString of the
+// exception, with its class name and stack trace.
+type serviceError struct{ cause error }
+
+func (e *serviceError) Error() string { return e.cause.Error() }
+func (e *serviceError) Unwrap() error { return e.cause }
 
 func rpcResultFromResponse(value any) (result.RPCResult, error) {
 	switch rpcResult := value.(type) {
@@ -184,10 +234,24 @@ func rpcResultFromResponse(value any) (result.RPCResult, error) {
 
 // Decode data, including request and response.
 func (c *DubboCodec) Decode(data []byte) (*remoting.DecodeResult, int, error) {
+	if c.resources.HasClosers() {
+		if !c.resources.Begin() {
+			return nil, 0, fmt.Errorf("dubbo codec is closed")
+		}
+		defer c.resources.End()
+	}
 	dataLen := len(data)
 	if dataLen < impl.HEADER_LENGTH { // check whether header bytes is enough or not
 		return nil, 0, nil
 	}
+
+	// Limit the reader's copy to the first frame. Keep only the header for partial frames.
+	frameLen := impl.HEADER_LENGTH + uint64(binary.BigEndian.Uint32(data[12:]))
+	if frameLen > uint64(dataLen) {
+		frameLen = impl.HEADER_LENGTH
+	}
+	data = data[:frameLen]
+
 	if c.isRequest(data) {
 		req, length, err := c.decodeRequest(data)
 		if err != nil {
@@ -217,7 +281,7 @@ func (c *DubboCodec) isRequest(data []byte) bool {
 func (c *DubboCodec) decodeRequest(data []byte) (*remoting.Request, int, error) {
 	var request *remoting.Request
 	buf := bytes.NewBuffer(data)
-	pkg := impl.NewDubboPackage(buf)
+	pkg := c.newPackage(buf)
 	pkg.SetBody(make([]any, 7))
 	err := pkg.Unmarshal()
 	if err != nil {
@@ -268,7 +332,7 @@ func (c *DubboCodec) decodeRequest(data []byte) (*remoting.Request, int, error) 
 // decode response
 func (c *DubboCodec) decodeResponse(data []byte) (*remoting.Response, int, error) {
 	buf := bytes.NewBuffer(data)
-	pkg := impl.NewDubboPackage(buf)
+	pkg := c.newPackage(buf)
 	err := pkg.Unmarshal()
 	if err != nil {
 		// if the data is very big, so the receive need much times.
@@ -327,21 +391,58 @@ func (c *DubboCodec) decodeResponse(data []byte) (*remoting.Response, int, error
 	return response, hessian.HEADER_LENGTH + pkg.Header.BodyLen, nil
 }
 
+func (c *DubboCodec) loadSerializer(p *impl.DubboPackage) error {
+	if c.serializers == nil {
+		return impl.LoadSerializer(p)
+	}
+	serializer, ok := c.serializers[p.Header.SerialID]
+	if p.Header.SerialID == c.selectedID {
+		serializer, ok = c.sendSerializer, true
+	}
+	if !ok {
+		return fmt.Errorf("unsupported serialization ID %d", p.Header.SerialID)
+	}
+	p.SetSerializer(serializer)
+	return nil
+}
+func (c *DubboCodec) heartbeatID() byte {
+	if c.selectedID != 0 {
+		return c.selectedID
+	}
+	return constant.SHessian2
+}
+
+func (c *DubboCodec) Close() error { return c.resources.Close() }
+
+func (c *DubboCodec) newPackage(data *bytes.Buffer) *impl.DubboPackage {
+	if c.serializers == nil {
+		return impl.NewDubboPackage(data)
+	}
+	return impl.NewDubboPackageWithSerializers(data, c.serializers)
+}
+
 // responseExceptionKind returns the failure kind declared by the status of a
 // Dubbo response that carries an exception. The kind is reported to metrics
 // through remoting.Response.Kind, so the decoded exception itself is unchanged.
 //
-// The mapping follows the Dubbo response status semantics:
+// Java consumers turn every status other than OK, the timeouts and
+// SERIALIZATION_ERROR into RpcException.NETWORK_EXCEPTION, which MetricsSupport
+// counts as a network failure. The mapping follows that where the status names
+// no more precise category:
 //   - OK with an exception payload (RESPONSE_WITH_EXCEPTION) is thrown by the
 //     provider application: business.
 //   - CLIENT_TIMEOUT / SERVER_TIMEOUT: timeout.
+//   - SERIALIZATION_ERROR: codec, as Java's SERIALIZATION_EXCEPTION.
+//   - SERVICE_ERROR and SERVER_THREADPOOL_EXHAUSTED_ERROR: network, as in Java.
+//     SERVICE_ERROR covers any provider framework failure thrown before the
+//     application result exists, such as an execute limit rejection, an invalid
+//     token or a missing exporter, not only limits.
+//
+// Deliberate deviations from Java, which counts all of these as network:
+//   - BAD_REQUEST / BAD_RESPONSE: codec, because the peer failed to decode the
+//     request or encode the response.
 //   - SERVICE_NOT_FOUND: service unavailable.
-//   - SERIALIZATION_ERROR, BAD_REQUEST / BAD_RESPONSE: the peer failed to
-//     (de)serialize: codec. Java reports SERIALIZATION_ERROR as
-//     RpcException.SERIALIZATION_EXCEPTION.
-//   - SERVICE_ERROR, SERVER_ERROR, CLIENT_ERROR and unknown statuses stay
-//     unclassified, because Java providers also report framework failures such
-//     as a missing exporter as SERVICE_ERROR.
+//   - SERVER_ERROR, CLIENT_ERROR and unknown statuses: unclassified.
 func responseExceptionKind(status uint8) rpcerror.Kind {
 	switch status {
 	case impl.Response_OK:
@@ -352,6 +453,8 @@ func responseExceptionKind(status uint8) rpcerror.Kind {
 		return rpcerror.KindServiceUnavailable
 	case impl.Response_SERIALIZATION_ERROR, impl.Response_BAD_REQUEST, impl.Response_BAD_RESPONSE:
 		return rpcerror.KindCodec
+	case impl.Response_SERVICE_ERROR, impl.Response_SERVER_THREADPOOL_EXHAUSTED_ERROR:
+		return rpcerror.KindNetwork
 	default:
 		return rpcerror.KindUnknown
 	}

@@ -40,14 +40,18 @@ type streamEnd struct {
 	err    error
 	notify func(error)
 	stop   func() bool
+	// message observes each message of the stream; it may be nil.
+	message func(sent bool)
 }
 
 type streamEndKey struct{}
 
 // openStream opens a client stream with open and, once it is open, hands its
-// end to the observers that watch the stream of invocation.
+// end to the observers that watch the stream of invocation. Its messages go to
+// the observers of invocation from the start, since opening a server stream
+// already sends the request.
 func openStream(ctx context.Context, invocation base.Invocation, open func(context.Context) (any, error)) (any, error) {
-	end := &streamEnd{}
+	end := &streamEnd{message: base.StreamMessageObserver(ctx, invocation)}
 	ctx = context.WithValue(ctx, streamEndKey{}, end)
 	stream, err := open(ctx)
 	if err == nil {
@@ -91,6 +95,12 @@ func (e *streamEnd) finish(err error) {
 	}
 }
 
+func (e *streamEnd) observe(sent bool) {
+	if e.message != nil {
+		e.message(sent)
+	}
+}
+
 // contextError reports the end of ctx with the code that the stream itself
 // returns for it.
 func contextError(ctx context.Context) error {
@@ -102,7 +112,8 @@ func contextError(ctx context.Context) error {
 }
 
 // streamEndInterceptor wraps the connection of each client stream opened by
-// openStream so that its end is observed. Unary calls pass through unchanged.
+// openStream so that its messages and its end are observed. Unary calls pass
+// through unchanged.
 type streamEndInterceptor struct{}
 
 func (streamEndInterceptor) WrapUnary(next tri.UnaryFunc) tri.UnaryFunc { return next }
@@ -135,7 +146,12 @@ type endObservedConn struct {
 // status then comes from Receive.
 func (c *endObservedConn) Send(msg any) error {
 	err := c.StreamingClientConn.Send(msg)
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err == nil {
+		// Sending nil only flushes the request headers.
+		if msg != nil {
+			c.end.observe(true)
+		}
+	} else if !errors.Is(err, io.EOF) {
 		c.end.finish(err)
 	}
 	return err
@@ -151,7 +167,9 @@ func (c *endObservedConn) CloseRequest() error {
 
 func (c *endObservedConn) Receive(msg any) error {
 	err := c.StreamingClientConn.Receive(msg)
-	if errors.Is(err, io.EOF) {
+	if err == nil {
+		c.end.observe(false)
+	} else if errors.Is(err, io.EOF) {
 		c.end.finish(nil)
 	} else if err != nil {
 		c.end.finish(err)

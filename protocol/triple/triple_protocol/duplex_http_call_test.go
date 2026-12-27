@@ -16,6 +16,7 @@ package triple_protocol
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -43,6 +44,7 @@ func newTestDuplexClientCall(t *testing.T, client HTTPClient, serverURL *url.URL
 		serverURL,
 		Spec{StreamType: StreamTypeClient, Procedure: "/triple.test.v1.RaceService/Sum"},
 		http.Header{},
+		false,
 	)
 	// makeRequest dereferences validateResponse, so it must be set.
 	call.SetValidateResponse(func(*http.Response) *Error { return nil })
@@ -191,6 +193,7 @@ func TestDuplexHTTPCallCloseReadDoesNotDrainResponseBody(t *testing.T) {
 	body := newBlockingReadCloser()
 	call := &duplexHTTPCall{
 		ctx:           context.Background(),
+		cancelRequest: func() {},
 		responseReady: make(chan struct{}),
 		response: &http.Response{
 			Body:    body,
@@ -263,4 +266,103 @@ func (b *blockingReadCloser) unblock() {
 	b.unblockOnce.Do(func() {
 		close(b.readUnblock)
 	})
+}
+
+// TestDuplexHTTPCallReleasesRequestContext verifies that the request context
+// derived for a call is released once the response ends or the request fails,
+// so calls that never close their read side do not keep it registered with a
+// long-lived parent.
+func TestDuplexHTTPCallReleasesRequestContext(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		do   func(*http.Request) (*http.Response, error)
+	}{
+		{"response ends", func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, ProtoMajor: 2}, nil
+		}},
+		{"request fails", func(*http.Request) (*http.Response, error) {
+			return nil, io.ErrUnexpectedEOF
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			call := newDuplexHTTPCall(t.Context(), &behaviorHTTPClient{do: test.do},
+				&url.URL{Scheme: "http", Host: "example.com"},
+				Spec{StreamType: StreamTypeServer, Procedure: "/triple.test.v1.RaceService/Sum"},
+				http.Header{}, false)
+			call.SetValidateResponse(func(*http.Response) *Error { return nil })
+			assert.Nil(t, call.CloseWrite())
+			_, err := call.Read(make([]byte, 1))
+			assert.NotNil(t, err)
+			assert.NotNil(t, call.request.Context().Err(), assert.Sprintf("the request context is still live"))
+		})
+	}
+}
+
+// TestDuplexHTTPCallCloseWriteAfterContextEnds covers a consumer whose
+// context ends before it closes the request side: CloseWrite must report the
+// context error and fail the request body, so the transport resets the stream
+// instead of ending the request normally.
+func TestDuplexHTTPCallCloseWriteAfterContextEnds(t *testing.T) {
+	t.Parallel()
+	for _, writeBuffering := range []bool{false, true} {
+		for _, end := range []struct {
+			name string
+			code Code
+			ctx  func(context.Context) (context.Context, context.CancelFunc)
+		}{
+			{"canceled", CodeCanceled, context.WithCancel},
+			{"deadline", CodeDeadlineExceeded, func(ctx context.Context) (context.Context, context.CancelFunc) {
+				return context.WithTimeout(ctx, 50*time.Millisecond)
+			}},
+		} {
+			t.Run(fmt.Sprintf("%s/buffering=%v", end.name, writeBuffering), func(t *testing.T) {
+				t.Parallel()
+				gotFirst := make(chan struct{})
+				bodyEnd := make(chan error, 1)
+				// The stub transport keeps reading the request body after ctx
+				// ends, unlike a real transport, which may reset the stream on
+				// its own.
+				client := &behaviorHTTPClient{do: func(req *http.Request) (*http.Response, error) {
+					go func() {
+						buf := make([]byte, 1024)
+						_, err := req.Body.Read(buf)
+						close(gotFirst)
+						for err == nil {
+							_, err = req.Body.Read(buf)
+						}
+						bodyEnd <- err
+					}()
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, ProtoMajor: 2}, nil
+				}}
+				ctx, cancel := end.ctx(t.Context())
+				defer cancel()
+				call := newDuplexHTTPCall(ctx, client, &url.URL{Scheme: "http", Host: "example.com"},
+					Spec{StreamType: StreamTypeClient, Procedure: "/triple.test.v1.RaceService/Sum"},
+					http.Header{}, writeBuffering)
+				call.SetValidateResponse(func(*http.Response) *Error { return nil })
+				_, err := call.Write([]byte("first"))
+				assert.Nil(t, err)
+				select {
+				case <-gotFirst:
+				case <-time.After(closeTestTimeout):
+					t.Fatal("the transport never read the first message")
+				}
+
+				if end.code == CodeCanceled {
+					cancel()
+				}
+				<-ctx.Done()
+				err = call.CloseWrite()
+				assert.Equal(t, CodeOf(err), end.code)
+				select {
+				case bodyErr := <-bodyEnd:
+					assert.Equal(t, CodeOf(bodyErr), end.code)
+				case <-time.After(closeTestTimeout):
+					t.Fatal("the request body never ended")
+				}
+			})
+		}
+	}
 }

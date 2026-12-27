@@ -109,6 +109,8 @@ const (
 	AccessLogFilterKey                   = "accesslog"
 	ActiveFilterKey                      = "active"
 	AdaptiveServiceProviderFilterKey     = "padasvc"
+	AdaptiveLoadBalanceConsumerFilterKey = "cadaptivelb"
+	AdaptiveLoadBalanceProviderFilterKey = "padaptivelb"
 	AuthConsumerFilterKey                = "sign"
 	AuthProviderFilterKey                = "auth"
 	EchoFilterKey                        = "echo"
@@ -152,7 +154,7 @@ const (
 	TPSLimitRateKey                    = "tps.limit.rate"
 	DefaultTPSLimitRate                = -1
 	TPSLimitIntervalKey                = "tps.limit.interval"
-	DefaultTPSLimitInterval            = -1
+	DefaultTPSLimitInterval            = 60000 // milliseconds, as in Dubbo Java
 	TPSLimitStrategyKey                = "tps.limit.strategy"
 	ExecuteLimitKey                    = "execute.limit"
 	DefaultExecuteLimit                = "-1"
@@ -470,6 +472,15 @@ const (
 	AdaptiveServiceInflightKey  = "adaptive-service.inflight"
 	AdaptiveServiceEnabledKey   = "adaptive-service.enabled"
 	AdaptiveServiceIsEnabled    = "1"
+)
+
+// Adaptive load balance, wire-compatible with Dubbo Java
+const (
+	// AdaptiveLoadBalanceAttachmentKey asks a provider for its load in a request
+	// and carries the load back in the response.
+	AdaptiveLoadBalanceAttachmentKey = "lb_adaptive"
+	// AdaptiveLoadBalanceRequestValue is the request value Dubbo Java sends.
+	AdaptiveLoadBalanceRequestValue = "mem,load"
 )
 
 // reflection service

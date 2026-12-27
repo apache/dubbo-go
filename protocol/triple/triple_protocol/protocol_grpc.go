@@ -26,11 +26,22 @@ import (
 	"math"
 	"net/http"
 	"net/textproto"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
+)
+
+import (
+	hessian "github.com/apache/dubbo-go-hessian2"
+
+	"github.com/dubbogo/gost/log/logger"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 import (
@@ -46,6 +57,10 @@ const (
 	grpcHeaderMessage           = "Grpc-Message"
 	grpcHeaderDetails           = "Grpc-Status-Details-Bin"
 
+	// grpcTrailerStatusKey is the response header key that net/http sends as
+	// the Grpc-Status trailer.
+	grpcTrailerStatusKey = http.TrailerPrefix + grpcHeaderStatus
+
 	grpcFlagEnvelopeTrailer = 0b10000000
 
 	grpcTimeoutMaxHours = math.MaxInt64 / int64(time.Hour) // how many hours fit into a time.Duration?
@@ -53,6 +68,15 @@ const (
 
 	grpcContentTypeDefault = "application/grpc"
 	grpcContentTypePrefix  = grpcContentTypeDefault + "+"
+)
+
+// Dubbo Triple exception response header and status mapping.
+const (
+	triHeaderExceptionCode = "Tri-Exception-Code"
+
+	// Dubbo Java writes RpcException.BIZ_EXCEPTION (3) in tri-exception-code
+	// when TriRpcStatus.getStatus(throwable).code is UNKNOWN.
+	dubboJavaBizExceptionCode = 3
 )
 
 var (
@@ -168,6 +192,7 @@ func (g *grpcHandler) NewConn(
 		g.CompressionPools,
 		getHeaderCanonical(request.Header, grpcHeaderCompression),
 		getHeaderCanonical(request.Header, grpcHeaderAcceptCompression),
+		g.CompressAcceptedResponses,
 	)
 	if failed == nil {
 		failed = checkServerStreamsCanFlush(g.Spec, responseWriter)
@@ -185,8 +210,23 @@ func (g *grpcHandler) NewConn(
 	header := responseWriter.Header()
 	header[headerContentType] = []string{getHeaderCanonical(request.Header, headerContentType)}
 	header[grpcHeaderAcceptCompression] = []string{g.CompressionPools.CommaSeparatedNames()}
+	if request.ProtoMajor == 2 {
+		// Leave out the headers net/http adds by itself, which gRPC clients do
+		// not read: a Date, and a Content-Length for a response that is
+		// complete when the handler returns.
+		header[headerDate] = nil
+		header[headerContentLength] = nil
+	}
+	// A unary response has a single message, so announce its compression only
+	// once that message turns out to be compressed. Streams may compress a
+	// later message after the headers are sent, so they announce it upfront.
+	var encodingHeader http.Header
 	if responseCompression != compressionIdentity {
-		header[grpcHeaderCompression] = []string{responseCompression}
+		if g.Spec.StreamType&StreamTypeServer == 0 {
+			encodingHeader = header
+		} else {
+			header[grpcHeaderCompression] = []string{responseCompression}
+		}
 	}
 
 	// content-type -> codecName -> codec
@@ -205,8 +245,9 @@ func (g *grpcHandler) NewConn(
 			Addr:     request.RemoteAddr,
 			Protocol: protocolName,
 		},
-		bufferPool: g.BufferPool,
-		protobuf:   g.Codecs.Protobuf(), // for errors
+		bufferPool:  g.BufferPool,
+		protobuf:    g.Codecs.Protobuf(), // for errors
+		sendTimeout: streamSendTimeout(g.Spec, g.StreamSendTimeout),
 		marshaler: grpcMarshaler{
 			envelopeWriter: envelopeWriter{
 				writer:           responseWriter,
@@ -216,6 +257,9 @@ func (g *grpcHandler) NewConn(
 				compressMinBytes: g.CompressMinBytes,
 				bufferPool:       g.BufferPool,
 				sendMaxBytes:     g.SendMaxBytes,
+				encodingHeader:   encodingHeader,
+				encodingKey:      grpcHeaderCompression,
+				encodingName:     responseCompression,
 			},
 		},
 		responseWriter:  responseWriter,
@@ -224,6 +268,7 @@ func (g *grpcHandler) NewConn(
 		request:         request,
 		unmarshaler: grpcUnmarshaler{
 			envelopeReader: envelopeReader{
+				ctx:             request.Context(),
 				reader:          request.Body,
 				codec:           codec,
 				backupCodec:     backupCodec,
@@ -286,8 +331,6 @@ func (g *grpcClient) NewConn(
 		}
 	}
 	var call unaryClientCall
-	var streamWriter io.Writer
-	var writeBuffer *streamBufferWriter
 	if spec.StreamType == StreamTypeUnary && g.UnaryFastPath {
 		// Unary fast path: no io.Pipe, no per-request goroutine. Streaming
 		// calls always keep using duplexHTTPCall.
@@ -299,28 +342,19 @@ func (g *grpcClient) NewConn(
 			header,
 			g.BufferPool,
 		)
-		streamWriter = call
 	} else {
-		call = newDuplexHTTPCall(ctx, g.HTTPClient, g.URL, spec, header)
-		streamWriter = call
-		if g.WriteBuffering {
-			// Aggregate small streamed messages so a burst of Sends pays the
-			// io.Pipe handshake once per batch instead of once per message.
-			writeBuffer = newStreamBufferWriter(call)
-			streamWriter = writeBuffer
-		}
+		call = newDuplexHTTPCall(ctx, g.HTTPClient, g.URL, spec, header, g.WriteBuffering)
 	}
 	conn := &grpcClientConn{
 		spec:             spec,
 		peer:             g.Peer(),
 		call:             call,
-		writeBuffer:      writeBuffer,
 		compressionPools: g.CompressionPools,
 		bufferPool:       g.BufferPool,
 		protobuf:         g.Protobuf,
 		marshaler: grpcMarshaler{
 			envelopeWriter: envelopeWriter{
-				writer:           streamWriter,
+				writer:           call,
 				compressionPool:  g.CompressionPools.Get(g.CompressionName),
 				codec:            g.Codec,
 				compressMinBytes: g.CompressMinBytes,
@@ -340,10 +374,17 @@ func (g *grpcClient) NewConn(
 		responseHeader:  make(http.Header),
 		responseTrailer: make(http.Header),
 	}
+	if _, ok := call.(*duplexHTTPCall); ok && spec.StreamType != StreamTypeUnary && g.StreamSendTimeout > 0 {
+		// The send timeout bounds stream Sends only; unary calls have their
+		// own deadline.
+		conn.sendTimeout = g.StreamSendTimeout
+	}
 	call.SetValidateResponse(conn.validateResponse)
 	conn.readTrailers = func(_ *grpcUnmarshaler, call unaryClientCall) http.Header {
 		// To access HTTP trailers, we need to read the body to EOF.
-		_ = discard(call)
+		if !conn.readToEOF {
+			_ = discard(call)
+		}
 		return call.ResponseTrailer()
 	}
 	return wrapClientConnWithCodedErrors(conn)
@@ -354,7 +395,7 @@ type grpcClientConn struct {
 	spec             Spec
 	peer             Peer
 	call             unaryClientCall
-	writeBuffer      *streamBufferWriter
+	sendTimeout      time.Duration
 	compressionPools readOnlyCompressionPools
 	bufferPool       *bufferPool
 	protobuf         Codec // for errors
@@ -362,7 +403,10 @@ type grpcClientConn struct {
 	unmarshaler      grpcUnmarshaler
 	responseHeader   http.Header
 	responseTrailer  http.Header
-	readTrailers     func(*grpcUnmarshaler, unaryClientCall) http.Header
+	// readToEOF records that receiving stopped at the end of the response
+	// body, which leaves nothing to discard before reading the trailers.
+	readToEOF    bool
+	readTrailers func(*grpcUnmarshaler, unaryClientCall) http.Header
 }
 
 func (cc *grpcClientConn) Spec() Spec {
@@ -374,7 +418,14 @@ func (cc *grpcClientConn) Peer() Peer {
 }
 
 func (cc *grpcClientConn) Send(msg any) error {
-	if err := cc.marshaler.Marshal(msg); err != nil {
+	send := func() *Error { return cc.marshaler.Marshal(msg) }
+	var err *Error
+	if call, ok := cc.call.(*duplexHTTPCall); ok && cc.sendTimeout > 0 {
+		err = call.sendWithin(cc.sendTimeout, send)
+	} else {
+		err = send()
+	}
+	if err != nil {
 		return err
 	}
 	return nil // must be a literal nil: nil *Error is a non-nil error
@@ -385,42 +436,14 @@ func (cc *grpcClientConn) RequestHeader() http.Header {
 }
 
 func (cc *grpcClientConn) CloseRequest() error {
-	// Flush and seal the write buffer before the write side closes. Sealing
-	// means a concurrent Send is no longer accepted into the buffer and fails
-	// with io.EOF instead. No-op when write buffering is disabled.
-	var flushErr error
-	if cc.writeBuffer != nil {
-		flushErr = cc.writeBuffer.Close()
-	}
-	// CloseWrite runs even if the flush failed: the write side must always be
-	// closed so the peer does not wait on it.
-	closeErr := cc.call.CloseWrite()
-	if flushErr != nil && !errors.Is(flushErr, io.EOF) {
-		return flushErr
-	}
-	return closeErr
-}
-
-// flushBeforeWait pushes buffered request bytes to the wire before the caller
-// blocks on the response side. Small Sends stay in the write buffer until the
-// watermark or CloseRequest, so without this a stream whose messages all fit in
-// the buffer would never issue its HTTP request and BlockUntilResponseReady
-// would wait forever. No-op when write buffering is off, and flushing an empty
-// buffer is a no-op too.
-func (cc *grpcClientConn) flushBeforeWait() {
-	if cc.writeBuffer == nil {
-		return
-	}
-	if err := cc.writeBuffer.Flush(); err != nil && !errors.Is(err, io.EOF) {
-		// A closed request pipe can accompany a server response. Preserve
-		// the response status instead of replacing it with the write-side EOF.
-		cc.call.SetError(err)
-	}
+	return cc.call.CloseWrite()
 }
 
 func (cc *grpcClientConn) Receive(msg any) error {
-	cc.flushBeforeWait()
 	cc.call.BlockUntilResponseReady()
+	if code, ok := triExceptionCode(cc.responseHeader); ok {
+		return cc.receiveTriException(code)
+	}
 	err := cc.unmarshaler.Unmarshal(msg)
 	if err == nil {
 		return nil
@@ -432,6 +455,7 @@ func (cc *grpcClientConn) Receive(msg any) error {
 		return err
 	}
 	// See if the server sent an explicit error in the HTTP or gRPC-Web trailers.
+	cc.readToEOF = err.err == io.EOF
 	mergeHeaders(
 		cc.responseTrailer,
 		cc.readTrailers(&cc.unmarshaler, cc.call),
@@ -458,25 +482,98 @@ func (cc *grpcClientConn) Receive(msg any) error {
 	return err
 }
 
+func (cc *grpcClientConn) receiveTriException(code Code) error {
+	var decoded remoteException
+	unmarshalErr := cc.unmarshaler.Unmarshal(&decoded)
+	if unmarshalErr != nil && IsWireError(unmarshalErr) {
+		return unmarshalErr
+	}
+	mergeHeaders(
+		cc.responseTrailer,
+		cc.readTrailers(&cc.unmarshaler, cc.call),
+	)
+	if trailerErr := grpcErrorFromTrailer(cc.bufferPool, cc.protobuf, cc.responseTrailer); trailerErr != nil &&
+		!errors.Is(trailerErr, errTrailersWithoutGRPCStatus) {
+		trailerErr.meta = cc.responseHeader.Clone()
+		mergeHeaders(trailerErr.meta, cc.responseTrailer)
+		cc.call.SetError(trailerErr)
+		return trailerErr
+	}
+	var underlying error
+	if unmarshalErr != nil {
+		underlying = fmt.Errorf("decode remote exception: %w", unmarshalErr)
+	} else {
+		underlying = tripleExceptionFromValue(decoded.value, decoded.class)
+	}
+	serverErr := NewWireError(code, underlying)
+	serverErr.meta = cc.responseHeader.Clone()
+	mergeHeaders(serverErr.meta, cc.responseTrailer)
+	cc.call.SetError(serverErr)
+	return serverErr
+}
+
+func triExceptionCode(h http.Header) (Code, bool) {
+	raw := strings.TrimSpace(getHeaderCanonical(h, triHeaderExceptionCode))
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return CodeUnknown, true
+	}
+	if n == 0 {
+		return 0, false
+	}
+	if n == dubboJavaBizExceptionCode {
+		return CodeBizError, true
+	}
+	if n >= int64(minCode) && n <= int64(maxCode) {
+		return Code(n), true
+	}
+	return CodeUnknown, true
+}
+
+func tripleExceptionFromValue(val any, className string) error {
+	if val == nil {
+		return errors.New("remote exception")
+	}
+	if u, ok := val.(*hessian.UnknownException); ok {
+		if u == nil {
+			return errors.New("remote exception")
+		}
+		if class := u.JavaClassName(); class != "" {
+			className = class
+		}
+		return &hessian.GenericException{
+			ExceptionClass:   className,
+			ExceptionMessage: u.DetailMessage,
+		}
+	}
+	if generic, ok := hessian.ToGenericException(val); ok {
+		return generic
+	}
+	if err, ok := val.(error); ok {
+		return err
+	}
+	return fmt.Errorf("got exception: %+v", val)
+}
+
 func (cc *grpcClientConn) ResponseHeader() http.Header {
-	cc.flushBeforeWait()
 	cc.call.BlockUntilResponseReady()
 	return cc.responseHeader
 }
 
 func (cc *grpcClientConn) ResponseTrailer() http.Header {
-	cc.flushBeforeWait()
 	cc.call.BlockUntilResponseReady()
 	return cc.responseTrailer
 }
 
 func (cc *grpcClientConn) CloseResponse() error {
-	cc.flushBeforeWait()
 	err := cc.call.CloseRead()
 	if err != nil {
 		return err
 	}
-	if trailer := cc.call.ResponseTrailer(); len(trailer) > 0 {
+	if trailer := cc.call.ResponseTrailer(); len(trailer) > 0 && !equalHeaders(cc.responseTrailer, trailer) {
 		cc.responseTrailer = trailer.Clone()
 	}
 	return nil
@@ -512,6 +609,7 @@ type grpcHandlerConn struct {
 	wroteToBody     bool
 	request         *http.Request
 	unmarshaler     grpcUnmarshaler
+	sendTimeout     time.Duration
 }
 
 func (hc *grpcHandlerConn) Spec() Spec {
@@ -591,16 +689,100 @@ func IsWhitelistedHeader(hdr string) bool {
 }
 
 func (hc *grpcHandlerConn) Send(msg any) error {
-	defer flushResponseWriter(hc.responseWriter)
-	if !hc.wroteToBody {
-		mergeHeaders(hc.responseWriter.Header(), hc.responseHeader)
-		hc.wroteToBody = true
+	if hc.sendTimeout > 0 {
+		return hc.sendWithin(msg)
 	}
-	if err := hc.marshaler.Marshal(msg); err != nil {
+	if msg == nil || !hc.sendsOnHandlerReturn() {
+		// The flush sends the headers, so they must announce the compression.
+		hc.marshaler.announceEncoding()
+		defer flushResponseWriter(hc.responseWriter)
+	}
+	if err := hc.writeMessage(msg); err != nil {
 		return err
 	}
 	return nil // must be a literal nil: nil *Error is a non-nil error
 }
+
+// sendsOnHandlerReturn reports whether Send and Close skip their explicit
+// flushes: for the single response message of a unary or client streaming
+// call over HTTP/2. What is not flushed otherwise, such as by SendHeader, a
+// send timeout, or a write larger than net/http's buffer, net/http sends
+// together with the trailers when the handler returns. Over HTTP/1.1 an
+// unflushed response loses its trailers, and HTTP/3 is left as it was, so both
+// flush as before.
+func (hc *grpcHandlerConn) sendsOnHandlerReturn() bool {
+	return hc.spec.StreamType&StreamTypeServer == 0 && hc.request.ProtoMajor == 2 && !hc.web
+}
+
+func (hc *grpcHandlerConn) writeMessage(msg any) *Error {
+	if !hc.wroteToBody {
+		mergeHeaders(hc.responseWriter.Header(), hc.responseHeader)
+		hc.wroteToBody = true
+	}
+	return hc.marshaler.Marshal(msg)
+}
+
+// sendWithin sends msg under a write deadline of hc.sendTimeout. When the
+// deadline passes, the HTTP/2 servers unblock the write and reset the stream;
+// over HTTP/3 the stream is reset here.
+func (hc *grpcHandlerConn) sendWithin(msg any) error {
+	hc.marshaler.announceEncoding()
+	controller := http.NewResponseController(hc.responseWriter)
+	deadline := time.Now().Add(hc.sendTimeout)
+	if err := controller.SetWriteDeadline(deadline); err != nil {
+		if !errors.Is(err, http.ErrNotSupported) {
+			return errorf(CodeInternal, "set stream send deadline: %w", err)
+		}
+		warnSendTimeoutUnsupported.Do(func() {
+			logger.Warnf("[Triple][Handler] stream send timeout is not enforced: the response writer does not support write deadlines")
+		})
+		defer flushResponseWriter(hc.responseWriter)
+		if err := hc.writeMessage(msg); err != nil {
+			return err
+		}
+		return nil
+	}
+	err := hc.writeMessage(msg)
+	if err == nil {
+		if flushErr := controller.Flush(); flushErr != nil && !errors.Is(flushErr, http.ErrNotSupported) {
+			err = errorf(CodeUnknown, "flush message: %w", flushErr)
+		}
+	}
+	// Only a write the deadline interrupted is a timeout; a peer reset or a
+	// codec error keeps its own code.
+	if err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+		hc.resetHTTP3Stream()
+		return errorf(CodeDeadlineExceeded, "stream send timed out after %v", hc.sendTimeout)
+	}
+	_ = controller.SetWriteDeadline(time.Time{})
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// resetHTTP3Stream resets the stream of an HTTP/3 response, whose write
+// deadline only interrupts the write.
+func (hc *grpcHandlerConn) resetHTTP3Stream() {
+	if streamer, ok := hc.responseWriter.(http3.HTTPStreamer); ok {
+		stream := streamer.HTTPStream()
+		stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeInternalError))
+		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeInternalError))
+	}
+}
+
+// streamSendTimeout returns the send timeout that applies to calls of spec:
+// timeout for streams, none for unary calls, which have their own deadline.
+func streamSendTimeout(spec Spec, timeout time.Duration) time.Duration {
+	if spec.StreamType == StreamTypeUnary {
+		return 0
+	}
+	return timeout
+}
+
+// warnSendTimeoutUnsupported logs once that a handler could not enforce its
+// stream send timeout.
+var warnSendTimeoutUnsupported sync.Once
 
 func (hc *grpcHandlerConn) ResponseHeader() http.Header {
 	return hc.responseHeader
@@ -623,10 +805,17 @@ func (hc *grpcHandlerConn) Close(err error) (retErr error) {
 			retErr = closeErr
 		}
 	}()
-	defer flushResponseWriter(hc.responseWriter)
+	if !hc.sendsOnHandlerReturn() {
+		defer flushResponseWriter(hc.responseWriter)
+	}
 	// If we haven't written the headers yet, do so.
 	if !hc.wroteToBody {
 		mergeHeaders(hc.responseWriter.Header(), hc.responseHeader)
+	}
+	if err == nil && hc.wroteToBody && !hc.web && len(hc.responseTrailer) == 0 {
+		// The common successful response: its only trailer is the OK status.
+		hc.responseWriter.Header()[grpcTrailerStatusKey] = []string{"0"}
+		return nil
 	}
 	// gRPC always sends the error's code, message, details, and metadata as
 	// trailing metadata. The Triple protocol doesn't do this, so we don't want
@@ -796,6 +985,11 @@ func grpcValidateResponse(
 	}
 	// When there's no body, gRPC and gRPC-Web servers may send error information
 	// in the HTTP headers.
+	if getHeaderCanonical(response.Header, grpcHeaderStatus) == "" {
+		// Not a trailers-only response, so the headers hold no error.
+		mergeHeaders(header, response.Header)
+		return nil
+	}
 	if err := grpcErrorFromTrailer(
 		bufferPool,
 		protobuf,
@@ -933,8 +1127,10 @@ func grpcContentTypeFromCodecName(name string) string {
 
 func grpcErrorToTrailer(bufferPool *bufferPool, trailer http.Header, protobuf Codec, err error) {
 	if err == nil {
-		setHeaderCanonical(trailer, grpcHeaderStatus, "0") // zero is the gRPC OK status
-		setHeaderCanonical(trailer, grpcHeaderMessage, "")
+		// zero is the gRPC OK status, which needs no message; drop one that
+		// forwarded trailers may carry
+		setHeaderCanonical(trailer, grpcHeaderStatus, "0")
+		delete(trailer, grpcHeaderMessage)
 		return
 	}
 	status := grpcStatusFromError(err)

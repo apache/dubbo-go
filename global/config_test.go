@@ -1748,6 +1748,7 @@ func TestProviderConfigFields(t *testing.T) {
 }
 func TestApplicationConfigClone(t *testing.T) {
 	t.Run("clone_full_application_config", func(t *testing.T) {
+		enabled, acceptForeignIP, check := true, false, true
 		app := &ApplicationConfig{
 			Organization:            "apache",
 			Name:                    "dubbo-app",
@@ -1760,12 +1761,23 @@ func TestApplicationConfigClone(t *testing.T) {
 			Tag:                     "v1",
 			MetadataServicePort:     "20881",
 			MetadataServiceProtocol: "dubbo",
+
+			QosEnable:                         &enabled,
+			QosHost:                           "127.0.0.1",
+			QosPort:                           "22222",
+			QosAcceptForeignIP:                &acceptForeignIP,
+			QosAcceptForeignIPWhitelist:       "10.0.0.0/8",
+			QosAnonymousAccessPermissionLevel: "PROTECTED",
+			QosAnonymousAllowCommands:         "metrics",
+			QosCheck:                          &check,
 		}
 		cloned := app.Clone()
 		assert.NotNil(t, cloned)
-		assert.Equal(t, app.Organization, cloned.Organization)
-		assert.Equal(t, app.Name, cloned.Name)
+		assert.Equal(t, app, cloned)
 		assert.NotSame(t, app, cloned)
+		assert.NotSame(t, app.QosEnable, cloned.QosEnable)
+		assert.NotSame(t, app.QosAcceptForeignIP, cloned.QosAcceptForeignIP)
+		assert.NotSame(t, app.QosCheck, cloned.QosCheck)
 	})
 
 	t.Run("clone_nil_application_config", func(t *testing.T) {

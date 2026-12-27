@@ -422,13 +422,44 @@ func (c *hessian2Codec) Marshal(message any) ([]byte, error) {
 	return encoder.Buffer(), nil
 }
 
+// remoteException is a private unmarshal target used on the tri-exception path
+// so hessian2Codec can also recover the wire Java class name when an
+// unregistered Java Throwable decodes into *hessian.UnknownException without
+// altering the normal decode path.
+type remoteException struct {
+	value any
+	class string
+}
+
 func (c *hessian2Codec) Unmarshal(binary []byte, message any) error {
 	decoder := hessian.NewDecoder(binary)
 	val, err := decoder.Decode()
 	if err != nil {
 		return err
 	}
+	if target, ok := message.(*remoteException); ok {
+		if target == nil {
+			return fmt.Errorf("@out is nil pointer")
+		}
+		target.value = val
+		if u, ok := val.(*hessian.UnknownException); ok && u != nil && u.JavaClassName() == "" {
+			target.class = hessianObjectClassName(binary)
+		}
+		return nil
+	}
 	return reflectResponse(val, message)
+}
+
+func hessianObjectClassName(data []byte) string {
+	if len(data) < 2 || data[0] != 'C' {
+		return ""
+	}
+	v, err := hessian.NewDecoder(data[1:]).Decode()
+	if err != nil {
+		return ""
+	}
+	s, _ := v.(string)
+	return s
 }
 
 type msgpackCodec struct{}
@@ -593,7 +624,12 @@ func getArgType(v any) string {
 	}
 }
 
-func reflectResponse(in any, out any) error {
+func reflectResponse(in any, out any) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("cannot assign decoded value of type %T to %T: %v", in, out, r)
+		}
+	}()
 	if in == nil {
 		return fmt.Errorf("@in is nil")
 	}
@@ -601,8 +637,12 @@ func reflectResponse(in any, out any) error {
 	if out == nil {
 		return fmt.Errorf("@out is nil")
 	}
-	if reflect.TypeOf(out).Kind() != reflect.Pointer {
+	outRaw := reflect.ValueOf(out)
+	if outRaw.Kind() != reflect.Pointer {
 		return fmt.Errorf("@out should be a pointer")
+	}
+	if outRaw.IsNil() {
+		return fmt.Errorf("@out is nil pointer")
 	}
 
 	inValue := hessian.EnsurePackValue(in)
@@ -636,7 +676,13 @@ func copySlice(inSlice, outSlice reflect.Value) error {
 	}
 
 	for outSlice.Kind() == reflect.Pointer {
+		if outSlice.IsNil() {
+			return fmt.Errorf("@out is nil pointer")
+		}
 		outSlice = outSlice.Elem()
+	}
+	if outSlice.Kind() != reflect.Slice {
+		return fmt.Errorf("cannot assign decoded slice of type %s to %s", inSlice.Type(), outSlice.Type())
 	}
 
 	size := inSlice.Len()
@@ -870,6 +916,9 @@ func copyMap(inMapValue, outMapValue reflect.Value) error {
 	}
 
 	outMapType := hessian.UnpackPtrType(outMapValue.Type())
+	if outMapType.Kind() != reflect.Map {
+		return fmt.Errorf("cannot assign decoded map of type %s to %s", inMapValue.Type(), outMapValue.Type())
+	}
 	hessian.SetValue(outMapValue, reflect.MakeMap(outMapType))
 
 	outKeyType := outMapType.Key()

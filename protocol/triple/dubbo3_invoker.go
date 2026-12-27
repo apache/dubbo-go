@@ -225,20 +225,7 @@ func (di *DubboInvoker) Invoke(ctx context.Context, invocation base.Invocation) 
 	}
 
 	// append interface id to ctx
-	gRPCMD := make(metadata.MD, 0)
-	// triple will convert attachment value to []string
-	for k, v := range invocation.Attachments() {
-		if str, ok := v.(string); ok {
-			gRPCMD.Set(k, str)
-			continue
-		}
-		if str, ok := v.([]string); ok {
-			gRPCMD.Set(k, str...)
-			continue
-		}
-		logger.Warnf("[Triple][Invoker] triple attachment value with key=%s is invalid, which should be string or []string", k)
-	}
-	ctx = metadata.NewOutgoingContext(ctx, gRPCMD)
+	ctx = metadata.NewOutgoingContext(ctx, dubbo3OutgoingMetadata(invocation.Attachments()))
 	ctx = context.WithValue(ctx, tripleConstant.InterfaceKey, di.BaseInvoker.GetURL().GetParam(constant.InterfaceKey, ""))
 	in := make([]reflect.Value, 0, 16)
 	in = append(in, reflect.ValueOf(ctx))
@@ -256,6 +243,30 @@ func (di *DubboInvoker) Invoke(ctx context.Context, invocation base.Invocation) 
 	}
 	result.SetResult(invocation.Reply())
 	return &result
+}
+
+// dubbo3OutgoingMetadata converts the invocation attachments to the request
+// metadata of a legacy Triple call. Like mergeAttachmentToOutgoing, it leaves out
+// the attachments the consumer reads from responses, which a provider can send
+// back with its result.
+func dubbo3OutgoingMetadata(attachments map[string]any) metadata.MD {
+	gRPCMD := make(metadata.MD, len(attachments))
+	// triple will convert attachment value to []string
+	for k, v := range attachments {
+		if isResponseOnlyAttachment(k) {
+			continue
+		}
+		if str, ok := v.(string); ok {
+			gRPCMD.Set(k, str)
+			continue
+		}
+		if str, ok := v.([]string); ok {
+			gRPCMD.Set(k, str...)
+			continue
+		}
+		logger.Warnf("[Triple][Invoker] triple attachment value with key=%s is invalid, which should be string or []string", k)
+	}
+	return gRPCMD
 }
 
 // IsAvailable check if invoker is available, now it is useless
