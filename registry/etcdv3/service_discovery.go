@@ -80,40 +80,39 @@ func (e *etcdV3ServiceDiscovery) Destroy() error {
 
 // Register will register an instance of ServiceInstance to registry
 func (e *etcdV3ServiceDiscovery) Register(instance registry.ServiceInstance) error {
-	e.serviceInstance = &instance
-
-	path := toPath(instance)
-
-	if nil != e.client {
-		ins, err := dubboutil.EncodeJSON(instance)
-		if err == nil {
-			err = e.client.RegisterTemp(path, string(ins))
-			if err != nil {
-				logger.Errorf("[Registry][Etcdv3] cannot register the instance, instance=%s err=%v", string(ins), err)
-			} else {
-				e.services.Add(instance.GetServiceName())
-			}
-		}
+	if e.client == nil {
+		return fmt.Errorf("etcd service discovery client is unavailable")
 	}
-
+	path := toPath(instance)
+	data, err := dubboutil.EncodeJSON(instance)
+	if err != nil {
+		return err
+	}
+	if err := e.client.RegisterTemp(path, string(data)); err != nil {
+		logger.Errorf("[Registry][Etcdv3] cannot register the instance, instance=%s err=%v", string(data), err)
+		return fmt.Errorf("register service instance %s in etcd: %w", path, err)
+	}
+	e.serviceInstance = &instance
+	e.services.Add(instance.GetServiceName())
 	return nil
 }
 
 // Update will update the data of the instance in registry
 func (e *etcdV3ServiceDiscovery) Update(instance registry.ServiceInstance) error {
-	path := toPath(instance)
-
-	if nil != e.client {
-		ins, err := dubboutil.EncodeJSON(instance)
-		if err == nil {
-			if err = e.client.RegisterTemp(path, string(ins)); err != nil {
-				logger.Warnf("[Registry][Etcdv3] etcdV3ServiceDiscovery.client.RegisterTemp(path=%v instance=%v) = err=%v",
-					path, string(ins), err)
-			}
-			e.services.Add(instance.GetServiceName())
-		}
+	if e.client == nil {
+		return fmt.Errorf("etcd service discovery client is unavailable")
 	}
-
+	path := toPath(instance)
+	data, err := dubboutil.EncodeJSON(instance)
+	if err != nil {
+		return err
+	}
+	if err := e.client.RegisterTemp(path, string(data)); err != nil {
+		logger.Warnf("[Registry][Etcdv3] etcdV3ServiceDiscovery.client.RegisterTemp(path=%v instance=%v) = err=%v",
+			path, string(data), err)
+		return fmt.Errorf("update service instance %s in etcd: %w", path, err)
+	}
+	e.services.Add(instance.GetServiceName())
 	return nil
 }
 

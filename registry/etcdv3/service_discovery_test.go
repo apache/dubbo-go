@@ -20,6 +20,7 @@ package etcdv3
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"testing"
 )
 
@@ -94,7 +95,13 @@ func TestFunction(t *testing.T) {
 		return &mockProtocol{}
 	})
 
-	url, _ := common.NewURL("dubbo://127.0.0.1:2379")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := listener.Addr().String()
+	require.NoError(t, listener.Close())
+	url, err := common.NewURL("etcdv3://" + address)
+	require.NoError(t, err)
+	url.SetParam(constant.RegistryTimeoutKey, "200ms")
 	sd, _ := newEtcdV3ServiceDiscovery(url)
 	defer func() {
 		_ = sd.Destroy()
@@ -110,8 +117,8 @@ func TestFunction(t *testing.T) {
 		Metadata:    nil,
 	}
 	ins.Metadata = map[string]string{"t1": "test12", constant.MetadataServiceURLParamsPropertyName: `{"protocol":"mock","timeout":"10000","version":"1.0.0","dubbo":"2.0.2","release":"2.7.6","port":"2233"}`}
-	err := sd.Register(ins)
-	require.NoError(t, err)
+	err = sd.Register(ins)
+	require.Error(t, err)
 
 	ins = &registry.DefaultServiceInstance{
 		ID:          "testID",
@@ -124,7 +131,7 @@ func TestFunction(t *testing.T) {
 	}
 	ins.Metadata = map[string]string{"t1": "test12", constant.MetadataServiceURLParamsPropertyName: `{"protocol":"mock","timeout":"10000","version":"1.0.0","dubbo":"2.0.2","release":"2.7.6","port":"2233"}`}
 	err = sd.Update(ins)
-	require.NoError(t, err)
+	require.Error(t, err)
 	err = sd.Unregister(ins)
 	require.NoError(t, err)
 }
