@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"strconv"
 	"sync"
 	"testing"
@@ -76,8 +75,7 @@ func TestWeight_RegisterParam(t *testing.T) {
 	assert.InEpsilon(t, 77.0, param.Weight, 1e-9)
 }
 
-//Subscription side: convertInstances writes Weight back
-//to the instance and injects it into the URL
+// Subscription-side conversion preserves the weight for the instance URL.
 
 func fakeInstance(w float64) model.Instance {
 	return model.Instance{
@@ -92,7 +90,7 @@ func fakeInstance(w float64) model.Instance {
 
 func TestWeight_ConvertInstances(t *testing.T) {
 	sd := &nacosServiceDiscovery{}
-	out := sd.convertInstances([]model.Instance{fakeInstance(55)})
+	out := sd.toServiceInstances("test-service", []model.Instance{fakeInstance(55)})
 
 	assert.Len(t, out, 1)
 	inst := out[0].(*registry.DefaultServiceInstance)
@@ -372,28 +370,4 @@ func (m *mockInvoker) Invoke(context.Context, base.Invocation) result.Result {
 }
 
 type mockResult struct {
-}
-
-// convertInstances converts nacos model.Instance to registry.ServiceInstance
-// This method is used for testing weight conversion
-func (n *nacosServiceDiscovery) convertInstances(instances []model.Instance) []registry.ServiceInstance {
-	res := make([]registry.ServiceInstance, 0, len(instances))
-	for _, ins := range instances {
-		metadata := ins.Metadata
-		id := metadata[idKey]
-		delete(metadata, idKey)
-
-		res = append(res, &registry.DefaultServiceInstance{
-			ID:          id,
-			ServiceName: "test-service", // service name for test
-			Host:        ins.Ip,
-			Port:        int(ins.Port),
-			Weight:      int64(math.Round(ins.Weight)), // Ensure weight is correctly passed (for test)
-			Enable:      ins.Enable,
-			Healthy:     ins.Healthy,
-			Metadata:    metadata,
-			GroupName:   n.group,
-		})
-	}
-	return res
 }
