@@ -23,9 +23,11 @@ import (
 )
 
 import (
-	"github.com/stretchr/testify/require"
+	"github.com/knadh/koanf"
+	"github.com/knadh/koanf/parsers/yaml"
+	"github.com/knadh/koanf/providers/rawbytes"
 
-	"go.yaml.in/yaml/v4"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTripleHTTP2Config(t *testing.T) {
@@ -36,19 +38,40 @@ func TestTripleHTTP2Config(t *testing.T) {
 	require.Nil(t, empty.H2CReadBufferSize)
 	require.Nil(t, empty.MaxFrameSize)
 
-	var cfg TripleConfig
-	require.NoError(t, yaml.Unmarshal([]byte(`
-initial-window-size: 131072
-connection-initial-window-size: 262144
-h2c-read-buffer-size: 0
-max-frame-size: 16384
-`), &cfg))
-	data, err := json.Marshal(&cfg)
+	const config = `
+dubbo:
+  protocols:
+    defaults:
+      triple:
+        initial-window-size: 131072
+    disabled:
+      triple:
+        initial-window-size: 131072
+        connection-initial-window-size: 262144
+        h2c-read-buffer-size: 0
+        max-frame-size: 16384
+`
+	k := koanf.New(".")
+	require.NoError(t, k.Load(rawbytes.Provider([]byte(config)), yaml.Parser()))
+	var protocols map[string]*ProtocolConfig
+	require.NoError(t, k.UnmarshalWithConf("dubbo.protocols", &protocols, koanf.UnmarshalConf{Tag: "yaml"}))
+
+	require.NotNil(t, protocols["defaults"])
+	require.NotNil(t, protocols["defaults"].TripleConfig)
+	require.Nil(t, protocols["defaults"].TripleConfig.H2CReadBufferSize)
+
+	require.NotNil(t, protocols["disabled"])
+	cfg := protocols["disabled"].TripleConfig
+	require.NotNil(t, cfg)
+	require.NotNil(t, cfg.H2CReadBufferSize)
+	require.Zero(t, *cfg.H2CReadBufferSize)
+
+	data, err := json.Marshal(cfg)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"initial-window-size":131072,"connection-initial-window-size":262144,"h2c-read-buffer-size":0,"max-frame-size":16384}`, string(data))
 
 	clone := cfg.Clone()
-	require.Equal(t, &cfg, clone)
+	require.Equal(t, cfg, clone)
 	*clone.InitialWindowSize++
 	*clone.ConnectionInitialWindowSize++
 	*clone.H2CReadBufferSize++
