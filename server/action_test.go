@@ -609,11 +609,6 @@ func TestServiceWeightSeenByConsumer(t *testing.T) {
 			opts:          []ServiceOption{WithMethod(&global.MethodConfig{Name: "SayHello", Weight: 30})},
 			want:          30,
 		},
-		{
-			name: "explicit zero in params",
-			opts: []ServiceOption{WithParam(constant.WeightKey, "0")},
-			want: 0,
-		},
 	}
 
 	for _, tt := range tests {

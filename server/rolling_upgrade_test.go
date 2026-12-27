@@ -16,7 +16,6 @@
 package server
 
 import (
-	"context"
 	"net/url"
 	"testing"
 )
@@ -34,11 +33,6 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 )
 
-type rollingWeightService struct{}
-
-func (*rollingWeightService) SayHello(context.Context, string) (string, error) { return "", nil }
-func (*rollingWeightService) Reference() string                                { return "com.example.WeightService" }
-
 func TestRollingUpgradeOldWeightZero(t *testing.T) {
 	const name = "com.example.WeightService"
 	provider := global.DefaultProviderConfig()
@@ -47,7 +41,7 @@ func TestRollingUpgradeOldWeightZero(t *testing.T) {
 	provider.Services[name] = service
 	srv, err := NewServer(SetServerProvider(provider))
 	require.NoError(t, err)
-	handler := &rollingWeightService{}
+	handler := &weightTestService{}
 	require.NoError(t, srv.RegisterService(handler))
 
 	newParams := srv.GetServiceOptions(common.GetReference(handler)).getUrlMap()
@@ -79,7 +73,7 @@ func TestServiceWeightRatioTwoProviders(t *testing.T) {
 	provider.Services[name] = service
 	srv, err := NewServer(SetServerProvider(provider))
 	require.NoError(t, err)
-	handler := &rollingWeightService{}
+	handler := &weightTestService{}
 	require.NoError(t, srv.RegisterService(handler))
 	newParams := srv.GetServiceOptions(common.GetReference(handler)).getUrlMap()
 	oldParams := url.Values{}
