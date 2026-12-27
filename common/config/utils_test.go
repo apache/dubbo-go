@@ -229,6 +229,7 @@ func TestMergeObservabilityFilters(t *testing.T) {
 		{"explicit metrics before default", true, "metrics,other,default", "otelClientTrace,metrics,other,custom"},
 		{"suppress tracer", true, "-otelClientTrace", "custom,metrics"},
 		{"suppress metrics", true, "otelClientTrace,-metrics", "custom,otelClientTrace"},
+		{"suppress only metrics", true, "custommetrics,-metrics", "custom,otelClientTrace,custommetrics"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			config.Histogram.Exemplars = scenario.exemplars
@@ -251,7 +252,7 @@ func TestMergeObservabilityFiltersProvider(t *testing.T) {
 		{"tracing wraps provider filters", "custom", "otelServerTrace,metrics,custom", false},
 		{"exemplars keep tracing first", "custom", "otelServerTrace,metrics,custom", true},
 		{"explicit order is preserved", "metrics,otelServerTrace", "metrics,otelServerTrace", true},
-		{"keep suppression for extension merge", "custom,-other", "otelServerTrace,metrics,custom,-other", true},
+		{"drop consumed suppression", "custom,-other", "otelServerTrace,metrics,custom", true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			metrics.Histogram.Exemplars = scenario.exemplars

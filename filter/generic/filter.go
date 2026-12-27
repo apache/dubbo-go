@@ -123,12 +123,7 @@ func (f *genericFilter) Invoke(ctx context.Context, invoker base.Invoker, inv ba
 			newIvc.SetAttribute(constant.CallTypeKey, constant.CallUnary)
 		}
 
-		rpcerror.RebindObservation(ctx, inv, newIvc)
-		ctx = base.TransferRetryAttempt(ctx, inv, newIvc)
-		if f.captureExemplars {
-			ctx = rpcexemplar.Rebind(ctx, inv, newIvc)
-		}
-		return invoker.Invoke(ctx, newIvc)
+		return invoker.Invoke(f.rebindContext(ctx, inv, newIvc), newIvc)
 	} else if isMakingAGenericCall(invoker, inv) {
 		// Arguments format: [methodName string, types []string, args []hessian.Object]
 		oldArgs := inv.Arguments()
@@ -155,14 +150,18 @@ func (f *genericFilter) Invoke(ctx context.Context, invoker base.Invoker, inv ba
 			newIvc.SetAttribute(constant.CallTypeKey, constant.CallUnary)
 		}
 
-		rpcerror.RebindObservation(ctx, inv, newIvc)
-		ctx = base.TransferRetryAttempt(ctx, inv, newIvc)
-		if f.captureExemplars {
-			ctx = rpcexemplar.Rebind(ctx, inv, newIvc)
-		}
-		return invoker.Invoke(ctx, newIvc)
+		return invoker.Invoke(f.rebindContext(ctx, inv, newIvc), newIvc)
 	}
 	return invoker.Invoke(ctx, inv)
+}
+
+func (f *genericFilter) rebindContext(ctx context.Context, from, to base.Invocation) context.Context {
+	rpcerror.RebindObservation(ctx, from, to)
+	ctx = base.TransferRetryAttempt(ctx, from, to)
+	if f.captureExemplars {
+		ctx = rpcexemplar.Rebind(ctx, from, to)
+	}
+	return ctx
 }
 
 // OnResponse deserializes the map result to the target struct if reply is provided.

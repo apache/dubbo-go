@@ -189,10 +189,11 @@ Known limits:
   consumer counts them as business. The provider counts them precisely.
 - A failure is only visible to metrics if the metrics filter wraps the filter
   that produced it.
-  - Provider: `metrics` runs before every other filter, after
-    `otelServerTrace`, so rejections by `tps`, `execute`, `sentinel-provider`
-    and the adaptive service filter are counted. `tps` and `execute`
-    rejections count as limit; adaptive service rejections count as unknown.
+  - On the provider, the default chain runs `metrics` after `otelServerTrace`
+    and before the limit filters. If you enable exemplars and explicitly place
+    a filter before `metrics`, its rejections will not be counted. Rejections
+    from `tps` and `execute` count as limit, and adaptive service rejections
+    count as unknown.
   - Consumer: configured reference filters such as `sentinel-consumer` run
     inside `metrics` unless they are placed before `default`.
 - A custom rejected handler for `tps` or `execute` still counts as limit when

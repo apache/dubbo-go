@@ -174,15 +174,21 @@ func TestExemplarServerFilterOrder(t *testing.T) {
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		name, configured, want string
+		extensions             []string
 	}{
-		{"suppress metrics", "custom,-metrics", "otelServerTrace,custom"},
-		{"suppress tracing", "custom,-otelServerTrace", "metrics,custom"},
-		{"automatic", "", "otelServerTrace,metrics," + constant.DefaultServiceFilters},
-		{"explicit metrics", "custom,metrics", "otelServerTrace,custom,metrics"},
-		{"explicit tracing", "otelServerTrace,custom", "otelServerTrace,metrics,custom"},
-		{"explicit pair", "metrics,otelServerTrace", "metrics,otelServerTrace"},
+		{"suppress metrics", "custom,-metrics", "otelServerTrace,custom", nil},
+		{"suppress only metrics", "custommetrics,-metrics", "otelServerTrace,custommetrics", nil},
+		{"suppress tracing", "custom,-otelServerTrace", "metrics,custom", nil},
+		{"automatic", "", "otelServerTrace,metrics," + constant.DefaultServiceFilters, nil},
+		{"explicit metrics", "custom,metrics", "otelServerTrace,custom,metrics", nil},
+		{"explicit tracing", "otelServerTrace,custom", "otelServerTrace,metrics,custom", nil},
+		{"explicit pair", "metrics,otelServerTrace", "metrics,otelServerTrace", nil},
+		{"extension pair", "custom", "custom,metrics,otelServerTrace", []string{"metrics", "otelServerTrace"}},
+		{"extension trace", "custom", "custom,otelServerTrace,metrics", []string{"otelServerTrace"}},
+		{"suppressed extension", "custom,-metrics", "otelServerTrace,custom", []string{"metrics"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			srv.cfg.extensionFilterNames = tc.extensions
 			svcOpts := defaultServiceOptions()
 			svcOpts.Provider = srv.cfg.Provider
 			svcOpts.Application = srv.cfg.Application

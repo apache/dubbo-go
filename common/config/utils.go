@@ -82,9 +82,15 @@ func MergeObservabilityFilters(defaults, explicit, traceFilter string, metrics *
 	addMetrics := metrics.Enable != nil && *metrics.Enable
 	addTracing := tracing.Enable != nil && *tracing.Enable
 	exemplars := metrics.RPCExemplarsEnabled()
+	provider := traceFilter == constant.OTELServerTraceKey
 	if exemplars {
 		for name := range strings.SplitSeq(defaults+","+explicit, ",") {
-			switch strings.TrimSpace(name) {
+			name = strings.TrimSpace(name)
+			if provider {
+				// Provider extensions may already have consumed a suppression marker.
+				name = strings.TrimPrefix(name, "-")
+			}
+			switch name {
 			case constant.MetricsFilterKey:
 				addMetrics = false
 			case traceFilter:
@@ -92,7 +98,15 @@ func MergeObservabilityFilters(defaults, explicit, traceFilter string, metrics *
 			}
 		}
 	}
-	if traceFilter == constant.OTELServerTraceKey {
+	if provider {
+		// Extensions already applied -name by exact match. Don't let MergeValue
+		// remove a matching substring from a different filter name.
+		if exemplars && strings.Contains(defaults, "-") {
+			names := strings.Split(defaults, ",")
+			defaults = strings.Join(slices.DeleteFunc(names, func(name string) bool {
+				return strings.HasPrefix(name, "-")
+			}), ",")
+		}
 		// Metrics must see provider limit rejections as well as service results.
 		if addMetrics {
 			defaults = constant.MetricsFilterKey + "," + defaults
@@ -100,7 +114,6 @@ func MergeObservabilityFilters(defaults, explicit, traceFilter string, metrics *
 		if addTracing {
 			defaults = traceFilter + "," + defaults
 		}
-		// Leave -name markers for the provider's extension and adaptive filters.
 		if addMetrics && !addTracing {
 			return orderAutomaticObservabilityFilter(defaults, traceFilter, false)
 		}
