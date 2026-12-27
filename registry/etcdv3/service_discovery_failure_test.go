@@ -18,16 +18,20 @@
 package etcdv3
 
 import (
+	"context"
 	"net"
-	"os"
-	"os/exec"
-	"strings"
+	"sync"
 	"testing"
-	"time"
 )
 
 import (
 	"github.com/stretchr/testify/require"
+
+	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+
+	"google.golang.org/grpc"
 )
 
 import (
@@ -57,59 +61,102 @@ func TestServiceDiscoveryReportsMissingClient(t *testing.T) {
 	require.Error(t, sd.Update(instance), "update must report an unreachable etcd server")
 }
 
-// Set DUBBO_TEST_ETCD_DOCKER=1 to run this integration test with the local image.
-func TestServiceDiscoveryReportsRegisterTempFailure(t *testing.T) {
-	if os.Getenv("DUBBO_TEST_ETCD_DOCKER") != "1" {
-		t.Skip("set DUBBO_TEST_ETCD_DOCKER=1 for the Docker integration test")
-	}
-	const image = "gcr.io/etcd-development/etcd:v3.7.5"
-	output, err := exec.Command("docker", "run", "--rm", "-d", "-p", "127.0.0.1::2379", image,
-		"/usr/local/bin/etcd", "--listen-client-urls=http://0.0.0.0:2379",
-		"--advertise-client-urls=http://127.0.0.1:2379").CombinedOutput()
-	require.NoError(t, err, string(output))
-	id := strings.TrimSpace(string(output))
-	stopped := false
-	t.Cleanup(func() {
-		if !stopped {
-			_, _ = exec.Command("docker", "rm", "-f", id).CombinedOutput()
-		}
-	})
-	output, err = exec.Command("docker", "port", id, "2379/tcp").CombinedOutput()
-	require.NoError(t, err, string(output))
-	address := strings.TrimSpace(string(output))
-	url, err := common.NewURL("etcdv3://" + address)
-	require.NoError(t, err)
-	url.SetParam(constant.RegistryTimeoutKey, "1s")
+// fakeEtcd serves the etcd calls used by RegisterTemp and Get from memory.
+type fakeEtcd struct {
+	pb.UnimplementedKVServer
+	pb.UnimplementedLeaseServer
+	mu     sync.Mutex
+	values map[string]string
+	putErr error
+}
 
-	var sd registry.ServiceDiscovery
-	require.Eventually(t, func() bool {
-		var createErr error
-		sd, createErr = newEtcdV3ServiceDiscovery(url)
-		return createErr == nil && sd.(*etcdV3ServiceDiscovery).client != nil
-	}, 15*time.Second, 200*time.Millisecond)
+func (f *fakeEtcd) Put(_ context.Context, req *pb.PutRequest) (*pb.PutResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.putErr != nil {
+		return nil, f.putErr
+	}
+	f.values[string(req.Key)] = string(req.Value)
+	return &pb.PutResponse{Header: &pb.ResponseHeader{}}, nil
+}
+
+func (f *fakeEtcd) Range(_ context.Context, req *pb.RangeRequest) (*pb.RangeResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	resp := &pb.RangeResponse{Header: &pb.ResponseHeader{}}
+	if value, ok := f.values[string(req.Key)]; ok {
+		resp.Kvs = []*mvccpb.KeyValue{{Key: req.Key, Value: []byte(value)}}
+	}
+	return resp, nil
+}
+
+func (f *fakeEtcd) LeaseGrant(_ context.Context, req *pb.LeaseGrantRequest) (*pb.LeaseGrantResponse, error) {
+	return &pb.LeaseGrantResponse{Header: &pb.ResponseHeader{}, ID: 1, TTL: req.TTL}, nil
+}
+
+func (f *fakeEtcd) LeaseRevoke(context.Context, *pb.LeaseRevokeRequest) (*pb.LeaseRevokeResponse, error) {
+	return &pb.LeaseRevokeResponse{Header: &pb.ResponseHeader{}}, nil
+}
+
+func (f *fakeEtcd) LeaseKeepAlive(stream pb.Lease_LeaseKeepAliveServer) error {
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(&pb.LeaseKeepAliveResponse{Header: &pb.ResponseHeader{}, ID: req.ID, TTL: 30}); err != nil {
+			return err
+		}
+	}
+}
+
+func (f *fakeEtcd) failPuts(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.putErr = err
+}
+
+func TestServiceDiscoveryReportsRegisterTempFailure(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	etcd := &fakeEtcd{values: make(map[string]string)}
+	server := grpc.NewServer()
+	pb.RegisterKVServer(server, etcd)
+	pb.RegisterLeaseServer(server, etcd)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+
+	url, err := common.NewURL("etcdv3://" + listener.Addr().String())
+	require.NoError(t, err)
+	url.SetParam(constant.RegistryTimeoutKey, "5s")
+	sd, err := newEtcdV3ServiceDiscovery(url)
+	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, sd.Destroy()) })
+	client := sd.(*etcdV3ServiceDiscovery).client
+	require.NotNil(t, client)
 
 	instance := &registry.DefaultServiceInstance{
 		ID: "id", ServiceName: "orders", Host: "127.0.0.1", Port: 20880,
 		Enable: true, Healthy: true, Metadata: map[string]string{"revision": "one"},
 	}
-	require.NoError(t, sd.Register(instance))
-	first, err := sd.(*etcdV3ServiceDiscovery).client.Get(toPath(instance))
-	require.NoError(t, err)
-	require.Contains(t, first, `"revision":"one"`)
-	instance.Metadata["revision"] = "two"
-	require.NoError(t, sd.Update(instance))
-	second, err := sd.(*etcdV3ServiceDiscovery).client.Get(toPath(instance))
-	require.NoError(t, err)
-	require.Contains(t, second, `"revision":"two"`)
+	etcd.failPuts(rpctypes.ErrGRPCNoSpace)
+	require.ErrorContains(t, sd.Register(instance), "database space exceeded")
+	require.True(t, sd.GetServices().Empty(), "a failed registration must not be recorded")
 
-	output, err = exec.Command("docker", "stop", id).CombinedOutput()
-	require.NoError(t, err, string(output))
-	stopped = true
-	t.Run("register", func(t *testing.T) {
-		require.Error(t, sd.Register(instance), "RegisterTemp failure must reach Register")
-	})
-	t.Run("update", func(t *testing.T) {
-		require.Error(t, sd.Update(instance), "RegisterTemp failure must reach Update")
-	})
+	etcd.failPuts(nil)
+	require.NoError(t, sd.Register(instance))
+	require.True(t, sd.GetServices().Contains("orders"))
+	stored, err := client.Get(toPath(instance))
+	require.NoError(t, err)
+	require.Contains(t, stored, `"revision":"one"`)
+
+	instance.Metadata["revision"] = "two"
+	etcd.failPuts(rpctypes.ErrGRPCNoSpace)
+	require.ErrorContains(t, sd.Update(instance), "database space exceeded")
+
+	etcd.failPuts(nil)
+	require.NoError(t, sd.Update(instance))
+	stored, err = client.Get(toPath(instance))
+	require.NoError(t, err)
+	require.Contains(t, stored, `"revision":"two"`)
 }
