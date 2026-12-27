@@ -18,8 +18,10 @@
 package server
 
 import (
+	"context"
 	"net"
 	"testing"
+	"time"
 )
 
 import (
@@ -98,7 +100,10 @@ func TestServeContextStopsWhenEtcdRegistrationFails(t *testing.T) {
 	srv, err := NewServer(SetServerShutdown(shutdown))
 	require.NoError(t, err)
 	require.NoError(t, srv.Register(&MockServerRPCService{}, nil))
-	err = srv.ServeContext(t.Context())
+	// If the error is dropped, the server keeps serving until this deadline.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err = srv.ServeContext(ctx)
 	require.ErrorContains(t, err, "etcd service discovery client is unavailable")
 	require.False(t, srv.serve)
 }
