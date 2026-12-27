@@ -593,7 +593,7 @@ func TestServiceWeightSeenByConsumer(t *testing.T) {
 		opts           []ServiceOption
 		want           int64
 	}{
-		{name: "unset", want: constant.DefaultWeight},
+		{name: "unset", want: 0},
 		{name: "provider", providerWeight: 50, want: 50},
 		{name: "service", serviceWeight: 200, want: 200},
 		{name: "service over provider", providerWeight: 50, serviceWeight: 200, want: 200},

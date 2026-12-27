@@ -397,11 +397,8 @@ func (svcOpts *ServiceOptions) getUrlMap() url.Values {
 	urlMap.Set(constant.OwnerKey, app.Owner)
 	urlMap.Set(constant.EnvironmentKey, app.Environment)
 	//issue #2864  nacos client add weight
-	// Consumers give no traffic to a weight of 0 when others have more, so an
-	// unset weight is left out. svcConf inherits the provider's weight in init.
-	if svcConf.Weight > 0 {
-		urlMap.Set(constant.WeightKey, strconv.FormatInt(svcConf.Weight, 10))
-	}
+	// Publish 0 when unset so older providers retain traffic during an upgrade.
+	urlMap.Set(constant.WeightKey, strconv.FormatInt(svcConf.Weight, 10))
 
 	//filter
 	filters := svcConf.Filter
