@@ -132,6 +132,7 @@ func TestRemoveMinus(t *testing.T) {
 		{"empty", []string{}, ""},
 		{"no minus", []string{"a", "b", "c"}, "a,b,c"},
 		{"with minus", []string{"a", "-b", "b", "c"}, "a,c"},
+		{"minus matches a whole name", []string{"custommetrics", "metrics", "-metrics"}, "custommetrics"},
 		{"all minus", []string{"-a", "-b"}, ""},
 		{"minus not found", []string{"a", "-x", "b"}, "a,b"},
 	}
@@ -230,6 +231,7 @@ func TestMergeObservabilityFilters(t *testing.T) {
 		{"suppress tracer", true, "-otelClientTrace", "custom,metrics"},
 		{"suppress metrics", true, "otelClientTrace,-metrics", "custom,otelClientTrace"},
 		{"suppress only metrics", true, "custommetrics,-metrics", "custom,otelClientTrace,custommetrics"},
+		{"suppress metrics before trailing default", true, "custommetrics,-metrics,default", "custommetrics,custom,otelClientTrace"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			config.Histogram.Exemplars = scenario.exemplars
