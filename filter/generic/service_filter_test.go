@@ -37,6 +37,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/filter/generic/generalizer"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
@@ -687,6 +688,54 @@ func TestServiceFilterOnResponsePreservesError(t *testing.T) {
 			response := (&genericServiceFilter{}).OnResponse(context.Background(), rpcResult, nil, inv)
 			require.Same(t, rpcResult, response)
 			require.Same(t, remote, response.Error())
+		})
+	}
+}
+
+func TestServiceFilterInvokeRecordsServiceError(t *testing.T) {
+	filter := &genericServiceFilter{}
+
+	for name, tc := range map[string]struct {
+		inv    *invocation.RPCInvocation
+		marked bool
+	}{
+		"arg0 not string": {
+			inv: invocation.NewRPCInvocation(constant.Generic,
+				[]any{123, []string{}, []hessian.Object{}},
+				map[string]any{constant.GenericKey: "true"}),
+			marked: true,
+		},
+		"arg2 not hessian slice": {
+			inv: invocation.NewRPCInvocation(constant.Generic,
+				[]any{"Hello", []string{}, "not-a-slice"},
+				map[string]any{constant.GenericKey: "true"}),
+			marked: true,
+		},
+		"unsupported generic mode": {
+			inv: invocation.NewRPCInvocation(constant.Generic,
+				[]any{"Hello", []string{"java.lang.String"}, []hessian.Object{"world"}},
+				map[string]any{constant.GenericKey: "unsupported_type"}),
+			marked: true,
+		},
+		"not a generic invocation": {
+			inv: invocation.NewRPCInvocation("Hello", []any{"world"}, nil),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockInvoker := mock.NewMockInvoker(ctrl)
+			mockInvoker.EXPECT().Invoke(gomock.Any(), gomock.Any()).
+				Return(&result.RPCResult{Rest: "ok"}).AnyTimes()
+
+			ctx, marked := rpcerror.WithServiceErrorRecorder(context.Background(), tc.inv)
+			res := filter.Invoke(ctx, mockInvoker, tc.inv)
+
+			assert.Equal(t, tc.marked, marked())
+			if tc.marked {
+				assert.Error(t, res.Error())
+			} else {
+				assert.NoError(t, res.Error())
+			}
 		})
 	}
 }

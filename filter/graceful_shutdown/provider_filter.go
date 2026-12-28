@@ -19,6 +19,7 @@ package graceful_shutdown
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -30,10 +31,12 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/filter"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
+	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
 )
 
 var (
@@ -78,7 +81,17 @@ func (f *providerGracefulShutdownFilter) Invoke(ctx context.Context, invoker bas
 		if err != nil {
 			logger.CtxWarnf(ctx, "[Filter][GracefulShutdown] get rejected execution handler failed, err=%v", err)
 		} else {
-			return rejectedExecutionHandler.RejectedExecution(invoker.GetURL(), invocation)
+			res := rejectedExecutionHandler.RejectedExecution(invoker.GetURL(), invocation)
+			if res != nil && res.Error() != nil {
+				rpcerror.RecordServiceError(ctx, invocation)
+				if f.isClosing() {
+					if rpcRes, ok := res.(*result.RPCResult); ok {
+						rpcRes.Err = tri.NewError(tri.CodeUnavailable,
+							fmt.Errorf("provider is closing: %w", res.Error()))
+					}
+				}
+			}
+			return res
 		}
 	}
 	f.shutdownConfig.ProviderActiveCount.Inc()

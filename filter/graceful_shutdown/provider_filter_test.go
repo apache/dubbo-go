@@ -33,6 +33,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/filter"
 	_ "dubbo.apache.org/dubbo-go/v3/filter/handler"
 	"dubbo.apache.org/dubbo-go/v3/graceful_shutdown"
@@ -171,4 +172,69 @@ func TestProviderFilterRejectRequestWithoutClosingDoesNotAddClosingFlag(t *testi
 	out := providerFilter.OnResponse(context.Background(), &result.RPCResult{Err: errors.New("Rejected")},
 		base.NewBaseInvoker(baseURL), rpcInvocation)
 	assert.Nil(t, out.Attachment(constant.GracefulShutdownClosingKey, nil))
+}
+
+func TestProviderFilterInvokeRecordsServiceError(t *testing.T) {
+	extension.SetRejectedExecutionHandler("service-error-rejecting-test", func() filter.RejectedExecutionHandler {
+		return &TestRejectedExecutionHandler{}
+	})
+	extension.SetRejectedExecutionHandler("service-error-answering-test", func() filter.RejectedExecutionHandler {
+		return &answeringRejectedExecutionHandler{}
+	})
+
+	for name, tc := range map[string]struct {
+		handler string
+		reject  bool
+		marked  bool
+	}{
+		"rejected while closing": {handler: "service-error-rejecting-test", reject: true, marked: true},
+		"handler answers":        {handler: "service-error-answering-test", reject: true},
+		"not rejecting":          {handler: "service-error-rejecting-test"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opt := graceful_shutdown.NewOptions()
+			opt.Shutdown.RejectRequestHandler = tc.handler
+			opt.Shutdown.RejectRequest.Store(tc.reject)
+
+			providerFilter := &providerGracefulShutdownFilter{}
+			providerFilter.Set(constant.GracefulShutdownFilterShutdownConfig, opt.Shutdown)
+
+			baseURL := common.NewURLWithOptions(common.WithParams(url.Values{}))
+			inv := invocation.NewRPCInvocation("GetUser", []any{"OK"}, make(map[string]any))
+			ctx, marked := rpcerror.WithServiceErrorRecorder(context.Background(), inv)
+
+			res := providerFilter.Invoke(ctx, base.NewBaseInvoker(baseURL), inv)
+			assert.Equal(t, tc.marked, marked())
+			if tc.marked {
+				assert.Error(t, res.Error())
+			} else {
+				assert.NoError(t, res.Error())
+			}
+		})
+	}
+}
+
+type answeringRejectedExecutionHandler struct{}
+
+func (handler *answeringRejectedExecutionHandler) RejectedExecution(url *common.URL,
+	_ base.Invocation) result.Result {
+	return &result.RPCResult{Rest: "ok"}
+}
+
+func TestConsumerMarksClosingFromProviderClosingError(t *testing.T) {
+	consumer := &consumerGracefulShutdownFilter{}
+	baseURL := common.NewURLWithOptions(common.WithParams(url.Values{}),
+		common.WithParamsValue(constant.InterfaceKey, "greet.GreetService"))
+	invoker := base.NewBaseInvoker(baseURL)
+	inv := invocation.NewRPCInvocation("Greet", nil, nil)
+
+	// What a Dubbo consumer decodes from a status 70 shutdown rejection.
+	res := &result.RPCResult{Err: errors.New(
+		"java exception:unavailable: provider is closing: the invocation was rejected by the provider")}
+	consumer.OnResponse(context.Background(), res, invoker, inv)
+	assert.True(t, consumer.isClosingInvoker(invoker))
+
+	// A plain rejection (TPS / execute limit) must not mark closing.
+	assert.False(t, isClosingError(errors.New(
+		"java exception:unavailable: the invocation was rejected by the provider")))
 }

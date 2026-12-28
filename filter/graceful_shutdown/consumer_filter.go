@@ -338,7 +338,8 @@ func isClosingError(err error) bool {
 
 	errMsg := strings.ToLower(err.Error())
 	return strings.Contains(errMsg, "transport is closing") ||
-		strings.Contains(errMsg, "client connection is closing")
+		strings.Contains(errMsg, "client connection is closing") ||
+		strings.Contains(errMsg, "provider is closing")
 }
 
 func markCountedResult(res result.Result) result.Result {

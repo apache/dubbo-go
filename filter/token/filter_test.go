@@ -31,6 +31,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 )
@@ -84,4 +85,32 @@ func TestTokenFilterInvokeNotEqual(t *testing.T) {
 	result := filter.Invoke(context.Background(),
 		base.NewBaseInvoker(testUrl), invocation.NewRPCInvocation("MethodName", []any{"OK"}, attch))
 	assert.Error(t, result.Error())
+}
+
+func TestTokenFilterInvokeRecordsServiceError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		attch  map[string]any
+		marked bool
+	}{
+		"valid token":   {attch: map[string]any{constant.TokenKey: "ori_key"}},
+		"missing token": {attch: map[string]any{}, marked: true},
+		"wrong token":   {attch: map[string]any{constant.TokenKey: "err_key"}, marked: true},
+		"wrong type":    {attch: map[string]any{constant.TokenKey: 123}, marked: true},
+		"bad slice":     {attch: map[string]any{constant.TokenKey: []string{"a", "b"}}, marked: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			testUrl := common.NewURLWithOptions(
+				common.WithParams(url.Values{}),
+				common.WithParamsValue(constant.TokenKey, "ori_key"))
+			inv := invocation.NewRPCInvocation("MethodName", []any{"OK"}, tc.attch)
+			ctx, marked := rpcerror.WithServiceErrorRecorder(context.Background(), inv)
+			res := (&tokenFilter{}).Invoke(ctx, base.NewBaseInvoker(testUrl), inv)
+			assert.Equal(t, tc.marked, marked())
+			if tc.marked {
+				assert.Error(t, res.Error())
+			} else {
+				assert.NoError(t, res.Error())
+			}
+		})
+	}
 }
