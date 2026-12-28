@@ -486,6 +486,22 @@ func deleteBlackListInvoker(key string) {
 	blackListMu.Unlock()
 }
 
+func removeRecoveredInvoker(invoker Invoker) {
+	url := invoker.GetURL()
+	key := url.GetCacheInvokerMapKey()
+	// A different invoker may have replaced this one during IsAvailable.
+	blackListMu.Lock()
+	removed := invokerBlackList.CompareAndDelete(key, invoker)
+	if removed {
+		blackListSize.Add(-1)
+	}
+	blackListMu.Unlock()
+	if removed {
+		blackListCacheDirty.Store(true)
+		logger.Infof("[Protocol] remove invoker from black list, ip=%s", url.Location)
+	}
+}
+
 func GetAndRefreshState() bool {
 	state := blackListCacheDirty.Load()
 	blackListCacheDirty.Store(false)
@@ -523,7 +539,7 @@ func refreshBlackList() {
 		wg.Go(func() {
 			for j := i; j < len(ivks); j += 3 {
 				if ivks[j].IsAvailable() {
-					RemoveInvokerUnhealthyStatus(ivks[j])
+					removeRecoveredInvoker(ivks[j])
 				}
 			}
 		})
