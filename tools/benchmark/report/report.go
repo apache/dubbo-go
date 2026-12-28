@@ -39,6 +39,12 @@ const (
 	spreadMark = "⚠"
 	missing    = "–"
 
+	// The frameworks of the client and server cost table. grpcServer runs
+	// the gRPC-Go server of grpc with the Dubbo-Go client of dubbo-go.
+	dubboGo    = "dubbo-go"
+	grpc       = "grpc"
+	grpcServer = "grpc-server"
+
 	failureTitle    = "Benchmark failure"
 	regressionTitle = "Benchmark regression"
 )
@@ -151,14 +157,16 @@ func (r *report) header(cells ...string) {
 func frameworkOrder(a, b string) int {
 	rank := func(f string) int {
 		switch f {
-		case "dubbo-go":
+		case dubboGo:
 			return 0
 		case "dubbo-java":
 			return 1
-		case "grpc":
+		case grpc:
 			return 2
+		case grpcServer:
+			return 3
 		}
-		return 3
+		return 4
 	}
 	return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(a, b))
 }
@@ -683,6 +691,17 @@ func (u unaryCases) measure(k unaryKey, get func(*step) (float64, bool)) value {
 	return v
 }
 
+// bottleneck joins the distinct bottleneck verdicts of case k across runs.
+func (u unaryCases) bottleneck(k unaryKey) string {
+	var verdicts []string
+	for _, runs := range u {
+		if res := runs[k]; res != nil && res.Result.Bottleneck != nil {
+			verdicts = append(verdicts, res.Result.Bottleneck.Bottleneck)
+		}
+	}
+	return cmp.Or(strings.Join(distinct(verdicts), " / "), missing)
+}
+
 // QPS counts successful calls, so a case where every call failed shows 0.
 func stepQPS(s *step) (float64, bool) { return s.QPS, true }
 
@@ -715,6 +734,7 @@ func (r *report) unaryTables(idx []map[unaryKey]*result, keys []unaryKey, sizes,
 	for _, size := range sizes {
 		r.payloadTable(idx, keys, size, concs)
 	}
+	r.costTable(idx, keys, sizes, concs)
 	// Resource usage of the smallest payload at the highest concurrency, as
 	// in the snapshot of the README.
 	r.resourceTable(idx, keys, sizes[0], concs[len(concs)-1])
@@ -754,6 +774,116 @@ func (r *report) payloadTable(idx unaryCases, keys []unaryKey, size int, concs [
 	r.printf("\n")
 }
 
+// costTable splits the gap between dubbo-go and grpc into the client and
+// the server with the grpc-server case. A run without it has no table.
+func (r *report) costTable(idx unaryCases, keys []unaryKey, sizes, concs []int) {
+	if !slices.ContainsFunc(keys, func(k unaryKey) bool { return k.Framework == grpcServer }) {
+		return
+	}
+	var rows [][]string
+	var starred bool
+	for _, size := range sizes {
+		for _, c := range concs {
+			key := func(fw string) unaryKey { return unaryKey{Framework: fw, Size: size, Concurrency: c} }
+			dg, g, gs := key(dubboGo), key(grpc), key(grpcServer)
+			// Each ratio comes from one run at a time, so a ratio never
+			// divides results of two machines.
+			var client, server, both value
+			var clientBound bool
+			for _, runs := range idx {
+				dgQPS, okDG := runQPS(runs, dg)
+				gQPS, okG := runQPS(runs, g)
+				gsQPS, okGS := runQPS(runs, gs)
+				if !okDG || !okG || !okGS || dgQPS <= 0 || gQPS <= 0 || gsQPS <= 0 {
+					continue
+				}
+				client.add(gsQPS / gQPS)
+				server.add(dgQPS / gsQPS)
+				both.add(dgQPS / gQPS)
+				// "both" includes the client, so Server is an upper bound too.
+				if b := runs[gs].Result.Bottleneck; b != nil && (b.Bottleneck == "client" || b.Bottleneck == "both") {
+					clientBound = true
+				}
+			}
+			cells := []string{
+				r.ratioCell(client, idx.failedAgainst(gs, g)),
+				r.ratioCell(server, idx.failedAgainst(dg, gs)),
+				r.ratioCell(both, idx.failedAgainst(dg, g)),
+			}
+			if cells[0] == missing && cells[1] == missing && cells[2] == missing {
+				continue
+			}
+			if clientBound && cells[1] != missing {
+				cells[1] += " *"
+				starred = true
+			}
+			rows = append(rows, append(append([]string{sizeLabel(size), strconv.Itoa(c)}, cells...), idx.bottleneck(gs)))
+		}
+	}
+	if len(rows) == 0 {
+		return
+	}
+	r.printf("### Client and Server Cost\n\n")
+	r.printf("`grpc-server` drives the gRPC-Go server of `grpc` with the Dubbo-Go client that drives `dubbo-go` and `dubbo-java`. ")
+	r.printf("Client is Dubbo-Go / gRPC-Go on the client side (grpc-server / grpc), Server is Dubbo-Go / gRPC-Go on the server side (dubbo-go / grpc-server) ")
+	r.printf("and Both is Dubbo-Go / gRPC-Go on both sides (dubbo-go / grpc). ")
+	r.printf("Each is a QPS ratio taken per run, from the runs with successful calls in all three cases, and averaged with the geometric mean, so Client × Server = Both; ")
+	r.printf("below 1 the Dubbo-Go side is slower. ")
+	r.printf("When the Dubbo-Go client is the bottleneck of `grpc-server`, the Server column still includes client cost and is an upper bound.\n\n")
+	r.header("Payload", "Concurrency", "Client", "Server", "Both", "grpc-server bottleneck")
+	for _, row := range rows {
+		r.row(row...)
+	}
+	if starred {
+		r.printf("\n`*`: the Dubbo-Go client was a bottleneck of `grpc-server`, alone or with the server, in a run behind the Server value.\n")
+	}
+	r.printf("\n")
+}
+
+// runQPS returns the QPS of case k in one run and whether the run has it.
+func runQPS(runs map[unaryKey]*result, k unaryKey) (float64, bool) {
+	res := runs[k]
+	if res == nil {
+		return 0, false
+	}
+	return res.Result.QPS, true
+}
+
+// failedAgainst reports whether some run has case num with no successful
+// call next to case den with some.
+func (u unaryCases) failedAgainst(num, den unaryKey) bool {
+	for _, runs := range u {
+		n, okN := runQPS(runs, num)
+		d, okD := runQPS(runs, den)
+		if okN && okD && n <= 0 && d > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ratioCell formats the geometric mean of per-run ratios and marks a spread
+// between the runs. Without a ratio, it shows 0 when the numerator case ran
+// and every call failed, and missing otherwise.
+func (r *report) ratioCell(v value, failed bool) string {
+	if len(v.vals) == 0 {
+		if failed {
+			return fixed(2)(0)
+		}
+		return missing
+	}
+	var logSum float64
+	for _, x := range v.vals {
+		logSum += math.Log(x)
+	}
+	s := fixed(2)(math.Exp(logSum / float64(len(v.vals))))
+	if v.spread() {
+		s += " " + spreadMark
+		r.spreadSeen = true
+	}
+	return s
+}
+
 // resourceTable writes the server resources and the bottleneck of one
 // payload size at one concurrency.
 func (r *report) resourceTable(idx unaryCases, keys []unaryKey, size, conc int) {
@@ -763,14 +893,8 @@ func (r *report) resourceTable(idx unaryCases, keys []unaryKey, size, conc int) 
 		if k.Size != size || k.Concurrency != conc {
 			continue
 		}
-		var verdicts []string
-		for _, runs := range idx {
-			if res := runs[k]; res != nil && res.Result.Bottleneck != nil {
-				verdicts = append(verdicts, res.Result.Bottleneck.Bottleneck)
-			}
-		}
 		r.row(k.Framework, r.cell(idx.measure(k, stepServerCPU), fixed(2)), r.cell(idx.measure(k, stepServerRSS), fixed(0)),
-			cmp.Or(strings.Join(distinct(verdicts), " / "), missing))
+			idx.bottleneck(k))
 	}
 	r.printf("\n")
 }
