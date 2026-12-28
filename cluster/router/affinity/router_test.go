@@ -247,3 +247,37 @@ func Test_newApplicationAffinityRouter(t *testing.T) {
 	assert.NotNil(t, router)
 	assert.Equal(t, "test-app", router.currentApplication)
 }
+
+func Test_affinityRoute_RouteFallsBackWhenNothingMatches(t *testing.T) {
+	rules := map[string]string{
+		"ratio unset": `configVersion: v3.1
+scope: service
+key: service.apache.com
+enabled: true
+affinityAware:
+  key: region`,
+		"ratio 0": `configVersion: v3.1
+scope: service
+key: service.apache.com
+enabled: true
+affinityAware:
+  key: region
+  ratio: 0`,
+	}
+	for name, rule := range rules {
+		t.Run(name, func(t *testing.T) {
+			a := &affinityRoute{}
+			a.Process(&config_center.ConfigChangeEvent{
+				Value:      rule,
+				ConfigType: remoting.EventTypeUpdate,
+			})
+			assert.True(t, a.enabled)
+
+			invokers := buildInvokers()
+			// no provider is in this region
+			url := newUrl("consumer://127.0.0.1/com.foo.BarService?region=shanghai")
+			res := a.Route(invokers, url, invocation.NewRPCInvocation("getComment", nil, nil))
+			assert.Len(t, res, len(invokers))
+		})
+	}
+}

@@ -203,7 +203,9 @@ func (a *affinityRoute) Route(invokers []base.Invoker, url *common.URL, invocati
 			res = append(res, invoker)
 		}
 	}
-	if float32(len(res))/float32(len(invokers)) >= float32(ratio)/float32(100) {
+	// An empty result is never used, even with ratio 0: it would leave the
+	// consumer with no provider at all. Java's AffinityStateRouter does the same.
+	if len(res) > 0 && float32(len(res))/float32(len(invokers)) >= float32(ratio)/float32(100) {
 		return res
 	}
 
