@@ -39,7 +39,7 @@ type TimeoutKey struct{}
 // CallServerStream, or CallBidiStream method.
 //
 // By default, clients use the gRPC protocol with the binary Protobuf Codec,
-// ask for gzipped responses, and send uncompressed requests. To use the Triple,
+// accept gzipped responses, and send uncompressed requests. To use the Triple,
 // use the [WithTriple] options.
 type Client struct {
 	config         *clientConfig
@@ -97,9 +97,6 @@ func NewClient(httpClient HTTPClient, url string, options ...ClientOption) *Clie
 		// We want the user to continue to call Receive in those cases to get the
 		// full error from the server-side.
 		if err := conn.Send(request.Any()); err != nil && !errors.Is(err, io.EOF) {
-			// for HTTP/1.1 case, CloseRequest must happen before CloseResponse
-			// since HTTP/1.1 is of request-response type
-			_ = conn.CloseRequest()
 			_ = conn.CloseResponse()
 			return err
 		}

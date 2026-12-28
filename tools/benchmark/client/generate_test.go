@@ -77,19 +77,23 @@ func TestStreamRecorderMeasuresAStream(t *testing.T) {
 }
 
 func TestStreamRecorderKeepsTheWindow(t *testing.T) {
-	rec := &streamRecorder{shape: genShape{Chunks: 1}}
-	gen := fakeGenerator{arrivals: []time.Duration{0}}
-	call := rec.call(gen, nil)
-
-	require.NoError(t, call(context.Background()))
-	windowStart := time.Now()
-	require.NoError(t, call(context.Background()))
-	require.NoError(t, call(context.Background()))
+	// Consecutive time.Now calls can share a tick. Place completions on
+	// both sides of the half-open measurement window explicitly.
+	windowStart := time.Unix(100, 0)
+	end := windowStart.Add(time.Minute)
+	rec := &streamRecorder{samples: []streamSample{
+		{done: windowStart.Add(-time.Nanosecond), ttft: 10 * time.Millisecond},
+		{done: windowStart, ttft: time.Millisecond},
+		{done: end.Add(-time.Nanosecond), ttft: 2 * time.Millisecond},
+		{done: end, ttft: 20 * time.Millisecond},
+	}}
 
 	res := rec.result(windowStart, time.Minute)
 	require.NotNil(t, res)
-	assert.Equal(t, int64(2), res.Streams, "the stream that ended before the window is left out")
-	assert.Nil(t, rec.result(time.Now().Add(time.Hour), time.Minute), "no stream in the window")
+	assert.Equal(t, int64(2), res.Streams)
+	require.NotNil(t, res.TTFTMs)
+	assert.InDelta(t, 2.0, res.TTFTMs.Max, 1e-9, "neither out-of-window sample is included")
+	assert.Nil(t, rec.result(end.Add(time.Hour), time.Minute), "no stream in the window")
 }
 
 func TestStreamRecorderRejectsShortAndFailedStreams(t *testing.T) {

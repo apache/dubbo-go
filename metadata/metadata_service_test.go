@@ -163,7 +163,10 @@ func TestDefaultMetadataServiceGetMetadataInfo(t *testing.T) {
 			args: args{
 				revision: "1",
 			},
-			want: newMetadataMap()["default"],
+			want: func() *info.MetadataInfo {
+				snapshot := newMetadataMap()["default"].Snapshot()
+				return &snapshot
+			}(),
 		},
 		{
 			name: "empty revision",
@@ -190,6 +193,34 @@ func TestDefaultMetadataServiceGetMetadataInfo(t *testing.T) {
 			assert.Equalf(t, tt.want, got, "GetMetadataInfo(%v)", tt.args.revision)
 		})
 	}
+}
+
+// TestMetadataServiceV2GetMetadataInfoUnknownRevision verifies that an unknown
+// revision gives an error rather than a nil dereference.
+func TestMetadataServiceV2GetMetadataInfoUnknownRevision(t *testing.T) {
+	svc := &MetadataServiceV2{delegate: &DefaultMetadataService{metadataMap: newMetadataMap()}}
+
+	got, err := svc.GetMetadataInfo(context.TODO(), &tripleapi.MetadataRequest{Revision: "unknown"})
+
+	require.Error(t, err)
+	assert.Nil(t, got)
+}
+
+// TestDefaultMetadataServiceGetMetadataInfoReturnsSnapshot verifies that the
+// returned metadata does not change when the live metadata does.
+func TestDefaultMetadataServiceGetMetadataInfoReturnsSnapshot(t *testing.T) {
+	metadataMap := newMetadataMap()
+	mts := &DefaultMetadataService{metadataMap: metadataMap}
+
+	got, err := mts.GetMetadataInfo("1")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.NotSame(t, metadataMap["default"], got)
+
+	metadataMap["default"].ReplaceExportedServices(nil)
+	metadataMap["default"].SetRevision("2")
+	assert.Len(t, got.Services, 1)
+	assert.Equal(t, "1", got.Revision)
 }
 
 func TestDefaultMetadataServiceGetMetadataServiceURL(t *testing.T) {

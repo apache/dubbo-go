@@ -39,6 +39,7 @@ import (
 
 import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/global"
 	pingv1 "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol/internal/gen/proto/connect/ping/v1"
 )
 
@@ -77,15 +78,19 @@ func TestH2CBufferedConn(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := &chunkConn{chunks: append([]string(nil), tc.chunks...)}
-			conn := &h2cBufferedConn{Conn: raw}
+			conn := &h2cBufferedConn{Conn: raw, size: 4096}
 			// Read the start as net/http does, one chunk at a time, leaving
 			// the last chunk unread.
 			head := tc.chunks[:max(len(tc.chunks)-1, 1)]
 			for _, chunk := range head {
+				require.Nil(t, conn.reader)
 				_, err := io.ReadFull(conn, make([]byte, len(chunk)))
 				require.NoError(t, err)
 			}
-			assert.Equal(t, tc.buffered, conn.reader != nil)
+			require.Equal(t, tc.buffered, conn.reader != nil)
+			if tc.buffered {
+				assert.Equal(t, 4096, conn.reader.Size())
+			}
 			// The rest reads back intact in small reads, which a buffered
 			// connection serves from one read of the underlying connection.
 			readsBefore := raw.reads
@@ -184,6 +189,17 @@ func (c *readCountingConn) Read(p []byte) (int, error) {
 // a unary call; buffered, concurrent calls share their reads. It replaces
 // netListen, so it does not run in parallel.
 func TestH2CServerBuffersReads(t *testing.T) {
+	zero := int64(0)
+	t.Run("default", func(t *testing.T) {
+		assert.Less(t, h2cReadsPerCall(t, nil), 2.0)
+	})
+	t.Run("disabled", func(t *testing.T) {
+		assert.GreaterOrEqual(t, h2cReadsPerCall(t, &global.TripleConfig{H2CReadBufferSize: &zero}), 4.0)
+	})
+}
+
+func h2cReadsPerCall(t *testing.T, cfg *global.TripleConfig) float64 {
+	t.Helper()
 	// The server listens on its own goroutine.
 	var listener atomic.Pointer[readCountingListener]
 	oldListen := netListen
@@ -198,7 +214,7 @@ func TestH2CServerBuffersReads(t *testing.T) {
 	}
 	t.Cleanup(func() { netListen = oldListen })
 
-	srv, _ := startTestServer(t, constant.CallHTTP2, nil, nil)
+	srv, _ := startTestServer(t, constant.CallHTTP2, cfg, nil)
 	t.Cleanup(func() { _ = srv.Stop() })
 	const procedure = "/h2c.Ping/Ping"
 	srv.mux.Handle(procedure, NewUnaryHandler(procedure, func() any { return &pingv1.PingRequest{} },
@@ -239,6 +255,5 @@ func TestH2CServerBuffersReads(t *testing.T) {
 	for err := range errs {
 		require.NoError(t, err)
 	}
-	perCall := float64(counter.reads.Load()-before) / calls
-	assert.Less(t, perCall, 2.0, "server socket reads per unary call")
+	return float64(counter.reads.Load()-before) / calls
 }

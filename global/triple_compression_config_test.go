@@ -75,3 +75,48 @@ func TestTripleCompressionConfigRoundTrip(t *testing.T) {
 	require.Nil(t, DefaultTripleConfig().ServerCompressMinBytes)
 	require.Nil(t, DefaultTripleConfig().Clone().ServerCompressMinBytes)
 }
+
+func TestTripleCompressionSwitchesRoundTrip(t *testing.T) {
+	on, off := true, false
+	for _, tc := range []struct {
+		name, json, yaml string
+		onAccept         *bool
+		request          string
+	}{
+		{"absent", `{}`, "{}\n", nil, ""},
+		{"on accept", `{"server-compress-on-accept":true}`, "server-compress-on-accept: true\n", &on, ""},
+		{"off", `{"server-compress-on-accept":false}`, "server-compress-on-accept: false\n", &off, ""},
+		{"request gzip", `{"request-compression":"gzip"}`, "request-compression: gzip\n", nil, "gzip"},
+	} {
+		for _, format := range []struct {
+			name      string
+			input     string
+			marshal   func(any) ([]byte, error)
+			unmarshal func([]byte, any) error
+		}{
+			{"json", tc.json, json.Marshal, json.Unmarshal},
+			{"yaml", tc.yaml, yaml.Marshal, func(b []byte, v any) error { return yaml.Unmarshal(b, v) }},
+		} {
+			t.Run(tc.name+"/"+format.name, func(t *testing.T) {
+				var config TripleConfig
+				require.NoError(t, format.unmarshal([]byte(format.input), &config))
+				require.Equal(t, tc.onAccept, config.ServerCompressOnAccept)
+				require.Equal(t, tc.request, config.RequestCompression)
+				encoded, err := format.marshal(&config)
+				require.NoError(t, err)
+				var roundTrip TripleConfig
+				require.NoError(t, format.unmarshal(encoded, &roundTrip))
+				require.Equal(t, config.ServerCompressOnAccept, roundTrip.ServerCompressOnAccept)
+				require.Equal(t, config.RequestCompression, roundTrip.RequestCompression)
+				clone := config.Clone()
+				require.Equal(t, config.ServerCompressOnAccept, clone.ServerCompressOnAccept)
+				require.Equal(t, config.RequestCompression, clone.RequestCompression)
+				if clone.ServerCompressOnAccept != nil {
+					require.NotSame(t, config.ServerCompressOnAccept, clone.ServerCompressOnAccept)
+				}
+			})
+		}
+	}
+	require.Nil(t, DefaultTripleConfig().ServerCompressOnAccept)
+	require.Empty(t, DefaultTripleConfig().RequestCompression)
+}

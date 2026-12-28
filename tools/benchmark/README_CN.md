@@ -17,7 +17,7 @@
 |------|---------|
 | Dubbo-Go | 20000 |
 | Dubbo-Java | 20001 |
-| gRPC | 50051 |
+| gRPC（`grpc-server` 同样使用） | 50051 |
 
 ## 目录结构
 
@@ -26,7 +26,7 @@ tools/benchmark
 ├── client/                  # 压测客户端
 │   ├── main.go              # 压测入口
 │   ├── clients/             # 客户端实现
-│   │   ├── dubbo_client.go  # Dubbo-Go客户端
+│   │   ├── dubbo_client.go  # Dubbo-Go客户端（grpc-server 用它驱动 gRPC 服务端）
 │   │   └── grpc_client.go   # gRPC客户端
 │   ├── generate.go          # Generate 流及其指标
 │   ├── observe.go           # 窗口内 CPU 读数和瓶颈判定
@@ -55,6 +55,7 @@ tools/benchmark
 │   └── grpc/                # gRPC服务端
 │       └── main.go
 ├── slowclient/              # 停止读取的慢客户端
+├── stream_ab/               # 对比 Triple 流式写缓冲开启和关闭时的性能
 ├── report/                  # Benchmark 工作流的 markdown 报告
 ├── proto/                   # 协议定义和生成的代码
 │   ├── benchmark.proto      # Protobuf定义文件
@@ -68,7 +69,8 @@ tools/benchmark
 │   ├── run_matrix.sh        # 基准测试报告的 unary 矩阵
 │   ├── run_ramp.sh          # 开环阶梯加压，定位拐点并采集 profile
 │   ├── run_stream.sh        # AI 流式场景，含慢客户端对照
-│   └── run_single.sh        # 单场景压测
+│   ├── run_single.sh        # 单场景压测
+│   └── tuning.sh            # 各脚本共用的 GOGC、GOMEMLIMIT 与 PGO 设置
 ├── config.yaml              # 压测配置
 ├── README.md                # 英文文档
 └── README_CN.md             # 中文文档
@@ -138,6 +140,29 @@ FRAMEWORKS="dubbo-go grpc" SIZES="128 1024" CONCURRENCIES=100 WARMUP=5s DURATION
 `run_all.sh` 现在直接调用 `run_matrix.sh`。与之前的循环相比：每个用例预热 15s、测量 30s（客户端默认为 10s 和 60s）；
 Linux 上服务端和客户端各绑定一半物理核；各框架在每个报文大小内轮流运行；端口 20000、20001 或 50051 被占用时脚本一开始就退出；
 某个用例失败后矩阵继续跑完。
+
+`DRY_RUN` 设为 `0` 以外的任意值时，脚本把矩阵的每个用例（结果名、端口、服务端命令）打印为一行 `[CASE]`，然后直接退出，跳过编译和运行。
+`dubbo-java` 和 `grpc-server` 只支持 protobuf，选中它们且 `SERIALIZATION` 为其他值时，脚本在开始阶段就退出。
+
+### 客户端与服务端开销
+
+矩阵中的框架名指服务端，驱动它的客户端决定了数字衡量的是哪一侧：
+
+| 框架 | 客户端 | 服务端 |
+|------|--------|--------|
+| `dubbo-go` | Dubbo-Go Triple | Dubbo-Go |
+| `dubbo-java` | Dubbo-Go Triple | Dubbo Java |
+| `grpc` | gRPC-Go | gRPC-Go |
+| `grpc-server` | Dubbo-Go Triple，走 gRPC 协议 | gRPC-Go（即 `grpc` 的服务端，原样使用） |
+
+`grpc-server` 与 `grpc` 只有客户端不同，`dubbo-go` 与 `grpc-server` 只有服务端不同（客户端成为瓶颈时，这一组仍含客户端开销）。
+Triple 客户端默认走 gRPC 协议（`application/grpc+proto`、带长度前缀的消息、状态放在 trailer 中），gRPC-Go 服务端直接应答；
+它返回的 gRPC 状态码会让调用失败。`grpc-server` 只支持 protobuf，因为 gRPC-Go 服务端使用 protobuf。
+
+报告的“Client and Server Cost”表按这几组用例的 QPS 相除：Client 为 `grpc-server` / `grpc`，Server 为 `dubbo-go` / `grpc-server`，
+Both 为 `dubbo-go` / `grpc`。每个比值按单次运行计算，只取三个用例都有成功调用的运行，再用几何平均合并各次运行，因此 Client × Server = Both。
+带 `*` 的 Server 值来自 Dubbo-Go 客户端成为 `grpc-server` 瓶颈（单独或与服务端同时）的运行，其中仍含客户端开销，应视为上界。
+1 MiB 下 Server 比值高于 1，原因是该报文大小下 Triple 客户端与 gRPC-Go 服务端配合较差，目前正在排查。
 
 ## 负载模型
 
@@ -286,6 +311,45 @@ Dubbo-Go 服务端用 RST_STREAM 重置超时的流，gRPC 客户端在 `reset_c
 对比不同慢流数量下正常流的 `ttft_ms` 和 `chunk_gap_ms` P99，以及服务端 goroutine：
 卡住的流会一直占用 handler，直到发送超时将其重置，或客户端主动放弃。
 
+## Triple 流式写缓冲对比（`stream_ab`）
+
+用 `stream_ab` 测量发送小消息时客户端写缓冲对吞吐量和尾延迟的影响。
+每个工作协程通过 h2c 打开一条 Triple 双向流，发送 `-msgs` 条消息，关闭发送端，再读完所有响应。
+
+在第一个终端进入 `tools/benchmark` 目录，启动 Dubbo-Go 服务端。
+
+```bash
+go run ./server/dubbo-go -port 20000 -serialization protobuf -compression none
+```
+
+在第二个终端进入同一目录，先运行探测命令。看到 `PROBE OK` 后，保持服务端不变，
+只切换 `-buffering`，依次运行两组压测。
+
+```bash
+go run ./stream_ab -probe
+go run ./stream_ab -buffering=false -concurrency=4 -warmup=1s -duration=5s
+go run ./stream_ab -buffering=true -concurrency=4 -warmup=1s -duration=5s
+```
+
+| 参数 | 说明 | 默认值 |
+|------|------|--------|
+| `-addr` | Dubbo-Go 服务端地址 | `127.0.0.1:20000` |
+| `-buffering` | 是否开启客户端写缓冲 | `true` |
+| `-payload` | 每条消息的负载字节数 | `128` |
+| `-msgs` | 每条流发送的消息数 | `128` |
+| `-concurrency` | 并发工作协程数 | `50` |
+| `-warmup` | 测量前的预热时长 | `10s` |
+| `-duration` | 预热后的测量时长 | `60s` |
+| `-timeout` | 单条流从开始到结束的超时时间 | `90s` |
+| `-probe` | 只运行一条流，输出探测结果或具体错误后退出 | `false` |
+
+先检查 `Failure`，再对比两组的 `QPS`（每秒成功完成的流数）和 `P99`
+（成功流的端到端耗时的第 99 百分位数，单位为毫秒）。
+`message throughput` 等于 `QPS × msgs`。例如，每秒完成 100 条流，每条流发送 128 条消息，
+即每秒发送 12,800 条消息。
+`payload throughput` 只统计客户端发送的负载
+（`QPS × msgs × payload / 1024²`，输出标为 `MB/s`）。
+
 ## 命令行参数
 
 | 参数 | 说明 | 默认值 |
@@ -328,15 +392,13 @@ Dubbo-Go 服务端用 RST_STREAM 重置超时的流，gRPC 客户端在 `reset_c
 
 | 参数 | 可选值 |
 |------|--------|
-| `--framework` | dubbo-go / dubbo-java / grpc |
+| `--framework` | dubbo-go / dubbo-java / grpc / grpc-server |
 | `--serialization` | hessian2 / protobuf / msgpack |
 | `--compression` | none / default / fastest |
 | `--mode` | unary / streaming / generate |
 
-只要客户端声明接受 gzip（dubbo-go 客户端始终声明），Triple 就会对 512 B 及以上的响应做 gzip 压缩。
-gRPC 和 Dubbo Java 服务端默认原样返回响应，业务显式开启后才压缩。
-为了同口径对比，Dubbo-Go 服务端在 `--compression none` 时关闭响应压缩；`default` 和 `fastest` 保持 Triple 默认行为。
-请求始终原样发送。
+请求始终原样发送。Triple、gRPC 和 Dubbo Java 服务端默认对原样请求原样返回响应，`--compression none` 即为同口径对比。
+`default` 和 `fastest` 下，Dubbo-Go 服务端开启 `server-compress-on-accept`，对 512 B 及以上的响应做 gzip 压缩（dubbo-go 客户端始终声明接受 gzip）。
 
 ## 单独启动服务端
 
@@ -364,7 +426,7 @@ java -jar target/benchmark-dubbo-java.jar
 工作流文件本身或 `.github/actions/setup-go` 的 push 时运行；fork 仓库中只在手动触发时运行。
 每个场景在两台 GitHub 托管的 `ubuntu-latest` runner 上各跑一次：unary 矩阵由 `scripts/run_matrix.sh` 执行（配置见[基准测试报告](#基准测试报告)），
 AI 流式场景由 `scripts/run_stream.sh` 对 Dubbo-Go 和 gRPC-Go 执行（200 / 800 / 2000 / 4000 条并发流，再让 50 条正常流与 0、200 条慢流并行）。
-`report` job 用 `go run ./tools/benchmark/report` 生成报告，表格与基准测试报告相同，每个框架占一行，写入运行摘要（run summary）。
+`report` job 用 `go run ./tools/benchmark/report` 生成报告，表格与基准测试报告相同，每个框架占一行，另附各报文大小的[客户端与服务端开销](#客户端与服务端开销)，写入运行摘要（run summary）。
 `benchmark-report` artifact 保存报告、`summary.json` 和原始结果 JSON，保留 90 天；各压测 job 的数据和日志保存在 `bench-*` artifact 中。
 手动运行可在 Actions 页面触发，或执行 `gh workflow run benchmark.yml --ref main -f streaming=false`（`streaming` 默认为 true）。
 同一分支的运行依次排队，GitHub 为每个分支只保留一个等待中的运行：等待期间新触发的运行会替换它。
@@ -505,11 +567,80 @@ JSON 结构（`schema_version` 1；closed 和 open 填写 `result`，ramp 填写
 }
 ```
 
+某一侧改动了 Go 的默认设置时，`env.client_tuning` 与 `env.server_tuning`（`gogc`、`gomemlimit`、`pgo`）记录对应取值，见[运行时调优](#运行时调优)。
+
 ### 日志文件
 
 日志保存在 `logs/` 目录下，包括：
 - `{scenario}.log` - 客户端压测日志
 - `{scenario}.server.log` - 服务端运行日志
+
+## 运行时调优
+
+在保持业务和框架代码保持原样的前提下，垃圾回收是 Triple Go 服务最主要的运行时可调开销。`run_matrix.sh` 和 `run_single.sh` 通过 `scripts/tuning.sh` 支持分别配置服务端与客户端参数；留空时沿用 Go 默认行为：
+
+| 环境变量 | 作用对象 | 说明 |
+|----------|----------|------|
+| `SERVER_GOGC` / `CLIENT_GOGC` | Go 服务端 / 客户端 | 设置 `GOGC`（如 `200`、`400`、`off`） |
+| `SERVER_GOMEMLIMIT` / `CLIENT_GOMEMLIMIT` | Go 服务端 / 客户端 | 设置 `GOMEMLIMIT`（如 `512MiB`、`2GiB`） |
+| `SERVER_PGO` / `CLIENT_PGO` | Dubbo-Go 服务端 / 客户端 | 编译时传入 `go build -pgo=<绝对路径>` |
+
+运行示例：
+
+```bash
+cd tools/benchmark
+FRAMEWORKS=dubbo-go \
+SERVER_GOGC=400 SERVER_GOMEMLIMIT=512MiB \
+CLIENT_GOGC=400 CLIENT_GOMEMLIMIT=512MiB \
+./scripts/run_matrix.sh
+```
+
+任意一侧改动默认设置时，结果 JSON 会把取值写入 `env.client_tuning` 和 `env.server_tuning`（含 `gogc`、`gomemlimit`、`pgo`；服务端环境变量在 Linux 上通过 `/proc` 读取，其他系统上只记录服务端的 PGO，客户端同时给出警告）；`report` 工具在环境摘要中列出这些设置，对比时跳过调优配置有差异的单元。
+
+### 同机 A/B 实测结果
+
+测试环境为 GitHub 托管 `ubuntu-latest`（4 vCPU，服务端绑核 0、客户端绑核 1，Go 1.25.0，`dubbo-go` → `dubbo-go`，unary 闭环，protobuf，关闭压缩，预热 15 s / 采样 30 s，并发 c50 与 c100）。每组实验在 2 台独立 runner 上同机交替执行：GC 扫描与单双侧对比各跑 2 轮交替（共 384 组数据），PGO 专项对比跑 4 轮交替（共 256 组数据）。表中百分比为同机基线上的 c50/c100 与双机均值；RSS 为采样窗口中位数（稳态）/ 峰值 `VmHWM`（单位 MB）。
+
+#### GOGC 与 GOMEMLIMIT（双侧同时设置）
+
+| 配置 | 128 B QPS / P99 | 1 KiB QPS / P99 | 16 KiB QPS / P99 | 1 MiB QPS / P99 | 单次调用 CPU 变化（128 B–16 KiB，服务端 / 客户端） | 服务端 RSS 稳态/峰值（128 B–16 KiB \| 1 MiB c100） | 客户端 RSS 稳态/峰值（128 B–16 KiB \| 1 MiB c100） |
+|------|-----------------|-----------------|------------------|-----------------|----------------------------------------------------|----------------------------------------------------|----------------------------------------------------|
+| `base`（默认 `GOGC=100`） | 基线 | 基线 | 基线 | 基线 | 0 / 0 µs | 51–56 / 52–60 \| 279 / 296 MB | 59–68 / 74–84 \| 661 / 739 MB |
+| `GOGC=200` | +13% / -11% | +15% / -11% | +16% / -10% | +3% / -1% | -8 至 -17 / -6 至 -13 µs | 56–65 / 57–70 \| 398 / 413 MB | 68–81 / 93–106 \| 983 / 1,063 MB |
+| `GOGC=400` | +21% / -18% | +22% / -15% | +24% / -16% | +5% / -3% | -12 至 -23 / -9 至 -19 µs | 66–82 / 68–89 \| 642 / 669 MB | 85–110 / 119–140 \| 1,652 / 1,762 MB |
+| `GOGC=400`, `GOMEMLIMIT=512MiB` | +20% / -16% | +21% / -14% | +24% / -16% | +3% / 0% | -11 至 -23 / -8 至 -18 µs | 66–82 / 68–90 \| 521 / 533 MB | 85–109 / 120–139 \| 524 / 546 MB |
+| 仅 `GOMEMLIMIT=512MiB` | +1% / -2% | 0% / +1% | 0% / +1% | -1% / +1% | 0 / 0 µs | 51–56 / 52–60 \| 275 / 291 MB | 59–68 / 74–83 \| 523 / 545 MB |
+| `GOGC=off`, `GOMEMLIMIT=512MiB` | +25% / -27% | +28% / -26% | +32% / -26% | +4% / -2% | -14 至 -29 / -10 至 -23 µs | 520–522 / 521–524 \| 520 / 535 MB | 522–523 / 525–534 \| 524 / 546 MB |
+
+#### 仅服务端 vs 仅客户端 vs 双侧（`GOGC=400`）
+
+| 配置 | 128 B QPS / P99 | 1 KiB QPS / P99 | 16 KiB QPS / P99 | 1 MiB QPS / P99 | 服务端 CPU 变化（128 B–16 KiB） | 客户端 CPU 变化（128 B–16 KiB） |
+|------|-----------------|-----------------|------------------|-----------------|---------------------------------|---------------------------------|
+| `server400` | +9% / -9% | +9% / -9% | +7% / -7% | +4% / 0% | -10% 至 -19%（-7 至 -13 µs） | 约 0%（-4% 至 +7%） |
+| `client400` | +8% / -9% | +12% / -13% | +6% / -7% | +1% / 0% | 约 -2%（-13% 至 +1%） | -8% 至 -17%（-6 至 -10 µs） |
+| `both400` | +14% / -13% | +21% / -17% | +19% / -17% | +6% / -3% | -12% 至 -24%（-8 至 -16 µs） | -6% 至 -19%（-5 至 -13 µs） |
+
+只调优其中一侧即可获得该进程绝大部分的 CPU 节省以及大约一半的闭环 QPS 提升；双侧同时配置时收益接近线性叠加。
+
+#### PGO（基于 Profile 的编译优化）
+
+在 c100 下分别采集 128 B、1 KiB、16 KiB、1 MiB 各 20 s 的 CPU profile，并通过 `go tool pprof -proto` 合并生成独立的 `server.pgo` 与 `client.pgo`。
+
+| 对比组（双机 × 4 轮交替） | 128 B QPS / P99 | 1 KiB QPS / P99 | 16 KiB QPS / P99 | 1 MiB QPS / P99 | 单次调用 CPU 变化（128 B–16 KiB，服务端 / 客户端） | RSS |
+|---------------------------|-----------------|-----------------|------------------|-----------------|----------------------------------------------------|-----|
+| `pgo` 对比 `base`（`GOGC=100`） | +4% / -2% | +5% / -5% | +3% / -3% | 0% / +1% | -3 µs / -2 至 -3 µs（-3% 至 -5%） | 持平 |
+| `pgo400` 对比 `both400`（`GOGC=400`） | +3% / -3% | +3% / -3% | +2% / -2% | 0% / +1% | -2 µs / -1 至 -2 µs（-2% 至 -4%） | 持平 |
+
+在 128 B–16 KiB 报文下，PGO 带来稳定、可复现的 +2–5% QPS 提升与 -2–5% CPU 节省，且内存占用持平（对比 `base` 时 48 组配对样本中有 43 组为正；叠加 `GOGC=400` 时 48 组中有 38 组为正）；在 1 MiB 大报文下收益为 0%，因为此时 CPU 主要消耗在 `runtime.memmove` 与系统调用上。整体 CPU profile 显示约 50–60% 的耗时集中在系统调用、内存拷贝、GC 与调度器锁上，决定了 PGO 内联优化的幅度保持在个位数区间。
+
+### 推荐配置
+
+- **默认首选（`GOGC=400` + `GOMEMLIMIT`）**：将 `GOGC` 设为 `400`，同时把 `GOMEMLIMIT` 设为容器或进程内存上限的 80–90%。`GOMEMLIMIT` 已计入 Go 运行时管理的全部内存（堆、goroutine 栈与运行时元数据），余量留给运行时之外的内存，例如 cgo 分配、外部 mmap、计入容器的页缓存与内核缓冲区，以及软上限的瞬时超出。中小报文（≤16 KiB）下可获得 +20–24% QPS 提升与 -14–16% P99 降幅，服务端 RSS 仅增加约 15–30 MB；遇到大报文突发（1 MiB c100）时，`GOMEMLIMIT` 可将内存控制在容器配额内（客户端峰值 RSS 从 1,762 MB 压低至 546 MB）。配置时应保证 `GOMEMLIMIT` 高于峰值并发下的常驻活跃堆，避免设得过低导致高频 GC（例如 1 MiB c100 下客户端在默认 `GOGC=100` 时已占用 661 MB 稳态 RSS，将其限制在 `512MiB` 会使吞吐回落到基线附近）。活跃堆本身逼近上限时，GC 会连续运行，最多占用约 50% 的 CPU；超过这一比例后，运行时允许内存越过 `GOMEMLIMIT` 以维持程序运行，余量过小时进程可能被 OOM kill，`GOGC=off` 时风险最高。
+- **保守方案（`GOGC=200` + `GOMEMLIMIT`）**：适合内存余量较紧的容器，在 ≤16 KiB 下带来 +13–16% QPS 与 -10–11% P99 收益，服务端 RSS 仅多出约 5–10 MB。
+- **仅设内存护栏（默认 `GOGC=100` + `GOMEMLIMIT`）**：在内存低于上限时几乎零开销，在大报文突发时可压低峰值。
+- **独占内存的高吞吐容器（`GOGC=off` + `GOMEMLIMIT`）**：在 ≤16 KiB 下取得最高吞吐（+25–32% QPS、-26–27% P99），代价是即使在小报文场景也会把 RSS 推至 `GOMEMLIMIT` 附近（约 520 MB，相对默认 51 MB 扩大约 10 倍）。该方案适合独占内存配额、活跃集可预测且在 cgroup 硬限制之下留足缓冲的容器；此时 `GOMEMLIMIT` 是触发 GC 的唯一条件。
+- **单侧为 Go 的部署**：当只有服务端或客户端使用 Dubbo-Go（例如 Dubbo-Go 服务端对接 Java 或浏览器客户端）时，仅调优 Go 这一侧即可在 ≤16 KiB 下降低该进程 10–19% 的 CPU 消耗。
+- **PGO 适用场景**：先调 GC 参数（收益大一个量级，构建流程保持原样）。若团队已有生产环境持续 CPU 采集流程，可将线上真实流量的 profile 归档为 `default.pgo` 以获取中小报文下额外 2–4% 的 CPU 收益；大报文为主（≥1 MiB）或缺少持续采集体系的服务可跳过 PGO。
 
 ## 性能优化
 

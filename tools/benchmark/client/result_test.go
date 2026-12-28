@@ -62,7 +62,7 @@ func TestNewStep(t *testing.T) {
 
 func TestWriteResult(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
-	r := &Result{Name: "run", Env: currentEnv("abc"), Result: &Step{QPS: 1}}
+	r := &Result{Name: "run", Env: currentEnv("abc", 0), Result: &Step{QPS: 1}}
 	path, err := writeResult(dir, r)
 	require.NoError(t, err)
 	assert.Equal(t, filepath.Join(dir, "run.json"), path)
@@ -79,7 +79,7 @@ func TestWriteResult(t *testing.T) {
 
 func TestCurrentEnvFallsBackToGitHubSHA(t *testing.T) {
 	t.Setenv("GITHUB_SHA", "deadbeef")
-	env := currentEnv("")
+	env := currentEnv("", 0)
 	assert.Equal(t, "deadbeef", env.GitSHA)
 	assert.NotEmpty(t, env.CPUModel)
 	assert.Positive(t, env.NumCPU)

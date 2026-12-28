@@ -144,6 +144,7 @@ func (h *tripleHandler) NewConn(
 		h.CompressionPools,
 		contentEncoding,
 		acceptEncoding,
+		h.CompressAcceptedResponses,
 	)
 	if failed == nil {
 		version := getHeaderCanonical(request.Header, tripleHeaderProtocolVersion)

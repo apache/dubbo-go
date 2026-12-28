@@ -47,6 +47,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/internal"
+	"dubbo.apache.org/dubbo-go/v3/internal/tripleconfig"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/dubbo3"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
@@ -122,7 +123,7 @@ func resolveServerTransport(url *common.URL) (*transportSettings, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Reject invalid keepalive settings here, before the service is exported:
+	// Reject invalid HTTP/2 settings here, before the service is exported:
 	// the listener applies them only when it starts serving.
 	if _, err = tri.ServerHTTP2Config(tripleConf); err != nil {
 		return nil, err
@@ -351,6 +352,15 @@ func (s *Server) validateTransportSettings(next *transportSettings) error {
 	if !reflect.DeepEqual(current.rawTLSConfig, next.rawTLSConfig) {
 		return fmt.Errorf("triple transport at %s already uses different TLS settings", next.location)
 	}
+	have, want := tripleconfig.Sizes(current.tripleConfig), tripleconfig.Sizes(next.tripleConfig)
+	switch {
+	case have.StreamWindow != want.StreamWindow:
+		return fmt.Errorf("triple transport at %s already uses a different initial-window-size", next.location)
+	case have.ConnectionWindow != want.ConnectionWindow:
+		return fmt.Errorf("triple transport at %s already uses a different connection-initial-window-size", next.location)
+	case current.tlsConfig == nil && current.callProtocol == constant.CallHTTP2 && have.H2CReadBuffer != want.H2CReadBuffer:
+		return fmt.Errorf("triple transport at %s already uses a different h2c-read-buffer-size", next.location)
+	}
 	return nil
 }
 
@@ -428,6 +438,13 @@ func resolveHandlerOptions(url *common.URL) ([]tri.HandlerOption, error) {
 		logger.Debugf("[Triple][Server] gzip compression minimum reduced from %d to %d for sendMaxBytes=%d", minBytes, effectiveMinBytes, sendMaxBytes)
 	}
 	handlerOpts = append(handlerOpts, tri.WithCompressMinBytes(effectiveMinBytes))
+	compressOnAccept, err := resolveServerCompressOnAccept(url, tripleConf)
+	if err != nil {
+		return nil, err
+	}
+	if compressOnAccept {
+		handlerOpts = append(handlerOpts, tri.WithCompressAcceptedResponses())
+	}
 	// Without a stream send timeout, Send waits under backpressure.
 	sendTimeout, err := resolveStreamSendTimeout(tripleConf)
 	if err != nil {
@@ -440,6 +457,21 @@ func resolveHandlerOptions(url *common.URL) ([]tri.HandlerOption, error) {
 	// Relay the messages of each served stream to the provider filters.
 	handlerOpts = append(handlerOpts, tri.WithInterceptors(streamMessageInterceptor{}))
 	return handlerOpts, nil
+}
+
+// resolveServerCompressOnAccept reports whether responses are compressed
+// whenever the caller accepts it. The service parameter takes
+// precedence over TripleConfig.ServerCompressOnAccept; both default to false,
+// so a response uses the compression of its request.
+func resolveServerCompressOnAccept(url *common.URL, tripleConf *global.TripleConfig) (bool, error) {
+	if raw := url.GetParam(ServerCompressOnAcceptParam, ""); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return false, fmt.Errorf("invalid service parameter %s %q: expected true or false", ServerCompressOnAcceptParam, raw)
+		}
+		return enabled, nil
+	}
+	return tripleConf != nil && tripleConf.ServerCompressOnAccept != nil && *tripleConf.ServerCompressOnAccept, nil
 }
 
 // resolveStreamSendTimeout parses TripleConfig.StreamSendTimeout. Unset, it

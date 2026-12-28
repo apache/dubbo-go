@@ -17,7 +17,7 @@ Performance benchmark suite for comparing **Dubbo-Go / Dubbo-Java / gRPC** frame
 |-----------|-------------|
 | Dubbo-Go | 20000 |
 | Dubbo-Java | 20001 |
-| gRPC | 50051 |
+| gRPC (also for `grpc-server`) | 50051 |
 
 ## Directory Structure
 
@@ -26,7 +26,7 @@ tools/benchmark
 ├── client/                  # Benchmark client
 │   ├── main.go              # Entry point
 │   ├── clients/             # Client implementations
-│   │   ├── dubbo_client.go  # Dubbo-Go client
+│   │   ├── dubbo_client.go  # Dubbo-Go client (also drives the gRPC server for grpc-server)
 │   │   └── grpc_client.go   # gRPC client
 │   ├── generate.go          # Generate streams and their metrics
 │   ├── observe.go           # Per-window CPU readings and bottleneck verdict
@@ -55,6 +55,7 @@ tools/benchmark
 │   └── grpc/                # gRPC server
 │       └── main.go
 ├── slowclient/              # Holds streams unread, like a stalled consumer
+├── stream_ab/               # Compare buffered and unbuffered Triple stream writes
 ├── report/                  # Markdown report of the Benchmark workflow
 ├── proto/                   # Protocol definitions and generated code
 │   ├── benchmark.proto      # Protobuf definition
@@ -68,7 +69,8 @@ tools/benchmark
 │   ├── run_matrix.sh        # Unary matrix of the benchmark report
 │   ├── run_ramp.sh          # Open-loop ramp with knee detection and profiles
 │   ├── run_stream.sh        # AI streaming with and without slow clients
-│   └── run_single.sh        # Run single benchmark
+│   ├── run_single.sh        # Run single benchmark
+│   └── tuning.sh            # GOGC, GOMEMLIMIT and PGO knobs of the runners
 ├── config.yaml              # Benchmark configuration
 ├── README.md                # English documentation
 └── README_CN.md             # Chinese documentation
@@ -149,6 +151,41 @@ case warms up for 15s and measures for 30s (the client defaults are 10s and
 Linux, the frameworks take turns within each payload size, the script stops at
 the start when port 20000, 20001 or 50051 is in use, and a failed case no
 longer stops the matrix.
+
+`DRY_RUN` set to any value but `0` prints each case of the matrix (result
+name, port and server command) on a `[CASE]` line and exits without building
+or running anything. `dubbo-java` and `grpc-server` support protobuf only, so
+the script stops at the start when either is selected with another
+`SERIALIZATION`.
+
+### Client and Server Cost
+
+In the matrix, a framework name names the server. The client that drives it
+decides which side a result measures:
+
+| Framework | Client | Server |
+|-----------|--------|--------|
+| `dubbo-go` | Dubbo-Go Triple | Dubbo-Go |
+| `dubbo-java` | Dubbo-Go Triple | Dubbo Java |
+| `grpc` | gRPC-Go | gRPC-Go |
+| `grpc-server` | Dubbo-Go Triple, on the gRPC wire | gRPC-Go (the server of `grpc`, unchanged) |
+
+`grpc-server` and `grpc` differ in the client only, `dubbo-go` and
+`grpc-server` in the server only (as long as the client is not the
+bottleneck). The Triple client speaks the gRPC wire by default
+(`application/grpc+proto`, length-prefixed messages, status in the trailers),
+which the gRPC-Go server answers as is; a gRPC status from it fails the call.
+`grpc-server` supports protobuf only, since the gRPC-Go server speaks protobuf.
+
+The "Client and Server Cost" table of the report divides the QPS of these
+pairs: Client is `grpc-server` / `grpc`, Server is `dubbo-go` / `grpc-server`
+and Both is `dubbo-go` / `grpc`. It takes each ratio per run, from the runs
+where all three cases had successful calls, and averages the runs with the
+geometric mean, so Client × Server = Both. A Server value marked `*` comes
+from a run where the Dubbo-Go client was a bottleneck of `grpc-server`, alone
+or with the server; it still includes client cost and is an upper bound. At 1 MiB the Server ratio
+lies above 1 because the Triple client and the gRPC-Go server work poorly
+together at that size, which is under investigation.
 
 ## Load Models
 
@@ -328,6 +365,47 @@ Compare the normal streams' `ttft_ms` and `chunk_gap_ms` P99 across the slow
 counts, and the server goroutines: a stalled stream holds its handler until
 the send timeout resets it or the client lets go.
 
+## Triple stream write buffering (`stream_ab`)
+
+Use `stream_ab` to measure how client write buffering affects throughput and
+tail latency for small messages. Each worker opens a bidirectional Triple
+stream over h2c, sends `-msgs` messages, closes its send side and reads all
+replies.
+
+In one terminal, start the Dubbo-Go server from `tools/benchmark`.
+
+```bash
+go run ./server/dubbo-go -port 20000 -serialization protobuf -compression none
+```
+
+In a second terminal in the same directory, run the probe. Once it prints
+`PROBE OK`, run both cases against the same server, changing only `-buffering`.
+
+```bash
+go run ./stream_ab -probe
+go run ./stream_ab -buffering=false -concurrency=4 -warmup=1s -duration=5s
+go run ./stream_ab -buffering=true -concurrency=4 -warmup=1s -duration=5s
+```
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `-addr` | Dubbo-Go server address | `127.0.0.1:20000` |
+| `-buffering` | Enable client write buffering | `true` |
+| `-payload` | Payload bytes per message | `128` |
+| `-msgs` | Messages sent per stream | `128` |
+| `-concurrency` | Number of concurrent workers | `50` |
+| `-warmup` | Warmup time before measurement | `10s` |
+| `-duration` | Measurement time after warmup | `60s` |
+| `-timeout` | Timeout for one complete stream | `90s` |
+| `-probe` | Run one stream, report any error and exit | `false` |
+
+Check `Failure` first, then compare `QPS` (successful streams per second) and
+`P99` (99th percentile of successful stream durations in milliseconds).
+`message throughput` is `QPS × msgs`. For example, 100 QPS with 128 messages
+per stream gives 12,800 msgs/s.
+`payload throughput` counts only the payload sent by the client
+(`QPS × msgs × payload / 1024²`, displayed as `MB/s`).
+
 ## Command Line Parameters
 
 | Parameter | Description | Default |
@@ -370,17 +448,16 @@ the send timeout resets it or the client lets go.
 
 | Parameter | Values |
 |-----------|--------|
-| `--framework` | dubbo-go / dubbo-java / grpc |
+| `--framework` | dubbo-go / dubbo-java / grpc / grpc-server |
 | `--serialization` | hessian2 / protobuf / msgpack |
 | `--compression` | none / default / fastest |
 | `--mode` | unary / streaming / generate |
 
-Triple gzips responses of 512 B or more whenever the client accepts gzip, which
-dubbo-go clients always do. gRPC and Dubbo Java servers answer uncompressed
-requests uncompressed unless the application asks for compression. To compare
-like with like, the Dubbo-Go server turns response compression off for
-`--compression none`; `default` and `fastest` keep the Triple default. Requests
-are sent uncompressed.
+Requests are sent uncompressed. Triple, gRPC and Dubbo Java servers answer an
+uncompressed request uncompressed by default, so `--compression none` compares
+like with like. With `default` and `fastest` the Dubbo-Go server turns on
+`server-compress-on-accept` and gzips responses of 512 B or more, since
+dubbo-go clients always accept gzip.
 
 ## Start Server Separately
 
@@ -413,7 +490,8 @@ configuration of the [Benchmark Report](#benchmark-report)), and
 `scripts/run_stream.sh` for Dubbo-Go and gRPC-Go (200 / 800 / 2000 / 4000
 concurrent streams, then 50 streams next to 0 and 200 slow streams). The
 `report` job builds the report with `go run ./tools/benchmark/report`: the
-same tables as the Benchmark Report, one row per framework. It writes the
+same tables as the Benchmark Report, one row per framework, and the
+[client and server cost](#client-and-server-cost) of each payload. It writes the
 report to the run summary. The `benchmark-report` artifact keeps it for 90 days
 with `summary.json` and the raw result JSON; each benchmark job keeps its data
 and logs in a `bench-*` artifact. To run it by hand, start it from the Actions
@@ -582,11 +660,135 @@ fills `steps` and `knee`; `latency_ms` is null for a step without successes):
 }
 ```
 
+`env.client_tuning` and `env.server_tuning` (`gogc`, `gomemlimit`, `pgo`)
+appear when a side left the Go defaults, see [Tuning](#tuning).
+
 ### Log Files
 
 Logs are saved in `logs/` directory, including:
 - `{scenario}.log` - Client benchmark logs
 - `{scenario}.server.log` - Server runtime logs
+
+## Tuning
+
+Garbage collection is the largest runtime cost a Triple Go service can adjust
+without code changes. `run_matrix.sh` and `run_single.sh` accept per-side
+environment variables (defined in `scripts/tuning.sh`) while keeping the Go
+defaults whenever they are unset:
+
+| Variable | Target | Effect |
+|----------|--------|--------|
+| `SERVER_GOGC` / `CLIENT_GOGC` | Go servers / client | Sets `GOGC` (e.g. `200`, `400`, `off`) |
+| `SERVER_GOMEMLIMIT` / `CLIENT_GOMEMLIMIT` | Go servers / client | Sets `GOMEMLIMIT` (e.g. `512MiB`, `2GiB`) |
+| `SERVER_PGO` / `CLIENT_PGO` | Dubbo-Go server / client | Builds with `go build -pgo=<abs-path>` |
+
+Example:
+
+```bash
+cd tools/benchmark
+FRAMEWORKS=dubbo-go \
+SERVER_GOGC=400 SERVER_GOMEMLIMIT=512MiB \
+CLIENT_GOGC=400 CLIENT_GOMEMLIMIT=512MiB \
+./scripts/run_matrix.sh
+```
+
+Each result JSON records non-default settings in `env.client_tuning` and
+`env.server_tuning` (`gogc`, `gomemlimit`, `pgo`; the server's environment
+variables are read via `/proc` on Linux, so elsewhere only its PGO profile is
+recorded and the client prints a warning). `report` prints them in the
+environment section and skips comparisons between cells measured with
+different settings.
+
+### Same-Runner A/B Results
+
+Measured on GitHub-hosted `ubuntu-latest` runners (4 vCPU, server pinned to
+core 0, client pinned to core 1, Go 1.25.0, `dubbo-go` → `dubbo-go`, unary
+closed loop, protobuf, compression `none`, 15 s warmup / 30 s measurement,
+c50 and c100). Each block alternates configs on the same runner across
+2 runners: 2 alternating reps for the GC sweep and side split (384 cells),
+and 4 alternating reps for PGO (256 cells). Percentages are means over c50/c100
+and both runners against the baseline on the same runner; RSS is steady median
+in-window / peak `VmHWM` in MB.
+
+#### GOGC and GOMEMLIMIT (both sides)
+
+| Config | 128 B QPS / P99 | 1 KiB QPS / P99 | 16 KiB QPS / P99 | 1 MiB QPS / P99 | CPU Δ/call (128 B–16 KiB, srv / cli) | Server RSS steady/peak (128 B–16 KiB \| 1 MiB c100) | Client RSS steady/peak (128 B–16 KiB \| 1 MiB c100) |
+|--------|-----------------|-----------------|------------------|-----------------|---------------------------------------|------------------------------------------------------|------------------------------------------------------|
+| `base` (`GOGC=100`) | baseline | baseline | baseline | baseline | 0 / 0 µs | 51–56 / 52–60 \| 279 / 296 MB | 59–68 / 74–84 \| 661 / 739 MB |
+| `GOGC=200` | +13% / -11% | +15% / -11% | +16% / -10% | +3% / -1% | -8 to -17 / -6 to -13 µs | 56–65 / 57–70 \| 398 / 413 MB | 68–81 / 93–106 \| 983 / 1,063 MB |
+| `GOGC=400` | +21% / -18% | +22% / -15% | +24% / -16% | +5% / -3% | -12 to -23 / -9 to -19 µs | 66–82 / 68–89 \| 642 / 669 MB | 85–110 / 119–140 \| 1,652 / 1,762 MB |
+| `GOGC=400`, `GOMEMLIMIT=512MiB` | +20% / -16% | +21% / -14% | +24% / -16% | +3% / 0% | -11 to -23 / -8 to -18 µs | 66–82 / 68–90 \| 521 / 533 MB | 85–109 / 120–139 \| 524 / 546 MB |
+| `GOMEMLIMIT=512MiB` only | +1% / -2% | 0% / +1% | 0% / +1% | -1% / +1% | 0 / 0 µs | 51–56 / 52–60 \| 275 / 291 MB | 59–68 / 74–83 \| 523 / 545 MB |
+| `GOGC=off`, `GOMEMLIMIT=512MiB` | +25% / -27% | +28% / -26% | +32% / -26% | +4% / -2% | -14 to -29 / -10 to -23 µs | 520–522 / 521–524 \| 520 / 535 MB | 522–523 / 525–534 \| 524 / 546 MB |
+
+#### Server-only vs Client-only vs Both (`GOGC=400`)
+
+| Config | 128 B QPS / P99 | 1 KiB QPS / P99 | 16 KiB QPS / P99 | 1 MiB QPS / P99 | Server CPU Δ (128 B–16 KiB) | Client CPU Δ (128 B–16 KiB) |
+|--------|-----------------|-----------------|------------------|-----------------|-----------------------------|-----------------------------|
+| `server400` | +9% / -9% | +9% / -9% | +7% / -7% | +4% / 0% | -10% to -19% (-7 to -13 µs) | ~0% (-4% to +7%) |
+| `client400` | +8% / -9% | +12% / -13% | +6% / -7% | +1% / 0% | ~-2% (-13% to +1%) | -8% to -17% (-6 to -10 µs) |
+| `both400` | +14% / -13% | +21% / -17% | +19% / -17% | +6% / -3% | -12% to -24% (-8 to -16 µs) | -6% to -19% (-5 to -13 µs) |
+
+Tuning one side alone recovers almost all of that process's CPU savings and
+roughly half of the closed-loop QPS gain; tuning both sides is nearly additive.
+
+#### PGO (Profile-Guided Optimization)
+
+Profiles were collected from 20 s CPU captures at each payload size (128 B,
+1 KiB, 16 KiB, 1 MiB at c100) and merged with `go tool pprof -proto` into
+separate `server.pgo` and `client.pgo` files.
+
+| Comparison (4 alternating reps × 2 runners) | 128 B QPS / P99 | 1 KiB QPS / P99 | 16 KiB QPS / P99 | 1 MiB QPS / P99 | CPU Δ (128 B–16 KiB, srv / cli) | RSS |
+|---------------------------------------------|-----------------|-----------------|------------------|-----------------|---------------------------------|-----|
+| `pgo` vs `base` (`GOGC=100`) | +4% / -2% | +5% / -5% | +3% / -3% | 0% / +1% | -3 µs / -2 to -3 µs (-3% to -5%) | unchanged |
+| `pgo400` vs `both400` (`GOGC=400`) | +3% / -3% | +3% / -3% | +2% / -2% | 0% / +1% | -2 µs / -1 to -2 µs (-2% to -4%) | unchanged |
+
+PGO delivers a real, reproducible +2–5% QPS and -2–5% CPU improvement at
+128 B–16 KiB with zero memory overhead (43/48 paired reps positive vs `base`,
+38/48 positive vs `both400`), and 0% at 1 MiB where `runtime.memmove` and
+syscalls dominate. The gain is bounded because ~50–60% of flat CPU sits in
+syscalls, memory copies, GC, and scheduler locks that PGO inlining cannot remove.
+
+### Recommended Settings
+
+- **Default recommendation (`GOGC=400` + `GOMEMLIMIT`)**: Set `GOGC=400`
+  together with `GOMEMLIMIT` at roughly 80–90% of the container or process
+  memory limit. `GOMEMLIMIT` already counts all memory the Go runtime manages
+  (heap, goroutine stacks, runtime metadata); the headroom is for memory
+  outside it, such as cgo allocations, external mmap, page cache and kernel
+  buffers charged to the container, and overshoot of the soft limit. For small
+  and medium payloads (≤16 KiB), this recovers
+  +20–24% QPS and -14–16% P99 for only ~15–30 MB of extra server RSS. Under
+  large-payload spikes (1 MiB c100), `GOMEMLIMIT` prevents the unbounded
+  `GOGC=400` heap growth (capping client peak RSS from 1,762 MB down to 546 MB).
+  Size `GOMEMLIMIT` comfortably above the live heap at peak concurrency; if
+  the limit falls below the steady live working set (as happened to the client
+  at 1 MiB c100 with `512MiB`, where even `GOGC=100` needed 661 MB steady),
+  GC cycles frequently and throughput drops back toward baseline. When the live
+  heap itself approaches the limit, GC runs back to back and takes up to about
+  50% of the CPU; beyond that the runtime lets memory exceed `GOMEMLIMIT` to
+  keep the program running, so tight headroom risks an OOM kill, most of all
+  with `GOGC=off`.
+- **Conservative option (`GOGC=200` + `GOMEMLIMIT`)**: Good for memory-tight
+  containers; captures +13–16% QPS and -10–11% P99 at ≤16 KiB with minimal
+  extra RSS (+5–10 MB on the server).
+- **Safety rail only (`GOMEMLIMIT` with default `GOGC=100`)**: Adds no
+  measurable overhead while memory stays below the limit and trims large-payload
+  peaks.
+- **Dedicated high-throughput containers (`GOGC=off` + `GOMEMLIMIT`)**: Gives
+  the highest throughput (+25–32% QPS, -26–27% P99 at ≤16 KiB), at the cost of
+  keeping RSS pinned near `GOMEMLIMIT` even at low payload sizes (~520 MB vs
+  51 MB default). Use only when the container owns its memory budget exclusively
+  and `GOMEMLIMIT` leaves generous headroom below the cgroup hard limit: with
+  no `GOGC` trigger, the limit is the only thing that starts a GC cycle.
+- **Single-side deployments**: When only one side runs Dubbo-Go (for example,
+  a Dubbo-Go server serving Java or browser clients), tuning that side alone
+  already cuts its CPU by 10–19% at ≤16 KiB.
+- **PGO**: Apply GC tuning first (5–10× larger impact, zero build changes).
+  Add PGO (`default.pgo` collected from production traffic, not from synthetic
+  benchmarks) only if you already run continuous CPU profiling in production
+  and care about an extra 2–4% CPU reduction on small/medium payloads; skip it
+  for large-payload (≥1 MiB) services.
 
 ## Performance Optimization
 

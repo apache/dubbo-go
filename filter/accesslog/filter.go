@@ -183,14 +183,18 @@ func (f *Filter) buildAccessLogData(ctx context.Context, _ base.Invoker, invocat
 		// todo(after the paramTypes were set to the invocation. we should change this implementation)
 		typeBuilder := strings.Builder{}
 
-		builder.WriteString(reflect.ValueOf(invocation.Arguments()[0]).String())
-		typeBuilder.WriteString(reflect.TypeOf(invocation.Arguments()[0]).Name())
-		for idx := 1; idx < len(invocation.Arguments()); idx++ {
-			arg := invocation.Arguments()[idx]
-			builder.WriteString(",")
+		for idx, arg := range invocation.Arguments() {
+			if idx > 0 {
+				builder.WriteString(",")
+				typeBuilder.WriteString(",")
+			}
+			// reflect.TypeOf(nil) returns a nil Type, whose methods panic.
+			if arg == nil {
+				builder.WriteString("nil")
+				typeBuilder.WriteString("nil")
+				continue
+			}
 			builder.WriteString(reflect.ValueOf(arg).String())
-
-			typeBuilder.WriteString(",")
 			typeBuilder.WriteString(reflect.TypeOf(arg).Name())
 		}
 		dataMap[Arguments] = builder.String()

@@ -112,6 +112,22 @@ func (info *MetadataInfo) JavaClassName() string {
 	return "org.apache.dubbo.metadata.MetadataInfo"
 }
 
+// GetRevision returns the revision. Use it instead of reading the Revision
+// field when the metadata may change concurrently.
+func (info *MetadataInfo) GetRevision() string {
+	info.mu.RLock()
+	defer info.mu.RUnlock()
+	return info.Revision
+}
+
+// SetRevision sets the revision. Use it instead of writing the Revision
+// field when the metadata may be read concurrently.
+func (info *MetadataInfo) SetRevision(revision string) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	info.Revision = revision
+}
+
 // AddService add provider service info to MetadataInfo
 func (info *MetadataInfo) AddService(url *common.URL) {
 	info.mu.Lock()
@@ -125,7 +141,7 @@ func (info *MetadataInfo) AddService(url *common.URL) {
 func (info *MetadataInfo) addServiceWithoutLock(url *common.URL) {
 	service := NewServiceInfoWithURL(url)
 	info.Services[service.GetMatchKey()] = service
-	addUrl(info.exportedServiceURLs, url)
+	putExportedUrl(info.exportedServiceURLs, url)
 	if info.App == "" {
 		info.App = url.GetParam(constant.ApplicationKey, "")
 	}
@@ -134,22 +150,57 @@ func (info *MetadataInfo) addServiceWithoutLock(url *common.URL) {
 	}
 }
 
-// addUrl adds a service URL to the map depending on the ServiceKey.
+// putExportedUrl adds an exported service URL to the map depending on the
+// ServiceKey. A URL with the same Key, that is the same protocol, address,
+// service, group and version, is replaced: exporting a service again, as an
+// override does with new parameters, leaves one URL that one removal clears.
+func putExportedUrl(m map[string][]*common.URL, url *common.URL) {
+	key := url.Key()
+	urls := m[url.ServiceKey()]
+	for i, u := range urls {
+		if u.Key() == key {
+			urls[i] = url
+			return
+		}
+	}
+	m[url.ServiceKey()] = append(urls, url)
+}
+
+// addUrl adds a service URL to the map depending on the ServiceKey. A URL
+// identical to one already present is not added again.
 func addUrl(m map[string][]*common.URL, url *common.URL) {
-	if _, ok := m[url.ServiceKey()]; !ok {
-		m[url.ServiceKey()] = make([]*common.URL, 0)
+	urlString := url.String()
+	for _, u := range m[url.ServiceKey()] {
+		if u.String() == urlString {
+			return
+		}
 	}
 	m[url.ServiceKey()] = append(m[url.ServiceKey()], url)
 }
 
 // removeUrl removes a service URL from the map depending on the ServiceKey.
+// A URL with the same Key, and so the same address, is preferred; otherwise
+// the first URL equal regardless of address is removed.
 func removeUrl(m map[string][]*common.URL, url *common.URL) {
 	if urls, ok := m[url.ServiceKey()]; ok {
+		index := -1
+		key := url.Key()
 		for i, u := range urls {
-			if u.URLEqual(url) {
-				m[url.ServiceKey()] = deleteItem(urls, i)
+			if u.Key() == key {
+				index = i
 				break
 			}
+		}
+		if index < 0 {
+			for i, u := range urls {
+				if u.URLEqual(url) {
+					index = i
+					break
+				}
+			}
+		}
+		if index >= 0 {
+			m[url.ServiceKey()] = deleteItem(urls, index)
 		}
 		if len(m[url.ServiceKey()]) == 0 {
 			delete(m, url.ServiceKey())
@@ -163,10 +214,38 @@ func deleteItem(slice []*common.URL, index int) []*common.URL {
 	return slice
 }
 
+// AddServiceAndResetRevision adds a service and clears the revision in the
+// same step, so a reader never sees the new services under the old revision.
+// The caller sets the new revision once it is computed.
+func (info *MetadataInfo) AddServiceAndResetRevision(url *common.URL) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+
+	info.addServiceWithoutLock(url)
+	info.Revision = ""
+}
+
+// RemoveServiceAndResetRevision removes a service and clears the revision in
+// the same step, so a reader never sees the remaining services under the old
+// revision. The caller sets the new revision once it is computed.
+func (info *MetadataInfo) RemoveServiceAndResetRevision(url *common.URL) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+
+	info.removeServiceWithoutLock(url)
+	info.Revision = ""
+}
+
 func (info *MetadataInfo) RemoveService(url *common.URL) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
 
+	info.removeServiceWithoutLock(url)
+}
+
+// removeServiceWithoutLock removes a service URL without acquiring the lock.
+// The caller must hold info.mu.Lock() before calling this method.
+func (info *MetadataInfo) removeServiceWithoutLock(url *common.URL) {
 	service := NewServiceInfoWithURL(url)
 	removeUrl(info.exportedServiceURLs, url)
 	if replacement := info.findExportedServiceURL(service.GetMatchKey()); replacement != nil {

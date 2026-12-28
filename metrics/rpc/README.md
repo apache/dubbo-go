@@ -104,7 +104,7 @@ Every RPC series carries exactly these labels, on both sides:
 | `hostname` | Local host name | 1 per process |
 | `ip` | Local IP | 1 per process |
 | `interface` | Service interface, e.g. `org.apache.dubbo.UserService` | Bounded by code |
-| `method` | RPC method name; for a generic call, the method it invokes, on the provider only when the service exports it and `$invoke` otherwise | Bounded by code |
+| `method` | RPC method name; on the provider, the method a generic call invokes when the service exports it and `$invoke` otherwise, and `unknown` when the service does not export a requested method; `$echo` keeps its name | Bounded by code |
 | `group` | Service group, empty when unset | Bounded by config |
 | `version` | Service version, empty when unset | Bounded by config |
 | `protocol` | RPC protocol from the service URL: `dubbo`, `tri`, ... | Bounded by config |
@@ -124,8 +124,12 @@ The series count of one RPC metric is roughly
 `instances x interfaces x methods x groups x versions x protocols`.
 `interface`, `method` and `protocol` are bounded by your code and
 configuration. The real cardinality risks are (a) generic invocations on the
-consumer whose method names come from untrusted input and (b) dynamically
-generated groups or versions. Avoid both, or drop those labels with Prometheus `metric_relabel_configs`.
+consumer, whose method names come from untrusted input, and (b) dynamically
+generated groups or versions. Avoid both, or drop those labels with Prometheus
+`metric_relabel_configs`. On the provider, a request naming a method the
+service does not export is labeled `$invoke` (generic) or `unknown` (any other
+call), so a caller cannot grow the series count with arbitrary method names.
+The `$echo` health check is a fixed exception and keeps its name.
 Series are created lazily: success-only traffic never creates failure series.
 
 ### Failure taxonomy (#3337)
@@ -139,9 +143,9 @@ Provider and consumer share one taxonomy. It mirrors Java Dubbo's
 | limit | `requests_limit_total` | `LIMIT_EXCEEDED_EXCEPTION` | Triple `ResourceExhausted`; provider `tps` and `execute` rejections; Sentinel default fallback (provider and consumer) |
 | service_unavailable | `requests_failed_service_unavailable_total` | `FORBIDDEN_EXCEPTION`, `NO_INVOKER_AVAILABLE_AFTER_FILTER`, `METHOD_NOT_FOUND` | Triple `Unavailable`/`PermissionDenied`; destroyed invoker; closed remoting client; provider service or method not found; Dubbo `SERVICE_NOT_FOUND` status |
 | business | `requests_business_failed_total` | `BIZ_EXCEPTION` | Triple `BizError`; error returned by the provider service implementation; Dubbo exception payload with status `OK` |
-| network | `requests_failed_network_total` | `NETWORK_EXCEPTION` | Confirmed transport failure (`net.OpError` at Getty write / Triple HTTP Do); no Getty session; closed Getty client |
+| network | `requests_failed_network_total` | `NETWORK_EXCEPTION` | Confirmed transport failure (`net.OpError` at Getty write / Triple HTTP Do); no Getty session; closed Getty client; Dubbo `SERVICE_ERROR`/`SERVER_THREADPOOL_EXHAUSTED_ERROR` status |
 | codec | `requests_failed_codec_total` | `SERIALIZATION_EXCEPTION` | Local serializer failure; Dubbo `SERIALIZATION_ERROR`/`BAD_REQUEST`/`BAD_RESPONSE` status |
-| unknown | `requests_unknown_failed_total` | `UNKNOWN_EXCEPTION` | Everything else, e.g. a provider panic, Dubbo `SERVICE_ERROR`/`SERVER_ERROR`/`CLIENT_ERROR`, a canceled context |
+| unknown | `requests_unknown_failed_total` | `UNKNOWN_EXCEPTION` | Everything else, e.g. a provider panic, Dubbo `SERVER_ERROR`/`CLIENT_ERROR`, a canceled context |
 
 Producers declare categories in one of two ways. Neither changes the error
 message or breaks `errors.Is`/`errors.As`:
@@ -177,8 +181,14 @@ Known limits:
   it returns a plain error. An error that carries its own classification, such
   as a Triple `ResourceExhausted` status or an `rpcerror` kind, keeps it.
 - Consumers see a provider's `tps` or `execute` rejection differently by
-  protocol: a Triple consumer as service_unavailable (`UNAVAILABLE`), a Dubbo
-  protocol consumer as business (status `OK` plus an exception payload).
+  protocol. A Triple consumer sees both as service_unavailable
+  (`UNAVAILABLE`). A Dubbo protocol consumer sees an `execute` rejection as
+  network (status `SERVICE_ERROR`, as Java's `ExecuteLimitFilter` throws it)
+  and a `tps` rejection as business (status `OK` plus an exception payload, as
+  Java's `TpsLimitFilter` returns it).
+- A Dubbo protocol consumer counts `BAD_REQUEST`/`BAD_RESPONSE` as codec,
+  `SERVICE_NOT_FOUND` as service_unavailable and `SERVER_ERROR`/`CLIENT_ERROR`
+  as unknown. Java counts all of them as network.
 - Failures raised by the cluster before a provider invoker is selected, such
   as "no provider available", happen outside the per-invoker filter chain, so
   consumer metrics do not count them. Java counts them as service_unavailable.
@@ -253,8 +263,16 @@ sum by (interface) (rate(dubbo_provider_requests_business_failed_total[5m]))
   - Missing Getty sessions and closed Getty clients go to network.
   - Dubbo `SERIALIZATION_ERROR`/`BAD_REQUEST`/`BAD_RESPONSE` go to codec.
   - Sentinel default-fallback rejections counted by the consumer go to limit.
+  - Dubbo `SERVICE_ERROR`/`SERVER_THREADPOOL_EXHAUSTED_ERROR` responses go to
+    network, as Java's `MetricsSupport` counts them.
 
   `requests_failed_total` is unchanged.
+- **New `method` label value.** A Dubbo provider call to a method the service
+  does not export is now labeled `method="unknown"` instead of the requested
+  name. It still counts as service_unavailable. Dashboards that selected such
+  calls by the requested method name should use `unknown`; label values are now
+  bounded by the exported methods. The `$echo` health check keeps
+  `method="$echo"`.
 - **No renames.** No metric is renamed or removed. A few names still differ
   from the [Dubbo standard metrics](https://cn.dubbo.apache.org/zh-cn/overview/reference/metrics/standard_metrics/),
   and dubbo-go keeps its own names for compatibility:

@@ -141,6 +141,8 @@ func Classify(err error) Classification {
 		c.Category = CategoryBusiness
 	case KindCodec:
 		c.Category = CategoryCodec
+	case KindNetwork:
+		c.Category = CategoryNetwork
 	default:
 		if code == 14 {
 			c.Category = CategoryServiceUnavailable

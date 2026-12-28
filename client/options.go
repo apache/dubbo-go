@@ -35,6 +35,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/graceful_shutdown"
 	"dubbo.apache.org/dubbo-go/v3/internal"
+	"dubbo.apache.org/dubbo-go/v3/internal/tripleconfig"
 	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 	"dubbo.apache.org/dubbo-go/v3/protocol"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
@@ -77,6 +78,16 @@ func defaultReferenceOptions() *ReferenceOptions {
 		Protocols:   make(map[string]*global.ProtocolConfig),
 		Registries:  global.DefaultRegistriesConfig(),
 	}
+}
+
+// Validate before discovery, even when no provider is currently available.
+// A transport error during Refer can otherwise be reduced to a nil invoker.
+func validateTripleFrameSize(protocol string, cfg *global.ClientProtocolConfig) error {
+	if protocol != constant.TriProtocol || cfg == nil {
+		return nil
+	}
+	_, err := tripleconfig.ClientMaxFrameSize(cfg.TripleConfig)
+	return err
 }
 
 func (refOpts *ReferenceOptions) init(opts ...ReferenceOption) error {
@@ -137,6 +148,10 @@ func (refOpts *ReferenceOptions) init(opts ...ReferenceOption) error {
 		if refOpts.Consumer != nil && refOpts.Consumer.Protocol != "" {
 			refConf.Protocol = refOpts.Consumer.Protocol
 		}
+	}
+
+	if err := validateTripleFrameSize(refConf.Protocol, refConf.ProtocolClientConfig); err != nil {
+		return err
 	}
 
 	// init serialization
@@ -745,6 +760,10 @@ func (cliOpts *ClientOptions) init(opts ...ClientOption) error {
 	// init protocol
 	if cliOpts.Consumer.Protocol == "" {
 		cliOpts.Consumer.Protocol = constant.TriProtocol
+	}
+
+	if err := validateTripleFrameSize(cliOpts.Consumer.Protocol, cliOpts.overallReference.ProtocolClientConfig); err != nil {
+		return err
 	}
 
 	// Inherit consumer defaults before applying the protocol default.

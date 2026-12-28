@@ -59,10 +59,51 @@ type result struct {
 		CPUModel  string `json:"cpu_model"`
 		HostCPUs  int    `json:"host_cpus"`
 		GitSHA    string `json:"git_sha"`
+		// ClientTuning and ServerTuning are nil when the GC settings and the
+		// build keep the Go defaults.
+		ClientTuning *tuning `json:"client_tuning"`
+		ServerTuning *tuning `json:"server_tuning"`
 	} `json:"env"`
 	Result         *step           `json:"result"`
 	TimelineStart  string          `json:"timeline_start"`
 	ServerTimeline []timelinePoint `json:"server_timeline"`
+}
+
+// tuning is the GC settings and the PGO profile of a Go process.
+type tuning struct {
+	GOGC       string `json:"gogc"`
+	GOMEMLIMIT string `json:"gomemlimit"`
+	PGO        string `json:"pgo"`
+}
+
+func (t *tuning) String() string {
+	if t == nil {
+		return ""
+	}
+	var parts []string
+	if t.GOGC != "" {
+		parts = append(parts, "GOGC="+t.GOGC)
+	}
+	if t.GOMEMLIMIT != "" {
+		parts = append(parts, "GOMEMLIMIT="+t.GOMEMLIMIT)
+	}
+	if t.PGO != "" {
+		parts = append(parts, "PGO "+t.PGO)
+	}
+	return strings.Join(parts, " ")
+}
+
+// tuning describes the settings of both sides, e.g. "client GOGC=400,
+// server GOGC=400"; it is empty when both keep the defaults.
+func (res *result) tuning() string {
+	var sides []string
+	if c := res.Env.ClientTuning.String(); c != "" {
+		sides = append(sides, "client "+c)
+	}
+	if s := res.Env.ServerTuning.String(); s != "" {
+		sides = append(sides, "server "+s)
+	}
+	return strings.Join(sides, ", ")
 }
 
 type step struct {

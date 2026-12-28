@@ -616,6 +616,90 @@ func TestRPCInvocation_ConcurrentAccess(t *testing.T) {
 	assert.Equal(t, mockInvoker, finalInvoker, "Final check: Invoker should match")
 }
 
+func TestRPCInvocationClone(t *testing.T) {
+	var nilInv *RPCInvocation
+	assert.Nil(t, nilInv.Clone())
+
+	url, err := common.NewURL("dubbo://127.0.0.1:20000/test")
+	require.NoError(t, err)
+	ivk := &mockInvoker{url: url}
+	reply := "resp"
+	sliceVal := []string{"v1"}
+	type cloneCtxKey struct{}
+	ctx := context.WithValue(t.Context(), cloneCtxKey{}, "ctx-val")
+
+	orig := NewRPCInvocationWithOptions(
+		WithMethodName("Echo"),
+		WithParameterTypes([]reflect.Type{reflect.TypeFor[string]()}),
+		WithParameterTypeNames([]string{"java.lang.String"}),
+		WithParameterValues([]reflect.Value{reflect.ValueOf("req")}),
+		WithParameterRawValues([]any{"req", &reply}),
+		WithArguments([]any{"req"}),
+		WithReply(&reply),
+		WithCallBack("cb"),
+		WithContext(ctx),
+		WithAttachments(map[string]any{
+			"token": "orig-token",
+			"multi": sliceVal,
+		}),
+		WithInvoker(ivk),
+	)
+	orig.SetAttribute("provider", "orig")
+
+	cloned := orig.Clone()
+	require.NotNil(t, cloned)
+	assert.NotSame(t, orig, cloned)
+	assert.Equal(t, orig.MethodName(), cloned.MethodName())
+	assert.Equal(t, orig.ParameterTypes(), cloned.ParameterTypes())
+	assert.Equal(t, orig.ParameterTypeNames(), cloned.ParameterTypeNames())
+	assert.Equal(t, orig.ParameterValues(), cloned.ParameterValues())
+	assert.Equal(t, orig.ParameterRawValues(), cloned.ParameterRawValues())
+	assert.Equal(t, orig.Arguments(), cloned.Arguments())
+	assert.Same(t, &reply, cloned.Reply())
+	assert.Equal(t, orig.CallBack(), cloned.CallBack())
+	assert.Equal(t, ctx, cloned.Context())
+	assert.Same(t, ivk, cloned.Invoker())
+	assert.Equal(t, "orig", cloned.GetAttributeWithDefaultValue("provider", ""))
+
+	// Mutating the clone does not affect the original.
+	cloned.SetAttachment("token", "clone-token")
+	cloned.Attachments()["multi"].([]string)[0] = "mutated"
+	cloned.SetAttribute("provider", "clone")
+	cloned.ParameterRawValues()[1] = "other"
+	cloned.ParameterTypeNames()[0] = "other.Type"
+
+	assert.Equal(t, "orig-token", orig.GetAttachmentWithDefaultValue("token", ""))
+	assert.Equal(t, []string{"v1"}, sliceVal)
+	assert.Equal(t, "orig", orig.GetAttributeWithDefaultValue("provider", ""))
+	assert.Same(t, &reply, orig.ParameterRawValues()[1])
+	assert.Equal(t, "java.lang.String", orig.ParameterTypeNames()[0])
+
+	// Nil attachments stays nil on clone; concurrent mutations on separate clones are race-free.
+	bare := NewRPCInvocationWithOptions(WithMethodName("Bare"))
+	c1 := bare.Clone()
+	c2 := bare.Clone()
+	assert.Nil(t, c1.Attachments())
+	assert.NotNil(t, c1.Attributes())
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			c1.SetAttachment("k", "1")
+			c1.SetAttribute("a", "1")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			c2.SetAttachment("k", "2")
+			c2.SetAttribute("a", "2")
+		}
+	}()
+	wg.Wait()
+}
+
 // mockInvoker is a simple mock implementation of base.Invoker for testing
 type mockInvoker struct {
 	url *common.URL

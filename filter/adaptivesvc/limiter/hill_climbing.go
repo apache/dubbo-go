@@ -140,7 +140,9 @@ func (u *HillClimbingUpdater) DoUpdate() error {
 	}()
 	VerboseDebugf("[HillClimbingUpdater] A request finished, the limiter will be updated, seq: %d.", u.seq)
 
-	rtt := uint64(time.Since(u.startTime).Milliseconds())
+	// Keep the fraction: in whole milliseconds a faster call has an RTT of 0,
+	// which getOption takes for a round without any RTT.
+	rtt := float64(time.Since(u.startTime)) / float64(time.Millisecond)
 	inflight := u.limiter.Inflight()
 
 	option, err := u.getOption(rtt, inflight)
@@ -153,7 +155,7 @@ func (u *HillClimbingUpdater) DoUpdate() error {
 	return nil
 }
 
-func (u *HillClimbingUpdater) getOption(rtt, _ uint64) (HillClimbingOption, error) {
+func (u *HillClimbingUpdater) getOption(rtt float64, _ uint64) (HillClimbingOption, error) {
 	u.limiter.mutex.Lock()
 	defer u.limiter.mutex.Unlock()
 
@@ -227,7 +229,7 @@ func (u *HillClimbingUpdater) getOption(rtt, _ uint64) (HillClimbingOption, erro
 
 		// reset metrics for the new round
 		u.limiter.transactionNum.Store(0)
-		u.limiter.rttAvg.Store(float64(rtt))
+		u.limiter.rttAvg.Store(rtt)
 		u.limiter.lastUpdatedTime.Store(time.Now())
 		VerboseDebugf("[HillClimbingUpdater] A new round is applied, all metrics are reset.")
 	} else {
@@ -236,7 +238,7 @@ func (u *HillClimbingUpdater) getOption(rtt, _ uint64) (HillClimbingOption, erro
 		u.limiter.transactionNum.Add(1)
 		// ra = (ra * c  + r) / (c + 1), where ra denotes rttAvg,
 		// c denotes transactionNum, r denotes rtt.
-		u.limiter.rttAvg.Store((rttAvg*float64(transactionNum) + float64(rtt)) / float64(transactionNum+1))
+		u.limiter.rttAvg.Store((rttAvg*float64(transactionNum) + rtt) / float64(transactionNum+1))
 		option = HillClimbingOptionDoNothing
 	}
 

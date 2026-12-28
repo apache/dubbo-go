@@ -18,7 +18,9 @@
 package limiter
 
 import (
+	"math"
 	"testing"
+	"time"
 )
 
 import (
@@ -87,4 +89,20 @@ func TestHillClimbing_Remaining(t *testing.T) {
 	limiter.inflight.Store(120)
 	remaining = limiter.Remaining()
 	assert.Equal(t, uint64(0), remaining)
+}
+
+// TestHillClimbing_SubMillisecondCalls checks that calls faster than a millisecond
+// do not extend the limitation more than once in a round.
+func TestHillClimbing_SubMillisecondCalls(t *testing.T) {
+	l := NewHillClimbing().(*HillClimbing)
+	for range 300 {
+		updater, err := l.Acquire()
+		require.NoError(t, err)
+		updater.(*HillClimbingUpdater).startTime = time.Now().Add(-100 * time.Microsecond)
+		require.NoError(t, updater.DoUpdate())
+	}
+
+	// one step from the first call, and one more if the loop crosses a round
+	step := uint64(math.Ceil(1.5 * math.Log(float64(initialLimitation))))
+	assert.LessOrEqual(t, l.limitation.Load(), initialLimitation+2*step)
 }

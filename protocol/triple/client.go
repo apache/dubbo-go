@@ -45,6 +45,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/global"
+	"dubbo.apache.org/dubbo-go/v3/internal/tripleconfig"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/http3config"
 	"dubbo.apache.org/dubbo-go/v3/protocol/triple/internal/transportstat"
 	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
@@ -55,26 +56,19 @@ import (
 const (
 	httpPrefix  string = "http://"
 	httpsPrefix string = "https://"
-
-	// clientMaxReadFrameSize is the largest HTTP/2 frame a Triple client
-	// accepts: 64 KiB, so that servers can send a 16 KiB message, with its
-	// envelope, in one DATA frame rather than splitting it at the 16 KiB
-	// default, while the client's per-connection read buffer, which grows to
-	// the largest frame received, stays small.
-	clientMaxReadFrameSize = 64 << 10
 )
 
 // newHTTP2Transport returns the HTTP/2 transport of a Triple client, over
 // TLS when cfg is set and cleartext otherwise. It configures keepalive
 // (ReadIdleTimeout/PingTimeout), TLS and the frame size; all other knobs keep
 // the http2.Transport defaults.
-func newHTTP2Transport(cfg *tls.Config, keepAliveInterval, keepAliveTimeout time.Duration) *http2.Transport {
+func newHTTP2Transport(cfg *tls.Config, keepAliveInterval, keepAliveTimeout time.Duration, maxFrameSize uint32) *http2.Transport {
 	if cfg != nil {
 		return &http2.Transport{
 			TLSClientConfig:  cfg,
 			ReadIdleTimeout:  keepAliveInterval,
 			PingTimeout:      keepAliveTimeout,
-			MaxReadFrameSize: clientMaxReadFrameSize,
+			MaxReadFrameSize: maxFrameSize,
 			DialTLSContext:   countedDialTLSContext,
 		}
 	}
@@ -85,7 +79,7 @@ func newHTTP2Transport(cfg *tls.Config, keepAliveInterval, keepAliveTimeout time
 		AllowHTTP:        true,
 		ReadIdleTimeout:  keepAliveInterval,
 		PingTimeout:      keepAliveTimeout,
-		MaxReadFrameSize: clientMaxReadFrameSize,
+		MaxReadFrameSize: maxFrameSize,
 	}
 }
 
@@ -220,6 +214,10 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		}
 	}
 	// Resolve keepalive and size-limit options before choosing the transport.
+	maxFrameSize, err := tripleconfig.ClientMaxFrameSize(tripleConf)
+	if err != nil {
+		return nil, err
+	}
 	clientKeepAliveOpts, keepAliveInterval, keepAliveTimeout, keepAliveErr := resolveClientKeepAliveOptions(url, tripleConf)
 	if keepAliveErr != nil {
 		logger.Errorf("[Triple][Client] genKeepAliveOpts failed, err=%v", keepAliveErr)
@@ -244,6 +242,14 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 	// default (enabled) applies.
 	if tripleConf != nil && tripleConf.WriteBuffering != nil && !*tripleConf.WriteBuffering {
 		cliOpts = append(cliOpts, tri.WithoutWriteBuffering())
+	}
+
+	requestCompression, err := resolveRequestCompression(tripleConf)
+	if err != nil {
+		return nil, err
+	}
+	if requestCompression != "" {
+		cliOpts = append(cliOpts, tri.WithSendCompression(requestCompression))
 	}
 
 	// Without a stream send timeout, Send waits under backpressure.
@@ -278,7 +284,7 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		}
 		cliOpts = append(cliOpts, tri.WithTriple())
 	case constant.CallHTTP2:
-		transport = newHTTP2Transport(cfg, keepAliveInterval, keepAliveTimeout)
+		transport = newHTTP2Transport(cfg, keepAliveInterval, keepAliveTimeout, maxFrameSize)
 	case constant.CallHTTP3:
 		if !tlsFlag {
 			return nil, fmt.Errorf("TRIPLE http3 client must have TLS config, but TLS config is nil")
@@ -313,7 +319,7 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 
 		// Dual transport lets the client negotiate HTTP/2 or HTTP/3 with the
 		// same URL and keepalive settings.
-		dualTransport, configErr := newDualTransport(cfg, http3Config, keepAliveInterval, keepAliveTimeout)
+		dualTransport, configErr := newDualTransport(cfg, http3Config, keepAliveInterval, keepAliveTimeout, maxFrameSize)
 		if configErr != nil {
 			return nil, configErr
 		}
@@ -421,6 +427,24 @@ func resolveClientKeepAliveOptions(url *common.URL, tripleConf *global.TripleCon
 	}
 
 	return clientKeepAliveOpts, keepAliveInterval, keepAliveTimeout, nil
+}
+
+// resolveRequestCompression returns the algorithm that compresses request
+// messages, or "" to send them uncompressed. Only the algorithms every Triple
+// client registers are accepted, so a typo fails when the client is created
+// rather than on the first call.
+func resolveRequestCompression(tripleConf *global.TripleConfig) (string, error) {
+	if tripleConf == nil {
+		return "", nil
+	}
+	switch name := tripleConf.RequestCompression; name {
+	case "", "identity":
+		return "", nil
+	case "gzip":
+		return name, nil
+	default:
+		return "", fmt.Errorf("unsupported triple request-compression %q: expected gzip or identity", name)
+	}
 }
 
 // countedDialContext dials a TCP connection counted as an open consumer

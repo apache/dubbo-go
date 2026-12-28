@@ -36,6 +36,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
@@ -162,11 +163,17 @@ func doHandleRequest(rpcInvocation *invocation.RPCInvocation) result.RPCResult {
 	invoker := exporter.(base.Exporter).GetInvoker()
 	if invoker != nil {
 		// FIXME
-		ctx := rebuildCtx(rpcInvocation)
+		ctx, isServiceError := rpcerror.WithServiceErrorRecorder(rebuildCtx(rpcInvocation), rpcInvocation)
 
 		invokeResult := invoker.Invoke(ctx, rpcInvocation)
 		if err := invokeResult.Error(); err != nil {
-			result.Err = invokeResult.Error()
+			// A failure that Java throws out of the filter chain is written as
+			// SERVICE_ERROR with the error text instead of an exception result.
+			// SERVICE_ERROR carries no attachments, as in Java.
+			if isServiceError() {
+				err = &serviceError{cause: err}
+			}
+			result.Err = err
 			// p.Header.ResponseStatus = hessian.Response_OK
 			// p.Body = hessian.NewResponse(nil, err, result.Attachments())
 		} else {
