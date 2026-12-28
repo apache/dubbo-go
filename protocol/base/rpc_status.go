@@ -18,6 +18,7 @@
 package base
 
 import (
+	"hash/maphash"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,12 +34,38 @@ import (
 )
 
 var (
-	methodStatistics    sync.Map     // url -> { methodName : RPCStatus}
-	serviceStatistic    sync.Map     // url -> RPCStatus
+	ownedStatistics     sync.Map // fast index of entries with cache owners
+	statusSeed          = maphash.MakeSeed()
+	statusShards        [64]statusShard
 	invokerBlackList    sync.Map     // store unhealthy url blackList
 	blackListCacheDirty atomic.Bool  // store if the cache in chain is not refreshed by blacklist
 	blackListRefreshing atomic.Int32 // store if the refresing method is processing
 )
+
+// Each URL has one authoritative entry in its shard. Cache owners also publish
+// it in ownedStatistics so regular calls can start without taking the lock.
+type statusShard struct {
+	sync.Mutex
+	entries     map[string]*urlStatistics
+	invalidated map[legacyCall]int
+}
+
+type legacyCall struct {
+	key, method string
+}
+
+func shardForStatus(key string) *statusShard {
+	return &statusShards[maphash.String(statusSeed, key)%uint64(len(statusShards))]
+}
+
+type urlStatistics struct {
+	service      RPCStatus
+	methods      sync.Map // method name -> *RPCStatus
+	owners       atomic.Int32
+	legacyActive map[string]int // pending BeginCount calls by method, guarded by the URL lock
+	firstMethod  string
+	firstStatus  RPCStatus
+}
 
 // RPCStatus is URL statistics.
 type RPCStatus struct {
@@ -104,43 +131,207 @@ func (rpc *RPCStatus) GetSuccessiveRequestFailureCount() int32 {
 	return rpc.successiveRequestFailureCount.Load()
 }
 
-// GetURLStatus get URL RPC status.
-func GetURLStatus(url *common.URL) *RPCStatus {
-	rpcStatus, found := serviceStatistic.Load(url.Key())
+// Called with the URL lock held. Keep the first method inline so a short-lived
+// direct call does not allocate a separate method map entry.
+func (shard *statusShard) getStatistics(key, methodName string) *urlStatistics {
+	if stats := shard.entries[key]; stats != nil {
+		return stats
+	}
+	if shard.entries == nil {
+		shard.entries = make(map[string]*urlStatistics)
+	}
+	stats := &urlStatistics{firstMethod: methodName}
+	shard.entries[key] = stats
+	return stats
+}
+
+func (s *urlStatistics) methodStatus(methodName string) *RPCStatus {
+	if methodName == s.firstMethod {
+		return &s.firstStatus
+	}
+	rpcStatus, found := s.methods.Load(methodName)
 	if !found {
-		rpcStatus, _ = serviceStatistic.LoadOrStore(url.Key(), &RPCStatus{})
+		rpcStatus, _ = s.methods.LoadOrStore(methodName, &RPCStatus{})
 	}
 	return rpcStatus.(*RPCStatus)
 }
 
-// GetMethodStatus get method RPC status.
+func lookupStatistics(url *common.URL) *urlStatistics {
+	if url == nil {
+		return nil
+	}
+	key := url.Key()
+	if raw, ok := ownedStatistics.Load(key); ok {
+		return raw.(*urlStatistics)
+	}
+	shard := shardForStatus(key)
+	shard.Lock()
+	stats := shard.entries[key]
+	shard.Unlock()
+	return stats
+}
+
+// GetURLStatus returns live counters for an existing URL. A missing URL gets
+// a detached zero value, so polling a removed provider cannot recreate it.
+// Use RetainURLStatus to observe a URL before its first call.
+func GetURLStatus(url *common.URL) *RPCStatus {
+	if stats := lookupStatistics(url); stats != nil {
+		return &stats.service
+	}
+	return &RPCStatus{}
+}
+
+// GetMethodStatus returns live method counters or a detached zero value if
+// the URL is absent.
 func GetMethodStatus(url *common.URL, methodName string) *RPCStatus {
-	identifier := url.Key()
-	methodMap, found := methodStatistics.Load(identifier)
-	if !found {
-		methodMap, _ = methodStatistics.LoadOrStore(identifier, &sync.Map{})
+	if stats := lookupStatistics(url); stats != nil {
+		return stats.methodStatus(methodName)
 	}
-
-	methodActive := methodMap.(*sync.Map)
-	rpcStatus, found := methodActive.Load(methodName)
-	if !found {
-		rpcStatus, _ = methodActive.LoadOrStore(methodName, &RPCStatus{})
-	}
-
-	status := rpcStatus.(*RPCStatus)
-	return status
+	return &RPCStatus{}
 }
 
-// BeginCount gets begin count.
+// GetMethodActive returns the active count without creating a status entry.
+func GetMethodActive(url *common.URL, methodName string) int32 {
+	stats := lookupStatistics(url)
+	if stats == nil {
+		return 0
+	}
+	if methodName == stats.firstMethod {
+		return stats.firstStatus.GetActive()
+	}
+	status, found := stats.methods.Load(methodName)
+	if !found {
+		return 0
+	}
+	return status.(*RPCStatus).GetActive()
+}
+
+// RPCStatusCall holds the counters used by a single invocation.
+type RPCStatusCall struct {
+	key     string
+	stats   *urlStatistics
+	service *RPCStatus
+	method  *RPCStatus
+}
+
+// BeginStatusCall starts an invocation against one generation of URL statistics.
+// If the URL has no active cache owner (for example, a stale invoker snapshot
+// after removal or an unmanaged direct invoker), the temporary entry is removed
+// automatically when its last in-flight call finishes.
+func BeginStatusCall(url *common.URL, methodName string) RPCStatusCall {
+	if url == nil {
+		return RPCStatusCall{}
+	}
+	key := url.Key()
+	stats := beginService(key, methodName)
+	method := stats.methodStatus(methodName)
+	beginCount0(method)
+	return RPCStatusCall{
+		key:     key,
+		stats:   stats,
+		service: &stats.service,
+		method:  method,
+	}
+}
+
+func beginService(key, methodName string) *urlStatistics {
+	if raw, ok := ownedStatistics.Load(key); ok {
+		stats := raw.(*urlStatistics)
+		beginCount0(&stats.service)
+		// The last owner may have removed or retired this generation.
+		if current, _ := ownedStatistics.Load(key); current == stats && stats.owners.Load() > 0 {
+			return stats
+		}
+		stats.service.active.Add(-1)
+	}
+
+	// Exclude final cleanup until the temporary entry has an active call.
+	shard := shardForStatus(key)
+	shard.Lock()
+	stats := shard.getStatistics(key, methodName)
+	beginCount0(&stats.service)
+	shard.Unlock()
+	return stats
+}
+
+// End completes the invocation against the same counters used at start.
+func (call RPCStatusCall) End(elapsed int64, succeeded bool) {
+	if call.stats == nil {
+		return
+	}
+	endCount0(call.service, elapsed, succeeded)
+	endCount0(call.method, elapsed, succeeded)
+	if call.stats.owners.Load() == 0 && call.service.GetActive() == 0 {
+		shard := shardForStatus(call.key)
+		shard.Lock()
+		if shard.entries[call.key] == call.stats && call.stats.owners.Load() == 0 && call.service.GetActive() == 0 {
+			delete(shard.entries, call.key)
+		}
+		shard.Unlock()
+	}
+}
+
+// BeginCount starts a legacy call. Pin its generation until EndCount because
+// the legacy API only passes a URL and method back to the completion path.
+// Without a cache owner, the last completion releases the entry.
+//
+// Deprecated: Use BeginStatusCall and RPCStatusCall.End instead.
 func BeginCount(url *common.URL, methodName string) {
-	beginCount0(GetURLStatus(url))
-	beginCount0(GetMethodStatus(url, methodName))
+	if url == nil {
+		return
+	}
+	key := url.Key()
+	shard := shardForStatus(key)
+	shard.Lock()
+	defer shard.Unlock()
+	stats := shard.getStatistics(key, methodName)
+	if stats.legacyActive == nil {
+		stats.legacyActive = make(map[string]int)
+	}
+	stats.legacyActive[methodName]++
+	beginCount0(&stats.service)
+	beginCount0(stats.methodStatus(methodName))
 }
 
-// EndCount gets end count.
+// EndCount completes a matching legacy call. For a given URL and method,
+// pre-reset legacy calls must finish before post-reset legacy calls. The
+// legacy API has no call identifier to distinguish out-of-order responses.
+//
+// Deprecated: Use BeginStatusCall and RPCStatusCall.End instead.
 func EndCount(url *common.URL, methodName string, elapsed int64, succeeded bool) {
-	endCount0(GetURLStatus(url), elapsed, succeeded)
-	endCount0(GetMethodStatus(url, methodName), elapsed, succeeded)
+	if url == nil {
+		return
+	}
+	key := url.Key()
+	shard := shardForStatus(key)
+	shard.Lock()
+	defer shard.Unlock()
+	call := legacyCall{key, methodName}
+	if pending := shard.invalidated[call]; pending > 0 {
+		if pending == 1 {
+			delete(shard.invalidated, call)
+		} else {
+			shard.invalidated[call]--
+		}
+		return
+	}
+	stats := shard.entries[key]
+	if stats == nil {
+		return
+	}
+	switch stats.legacyActive[methodName] {
+	case 0:
+		return
+	case 1:
+		delete(stats.legacyActive, methodName)
+	default:
+		stats.legacyActive[methodName]--
+	}
+	endCount0(&stats.service, elapsed, succeeded)
+	endCount0(stats.methodStatus(methodName), elapsed, succeeded)
+	if stats.owners.Load() == 0 && stats.service.GetActive() == 0 {
+		delete(shard.entries, key)
+	}
 }
 
 // private methods
@@ -180,23 +371,64 @@ func CurrentTimeMillis() int64 {
 	return time.Now().UnixNano() / int64(time.Millisecond)
 }
 
-// CleanAllStatus is used to clean all status
+// CleanAllStatus resets counters and invalidates outstanding owner releases.
+// Every BeginCount still needs a matching EndCount, even across a reset.
 func CleanAllStatus() {
-	delete1 := func(key, _ any) bool {
-		methodStatistics.Delete(key)
-		return true
+	for i := range statusShards {
+		statusShards[i].Lock()
 	}
-	methodStatistics.Range(delete1)
-	delete2 := func(key, _ any) bool {
-		serviceStatistic.Delete(key)
-		return true
+	// Remember only the number of legacy completions to discard, never the
+	// old counters or owner handles.
+	for i := range statusShards {
+		shard := &statusShards[i]
+		for key, stats := range shard.entries {
+			for method, count := range stats.legacyActive {
+				if shard.invalidated == nil {
+					shard.invalidated = make(map[legacyCall]int)
+				}
+				shard.invalidated[legacyCall{key, method}] += count
+			}
+		}
+		shard.entries = nil
 	}
-	serviceStatistic.Range(delete2)
+	ownedStatistics.Clear()
+	for i := range statusShards {
+		statusShards[i].Unlock()
+	}
 	delete3 := func(key, _ any) bool {
 		invokerBlackList.Delete(key)
 		return true
 	}
 	invokerBlackList.Range(delete3)
+}
+
+// RetainURLStatus adds a cache owner for the URL. Call the release function when
+// the invoker leaves the cache.
+func RetainURLStatus(url *common.URL) func() {
+	if url == nil {
+		return func() {}
+	}
+	key := url.Key()
+	shard := shardForStatus(key)
+	shard.Lock()
+	stats := shard.getStatistics(key, "")
+	if stats.owners.Add(1) == 1 {
+		ownedStatistics.Store(key, stats)
+	}
+	shard.Unlock()
+	return sync.OnceFunc(func() {
+		shard.Lock()
+		defer shard.Unlock()
+		if shard.entries[key] != stats {
+			return
+		}
+		if stats.owners.Add(-1) == 0 {
+			ownedStatistics.Delete(key)
+			if len(stats.legacyActive) == 0 {
+				delete(shard.entries, key)
+			}
+		}
+	})
 }
 
 // GetInvokerHealthyStatus get invoker's conn healthy status
