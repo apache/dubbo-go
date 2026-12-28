@@ -83,7 +83,19 @@ func (f *providerGracefulShutdownFilter) Invoke(ctx context.Context, invoker bas
 	}
 	f.shutdownConfig.ProviderActiveCount.Inc()
 	f.shutdownConfig.ProviderLastReceivedRequestTime.Store(time.Now())
-	return markProviderCountedResult(invoker.Invoke(ctx, invocation))
+
+	// OnResponse lowers the count, but it is not called when the invoker panics.
+	// The HTTP server recovers such a panic per request, so lower the count here,
+	// or shutdown waits the full step timeout for a call that no longer runs.
+	returned := false
+	defer func() {
+		if !returned {
+			f.shutdownConfig.ProviderActiveCount.Dec()
+		}
+	}()
+	res := markProviderCountedResult(invoker.Invoke(ctx, invocation))
+	returned = true
+	return res
 }
 
 // OnResponse reduces the number of active processes then return the process result
