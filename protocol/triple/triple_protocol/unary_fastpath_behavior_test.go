@@ -30,6 +30,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 import (
@@ -615,5 +616,57 @@ func TestUnaryFastPathEnabledByDefault(t *testing.T) {
 	}
 	if !config.UnaryFastPath {
 		t.Fatal("unary fast path is off by default, want on")
+	}
+}
+
+// TestUnaryFastPathCloseReadAbandonsUnsentRequest verifies that CloseRead
+// before CloseWrite returns promptly without dispatching the HTTP request,
+// recycles any buffered request body, and marks the call as canceled.
+func TestUnaryFastPathCloseReadAbandonsUnsentRequest(t *testing.T) {
+	pool := newBufferPool()
+	serverURL, err := url.Parse("https://example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	httpClient := &behaviorHTTPClient{do: func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	}}
+
+	call := newBehaviorCall(context.Background(), httpClient, serverURL, pool)
+	if _, writeErr := call.Write([]byte("partial")); writeErr != nil {
+		t.Fatalf("write: %v", writeErr)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- call.CloseRead() }()
+	select {
+	case closeErr := <-closed:
+		if closeErr != nil {
+			t.Fatalf("close response before send: %v", closeErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloseRead blocked on an unsent request")
+	}
+	if call.body != nil {
+		t.Fatal("abandoned request body buffer was not returned to the pool")
+	}
+	if closeErr := call.CloseWrite(); closeErr != nil {
+		t.Fatalf("close request after abandon: %v", closeErr)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("transport saw %d requests after abandon, want 0", got)
+	}
+	if n, writeErr := call.Write([]byte("late")); n != 0 || !errors.Is(writeErr, io.EOF) {
+		t.Fatalf("write after abandon = (n=%d, err=%v), want (0, io.EOF)", n, writeErr)
+	}
+	_, readErr := call.Read(make([]byte, 16))
+	var connErr *Error
+	if !errors.As(readErr, &connErr) || connErr.Code() != CodeCanceled {
+		t.Fatalf("read after abandon = %v, want CodeCanceled", readErr)
 	}
 }
