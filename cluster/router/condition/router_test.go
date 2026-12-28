@@ -1553,3 +1553,50 @@ conditions:
 		})
 	}
 }
+
+func TestMultiDestRouterFollowsWeights(t *testing.T) {
+	const sampleSize = 20000
+
+	stable := base.NewBaseInvoker(newUrl("dubbo://127.0.0.1:20880/com.foo.BarService?env=stable"))
+	canary := base.NewBaseInvoker(newUrl("dubbo://127.0.0.1:20881/com.foo.BarService?env=canary"))
+	invokers := []base.Invoker{stable, canary}
+	consumerURL := newUrl(localConsumerAddr)
+
+	tests := []struct {
+		name         string
+		stableWeight int
+		canaryWeight int
+	}{
+		{name: "even split", stableWeight: 1, canaryWeight: 1},
+		{name: "canary listed last", stableWeight: 9, canaryWeight: 1},
+		{name: "canary weight above stable", stableWeight: 1, canaryWeight: 9},
+		{name: "large weights", stableWeight: 900, canaryWeight: 100},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ruleURL := newUrl("condition://")
+			ruleURL.SetAttribute(constant.RuleKey, &global.ConditionRule{
+				From: global.ConditionRuleFrom{Match: ""},
+				To: []global.ConditionRuleTo{
+					{Match: "env=stable", Weight: tt.stableWeight},
+					{Match: "env=canary", Weight: tt.canaryWeight},
+				},
+			})
+			router, err := NewConditionMultiDestRouter(ruleURL)
+			require.NoError(t, err)
+
+			canaryCalls := 0
+			for range sampleSize {
+				routed, matched := router.Route(invokers, consumerURL, invocation.NewRPCInvocation(method, nil, nil))
+				require.True(t, matched)
+				require.Len(t, routed, 1)
+				if routed[0] == canary {
+					canaryCalls++
+				}
+			}
+
+			want := float64(sampleSize) * float64(tt.canaryWeight) / float64(tt.stableWeight+tt.canaryWeight)
+			assert.InDelta(t, want, canaryCalls, sampleSize*0.02)
+		})
+	}
+}
