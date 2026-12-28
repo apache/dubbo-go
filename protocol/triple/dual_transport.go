@@ -100,12 +100,13 @@ func newDualTransport(
 	http3Config *global.Http3Config,
 	keepAliveInterval,
 	keepAliveTimeout time.Duration,
+	maxFrameSize uint32,
 ) (http.RoundTripper, error) {
 	http2Transport := &http2.Transport{
 		TLSClientConfig:  tlsConfig,
 		ReadIdleTimeout:  keepAliveInterval,
 		PingTimeout:      keepAliveTimeout,
-		MaxReadFrameSize: clientMaxReadFrameSize,
+		MaxReadFrameSize: maxFrameSize,
 		DialTLSContext:   dialHTTP2TLS,
 	}
 

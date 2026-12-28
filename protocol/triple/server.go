@@ -47,6 +47,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/internal"
+	"dubbo.apache.org/dubbo-go/v3/internal/tripleconfig"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/dubbo3"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
@@ -122,7 +123,7 @@ func resolveServerTransport(url *common.URL) (*transportSettings, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Reject invalid keepalive settings here, before the service is exported:
+	// Reject invalid HTTP/2 settings here, before the service is exported:
 	// the listener applies them only when it starts serving.
 	if _, err = tri.ServerHTTP2Config(tripleConf); err != nil {
 		return nil, err
@@ -350,6 +351,15 @@ func (s *Server) validateTransportSettings(next *transportSettings) error {
 	}
 	if !reflect.DeepEqual(current.rawTLSConfig, next.rawTLSConfig) {
 		return fmt.Errorf("triple transport at %s already uses different TLS settings", next.location)
+	}
+	have, want := tripleconfig.Sizes(current.tripleConfig), tripleconfig.Sizes(next.tripleConfig)
+	switch {
+	case have.StreamWindow != want.StreamWindow:
+		return fmt.Errorf("triple transport at %s already uses a different initial-window-size", next.location)
+	case have.ConnectionWindow != want.ConnectionWindow:
+		return fmt.Errorf("triple transport at %s already uses a different connection-initial-window-size", next.location)
+	case current.tlsConfig == nil && current.callProtocol == constant.CallHTTP2 && have.H2CReadBuffer != want.H2CReadBuffer:
+		return fmt.Errorf("triple transport at %s already uses a different h2c-read-buffer-size", next.location)
 	}
 	return nil
 }

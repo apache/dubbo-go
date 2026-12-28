@@ -20,6 +20,8 @@ package triple
 import (
 	"context"
 	"crypto/tls"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -93,7 +95,7 @@ func TestDualTransport(t *testing.T) {
 	keepAliveTimeout := 5 * time.Second
 
 	// Test newDualTransport function
-	transport, err := newDualTransport(nil, nil, keepAliveInterval, keepAliveTimeout)
+	transport, err := newDualTransport(nil, nil, keepAliveInterval, keepAliveTimeout, 64<<10)
 	require.NoError(t, err)
 	assert.NotNil(t, transport)
 
@@ -487,7 +489,7 @@ func TestDualTransport_Structure(t *testing.T) {
 	keepAliveInterval := 30 * time.Second
 	keepAliveTimeout := 5 * time.Second
 
-	transport, err := newDualTransport(nil, nil, keepAliveInterval, keepAliveTimeout)
+	transport, err := newDualTransport(nil, nil, keepAliveInterval, keepAliveTimeout, 128<<10)
 	require.NoError(t, err)
 	assert.NotNil(t, transport)
 
@@ -498,13 +500,72 @@ func TestDualTransport_Structure(t *testing.T) {
 	assert.NotNil(t, dt.altSvcCache)
 	raw, ok := dt.rawHTTP2Transport.(*http2.Transport)
 	require.True(t, ok)
-	assert.Equal(t, uint32(clientMaxReadFrameSize), raw.MaxReadFrameSize)
+	assert.Equal(t, uint32(128<<10), raw.MaxReadFrameSize)
+}
+
+func TestClientHTTP2MaxFrameSize(t *testing.T) {
+	for _, size := range []int64{-1, 0, 16383, 1 << 24, 1<<32 + 16384} {
+		url := &common.URL{Location: "localhost:20000"}
+		url.SetAttribute(constant.TripleConfigKey, NewOptions(WithMaxFrameSize(size)).Triple)
+		_, err := newClientManager(url)
+		require.ErrorContains(t, err, "max-frame-size")
+		require.ErrorContains(t, err, "16384 to 16777215")
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  *global.TripleConfig
+		want uint32
+	}{
+		{"default", global.DefaultTripleConfig(), 64 << 10},
+		{"minimum", NewOptions(WithMaxFrameSize(16384)).Triple, 16384},
+		{"maximum", NewOptions(WithMaxFrameSize(16777215)).Triple, 16777215},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			defer ln.Close()
+			deadline := time.Now().Add(5 * time.Second)
+			require.NoError(t, ln.SetDeadline(deadline))
+			url := &common.URL{Location: ln.Addr().String(), Path: "com.example.TestService"}
+			url.SetAttribute(constant.TripleConfigKey, tc.cfg)
+			cm, err := newClientManager(url)
+			require.NoError(t, err)
+			defer cm.close()
+
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = cm.triClient.CallUnary(ctx, tri.NewRequest(&emptypb.Empty{}), "Ping", tri.NewResponse(&emptypb.Empty{}))
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+
+			conn, err := ln.Accept()
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetDeadline(deadline))
+			preface := make([]byte, len(http2.ClientPreface))
+			_, err = io.ReadFull(conn, preface)
+			require.NoError(t, err)
+			require.Equal(t, http2.ClientPreface, string(preface))
+			frame, err := http2.NewFramer(conn, conn).ReadFrame()
+			require.NoError(t, err)
+			settings, ok := frame.(*http2.SettingsFrame)
+			require.True(t, ok)
+			size, ok := settings.Value(http2.SettingMaxFrameSize)
+			require.True(t, ok)
+			require.Equal(t, tc.want, size)
+		})
+	}
 }
 
 func TestHTTP2TransportFrameSize(t *testing.T) {
 	for name, cfg := range map[string]*tls.Config{"cleartext": nil, "tls": {MinVersion: tls.VersionTLS12}} {
-		transport := newHTTP2Transport(cfg, 30*time.Second, 5*time.Second)
-		assert.Equal(t, uint32(clientMaxReadFrameSize), transport.MaxReadFrameSize, name)
+		transport := newHTTP2Transport(cfg, 30*time.Second, 5*time.Second, 128<<10)
+		assert.Equal(t, uint32(128<<10), transport.MaxReadFrameSize, name)
 		assert.Equal(t, cfg == nil, transport.AllowHTTP, name)
 	}
 }
@@ -515,7 +576,7 @@ func TestDualTransport_HTTP3ConfigOverridesKeepAliveDefaults(t *testing.T) {
 		MaxIdleTimeout:        "6s",
 		MaxIncomingStreams:    11,
 		MaxIncomingUniStreams: 12,
-	}, 30*time.Second, 5*time.Second)
+	}, 30*time.Second, 5*time.Second, 64<<10)
 	require.NoError(t, err)
 
 	dt, ok := transport.(*dualTransport)
