@@ -93,6 +93,24 @@ This section is the stable contract of the built-in RPC metrics: names,
 labels, failure taxonomy and the RED model built on them. Dashboards and alerts
 should rely only on what is listed here.
 
+### Trace exemplars for latency histograms
+
+Set `metrics.histogram.enabled: true` and `metrics.histogram.exemplars: true`,
+or pass both `metrics.WithHistogramEnabled()` and
+`metrics.WithHistogramExemplars()` to `dubbo.WithMetrics`. Both switches must be
+on to enable OpenMetrics negotiation on the existing Prometheus HTTP exporter.
+Enable OpenTelemetry tracing to produce exemplars, and send
+`Accept: application/openmetrics-text` when scraping them.
+
+A latency observation can carry the `trace_id` and `span_id` of its sampled
+client-attempt or server Span. The default chain runs tracing before metrics,
+with tracing setup and teardown outside the latency measurement. If you list
+just one of these filters, the framework inserts enabled tracing before
+a configured metrics filter or enabled metrics after a configured tracing
+filter as needed. If you list both, their configured order takes precedence.
+Place the local tracing filter before `metrics`
+to capture the Span.
+
 ### Label contract (#3337)
 
 Every RPC series carries exactly these labels, on both sides:
@@ -171,10 +189,11 @@ Known limits:
   consumer counts them as business. The provider counts them precisely.
 - A failure is only visible to metrics if the metrics filter wraps the filter
   that produced it.
-  - Provider: `metrics` runs before every other filter, after
-    `otelServerTrace`, so rejections by `tps`, `execute`, `sentinel-provider`
-    and the adaptive service filter are counted. `tps` and `execute`
-    rejections count as limit; adaptive service rejections count as unknown.
+  - On the provider, the default chain runs `metrics` after `otelServerTrace`
+    and before the limit filters. If you enable exemplars and explicitly place
+    a filter before `metrics`, its rejections will not be counted. Rejections
+    from `tps` and `execute` count as limit, and adaptive service rejections
+    count as unknown.
   - Consumer: configured reference filters such as `sentinel-consumer` run
     inside `metrics` unless they are placed before `default`.
 - A custom rejected handler for `tps` or `execute` still counts as limit when

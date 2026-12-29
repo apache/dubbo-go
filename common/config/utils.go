@@ -19,8 +19,7 @@ package config
 
 import (
 	"errors"
-	"fmt"
-	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -75,6 +74,85 @@ func Verify(s any) error {
 	return nil
 }
 
+// MergeObservabilityFilters resolves the configured chain and inserts automatic
+// filters while preserving the order of explicitly configured filters.
+func MergeObservabilityFilters(defaults, explicit, traceFilter string, metrics *global.MetricsConfig, tracing *global.OtelTraceConfig) string {
+	addMetrics := metrics.Enable != nil && *metrics.Enable
+	addTracing := tracing.Enable != nil && *tracing.Enable
+	exemplars := metrics.RPCExemplarsEnabled()
+	provider := traceFilter == constant.OTELServerTraceKey
+	if exemplars {
+		for name := range strings.SplitSeq(defaults+","+explicit, ",") {
+			name = strings.TrimSpace(name)
+			if provider {
+				// Provider extensions may already have consumed a suppression marker.
+				name = strings.TrimPrefix(name, "-")
+			}
+			switch name {
+			case constant.MetricsFilterKey:
+				addMetrics = false
+			case traceFilter:
+				addTracing = false
+			}
+		}
+	}
+	if provider {
+		// Extensions already applied -name by exact match. Don't let MergeValue
+		// remove a matching substring from a different filter name.
+		if exemplars && strings.Contains(defaults, "-") {
+			names := strings.Split(defaults, ",")
+			defaults = strings.Join(slices.DeleteFunc(names, func(name string) bool {
+				return strings.HasPrefix(name, "-")
+			}), ",")
+		}
+		// Metrics must see provider limit rejections as well as service results.
+		if addMetrics {
+			defaults = constant.MetricsFilterKey + "," + defaults
+		}
+		if addTracing {
+			defaults = traceFilter + "," + defaults
+		}
+		if addMetrics && !addTracing {
+			return orderAutomaticObservabilityFilter(defaults, traceFilter, false)
+		}
+		return defaults
+	}
+	if addTracing && exemplars {
+		defaults += "," + traceFilter
+	}
+	if addMetrics {
+		defaults += "," + constant.MetricsFilterKey
+	}
+	if addTracing && !exemplars {
+		defaults += "," + traceFilter
+	}
+	chain := MergeValue(explicit, "", defaults)
+	if !exemplars || addTracing == addMetrics {
+		return chain
+	}
+	return orderAutomaticObservabilityFilter(chain, traceFilter, addTracing)
+}
+
+func orderAutomaticObservabilityFilter(chain, traceFilter string, addTracing bool) string {
+	filters := strings.Split(chain, ",")
+	traceIndex := slices.IndexFunc(filters, func(filter string) bool { return strings.TrimSpace(filter) == traceFilter })
+	metricsIndex := slices.IndexFunc(filters, func(filter string) bool { return strings.TrimSpace(filter) == constant.MetricsFilterKey })
+	if metricsIndex < 0 || traceIndex <= metricsIndex {
+		return chain
+	}
+	// Only move the automatic filter after expanding the default placeholder.
+	if addTracing {
+		name := filters[traceIndex]
+		copy(filters[metricsIndex+1:traceIndex+1], filters[metricsIndex:traceIndex])
+		filters[metricsIndex] = name
+	} else {
+		name := filters[metricsIndex]
+		copy(filters[metricsIndex:traceIndex], filters[metricsIndex+1:traceIndex+1])
+		filters[traceIndex] = name
+	}
+	return strings.Join(filters, ",")
+}
+
 func MergeValue(str1, str2, def string) string {
 	if str1 == "" && str2 == "" {
 		return def
@@ -90,26 +168,28 @@ func MergeValue(str1, str2, def string) string {
 	return removeMinus(strings.Split(str, ","))
 }
 
+// removeMinus drops the names excluded with a "-" prefix. Each exclusion removes one name, compared as a
+// whole and without the surrounding spaces.
 func removeMinus(strArr []string) string {
-	if len(strArr) == 0 {
-		return ""
-	}
-	var normalStr string
-	var minusStrArr []string
+	excluded := make(map[string]int)
 	for _, v := range strArr {
-		if strings.HasPrefix(v, "-") {
-			minusStrArr = append(minusStrArr, v[1:])
-		} else {
-			normalStr += fmt.Sprintf(",%s", v)
+		if name, ok := strings.CutPrefix(strings.TrimSpace(v), "-"); ok {
+			excluded[strings.TrimSpace(name)]++
 		}
 	}
-	normalStr = strings.Trim(normalStr, ",")
-	for _, v := range minusStrArr {
-		normalStr = strings.Replace(normalStr, v, "", 1)
+	kept := make([]string, 0, len(strArr))
+	for _, v := range strArr {
+		name := strings.TrimSpace(v)
+		if name == "" || strings.HasPrefix(name, "-") {
+			continue
+		}
+		if excluded[name] > 0 {
+			excluded[name]--
+			continue
+		}
+		kept = append(kept, v)
 	}
-	reg := regexp.MustCompile("[,]+")
-	normalStr = reg.ReplaceAllString(strings.Trim(normalStr, ","), ",")
-	return normalStr
+	return strings.Join(kept, ",")
 }
 
 func IsValid(addr string) bool {

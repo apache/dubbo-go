@@ -404,7 +404,8 @@ func (svcOpts *ServiceOptions) getUrlMap() url.Values {
 	if svcConf.Filter == "" {
 		filters = constant.DefaultServiceFilters
 	}
-	if metrics.Enable != nil && *metrics.Enable {
+	exemplars := metrics.RPCExemplarsEnabled()
+	if !exemplars && metrics.Enable != nil && *metrics.Enable {
 		// Before the other provider filters (after tracing, as in Dubbo Java),
 		// so limit-filter rejections are counted by provider metrics.
 		// MergeFilterNames below deduplicates an already listed metrics filter
@@ -417,7 +418,10 @@ func (svcOpts *ServiceOptions) getUrlMap() url.Values {
 		// must run it once, or each call would take two limiter slots.
 		filters = extension.MergeFilterNames(filters, []string{constant.AdaptiveServiceProviderFilterKey})
 	}
-	if tracing.Enable != nil && *tracing.Enable {
+	if exemplars {
+		// Extensions can specify either filter and consume -name markers. Respect both sources.
+		filters = commonCfg.MergeObservabilityFilters(filters, svcConf.Filter, constant.OTELServerTraceKey, metrics, tracing)
+	} else if tracing.Enable != nil && *tracing.Enable {
 		// First, as in Dubbo Java, so the other provider filters run inside the
 		// server span and their logs can carry its trace.
 		filters = constant.OTELServerTraceKey + "," + filters

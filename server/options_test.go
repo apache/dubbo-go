@@ -162,6 +162,44 @@ func TestWithExtensionPreservesDefaultServerFilters(t *testing.T) {
 		svcOpts.getUrlMap().Get(constant.ServiceFilterKey))
 }
 
+func TestExemplarServerFilterOrder(t *testing.T) {
+	enabled := true
+	metricsConfig := global.DefaultMetricsConfig()
+	metricsConfig.Enable = &enabled
+	metricsConfig.Histogram.Enabled = &enabled
+	metricsConfig.Histogram.Exemplars = true
+	otelConfig := global.DefaultOtelConfig()
+	otelConfig.TracingConfig.Enable = &enabled
+	srv, err := NewServer(SetServerMetrics(metricsConfig), SetServerOtel(otelConfig))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, configured, want string
+		extensions             []string
+	}{
+		{"suppress metrics", "custom,-metrics", "otelServerTrace,custom", nil},
+		{"suppress only metrics", "custommetrics,-metrics", "otelServerTrace,custommetrics", nil},
+		{"suppress tracing", "custom,-otelServerTrace", "metrics,custom", nil},
+		{"automatic", "", "otelServerTrace,metrics," + constant.DefaultServiceFilters, nil},
+		{"explicit metrics", "custom,metrics", "otelServerTrace,custom,metrics", nil},
+		{"explicit tracing", "otelServerTrace,custom", "otelServerTrace,metrics,custom", nil},
+		{"explicit pair", "metrics,otelServerTrace", "metrics,otelServerTrace", nil},
+		{"extension pair", "custom", "custom,metrics,otelServerTrace", []string{"metrics", "otelServerTrace"}},
+		{"extension trace", "custom", "custom,otelServerTrace,metrics", []string{"otelServerTrace"}},
+		{"suppressed extension", "custom,-metrics", "otelServerTrace,custom", []string{"metrics"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv.cfg.extensionFilterNames = tc.extensions
+			svcOpts := defaultServiceOptions()
+			svcOpts.Provider = srv.cfg.Provider
+			svcOpts.Application = srv.cfg.Application
+			svcOpts.Registries = srv.cfg.Registries
+			svcOpts.Protocols = srv.cfg.Protocols
+			require.NoError(t, svcOpts.init(srv, WithInterface("example.Service"), WithFilter(tc.configured)))
+			require.Equal(t, tc.want, svcOpts.getUrlMap().Get(constant.ServiceFilterKey))
+		})
+	}
+}
+
 func TestWithExtensionRejectsUnsupportedServerScope(t *testing.T) {
 	const prefix = "server-entry-unsupported"
 	extension.UnregisterConfig(prefix)

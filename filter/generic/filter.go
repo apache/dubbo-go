@@ -22,7 +22,6 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"sync"
 )
 
 import (
@@ -36,15 +35,11 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/filter"
+	"dubbo.apache.org/dubbo-go/v3/internal/rpcexemplar"
 	dubboLogger "dubbo.apache.org/dubbo-go/v3/logger"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
-)
-
-var (
-	genericOnce sync.Once
-	instance    *genericFilter
 )
 
 func init() {
@@ -52,15 +47,12 @@ func init() {
 }
 
 // genericFilter ensures the structs are converted to maps, this filter is for consumer
-type genericFilter struct{}
+type genericFilter struct {
+	captureExemplars bool
+}
 
 func newGenericFilter() filter.Filter {
-	if instance == nil {
-		genericOnce.Do(func() {
-			instance = &genericFilter{}
-		})
-	}
-	return instance
+	return &genericFilter{captureExemplars: rpcexemplar.Enabled()}
 }
 
 // Invoke turns the parameters to map for generic method
@@ -131,8 +123,7 @@ func (f *genericFilter) Invoke(ctx context.Context, invoker base.Invoker, inv ba
 			newIvc.SetAttribute(constant.CallTypeKey, constant.CallUnary)
 		}
 
-		rpcerror.RebindObservation(ctx, inv, newIvc)
-		return invoker.Invoke(base.TransferRetryAttempt(ctx, inv, newIvc), newIvc)
+		return invoker.Invoke(f.rebindContext(ctx, inv, newIvc), newIvc)
 	} else if isMakingAGenericCall(invoker, inv) {
 		// Arguments format: [methodName string, types []string, args []hessian.Object]
 		oldArgs := inv.Arguments()
@@ -159,10 +150,18 @@ func (f *genericFilter) Invoke(ctx context.Context, invoker base.Invoker, inv ba
 			newIvc.SetAttribute(constant.CallTypeKey, constant.CallUnary)
 		}
 
-		rpcerror.RebindObservation(ctx, inv, newIvc)
-		return invoker.Invoke(base.TransferRetryAttempt(ctx, inv, newIvc), newIvc)
+		return invoker.Invoke(f.rebindContext(ctx, inv, newIvc), newIvc)
 	}
 	return invoker.Invoke(ctx, inv)
+}
+
+func (f *genericFilter) rebindContext(ctx context.Context, from, to base.Invocation) context.Context {
+	rpcerror.RebindObservation(ctx, from, to)
+	ctx = base.TransferRetryAttempt(ctx, from, to)
+	if f.captureExemplars {
+		ctx = rpcexemplar.Rebind(ctx, from, to)
+	}
+	return ctx
 }
 
 // OnResponse deserializes the map result to the target struct if reply is provided.

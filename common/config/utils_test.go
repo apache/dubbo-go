@@ -132,6 +132,7 @@ func TestRemoveMinus(t *testing.T) {
 		{"empty", []string{}, ""},
 		{"no minus", []string{"a", "b", "c"}, "a,b,c"},
 		{"with minus", []string{"a", "-b", "b", "c"}, "a,c"},
+		{"minus matches a whole name", []string{"custommetrics", "metrics", "-metrics"}, "custommetrics"},
 		{"all minus", []string{"-a", "-b"}, ""},
 		{"minus not found", []string{"a", "-x", "b"}, "a,b"},
 	}
@@ -207,4 +208,58 @@ func TestEnsureApplicationAttribute(t *testing.T) {
 		require.NotNil(t, application)
 		assert.Equal(t, constant.DefaultDubboApp, application.Name)
 	})
+}
+
+func TestMergeObservabilityFilters(t *testing.T) {
+	enabled := true
+	config := global.DefaultMetricsConfig()
+	config.Enable = &enabled
+	config.Histogram.Enabled = &enabled
+	tracing := &global.OtelTraceConfig{Enable: &enabled}
+	for _, scenario := range []struct {
+		name      string
+		exemplars bool
+		explicit  string
+		want      string
+	}{
+		{"legacy", false, "", "custom,metrics,otelClientTrace"},
+		{"automatic", true, "", "custom,otelClientTrace,metrics"},
+		{"explicit order", true, "metrics,otelClientTrace", "custom,metrics,otelClientTrace"},
+		{"explicit position", true, "metrics,default,otelClientTrace", "metrics,custom,otelClientTrace"},
+		{"explicit trace", true, "otelClientTrace,other", "custom,otelClientTrace,metrics,other"},
+		{"explicit metrics before default", true, "metrics,other,default", "otelClientTrace,metrics,other,custom"},
+		{"suppress tracer", true, "-otelClientTrace", "custom,metrics"},
+		{"suppress metrics", true, "otelClientTrace,-metrics", "custom,otelClientTrace"},
+		{"suppress only metrics", true, "custommetrics,-metrics", "custom,otelClientTrace,custommetrics"},
+		{"suppress metrics before trailing default", true, "custommetrics,-metrics,default", "custommetrics,custom,otelClientTrace"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			config.Histogram.Exemplars = scenario.exemplars
+			assert.Equal(t, scenario.want, MergeObservabilityFilters("custom", scenario.explicit, constant.OTELClientTraceKey, config, tracing))
+		})
+	}
+}
+
+func TestMergeObservabilityFiltersProvider(t *testing.T) {
+	enabled := true
+	metrics := global.DefaultMetricsConfig()
+	metrics.Enable = &enabled
+	metrics.Histogram.Enabled = &enabled
+	tracing := &global.OtelTraceConfig{Enable: &enabled}
+
+	for _, scenario := range []struct {
+		name, configured, want string
+		exemplars              bool
+	}{
+		{"tracing wraps provider filters", "custom", "otelServerTrace,metrics,custom", false},
+		{"exemplars keep tracing first", "custom", "otelServerTrace,metrics,custom", true},
+		{"explicit tracing precedes automatic metrics", "otelServerTrace,custom", "otelServerTrace,metrics,custom", true},
+		{"explicit order is preserved", "metrics,otelServerTrace", "metrics,otelServerTrace", true},
+		{"drop consumed suppression", "custom,-other", "otelServerTrace,metrics,custom", true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			metrics.Histogram.Exemplars = scenario.exemplars
+			assert.Equal(t, scenario.want, MergeObservabilityFilters(scenario.configured, "", constant.OTELServerTraceKey, metrics, tracing))
+		})
+	}
 }

@@ -40,6 +40,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/filter"
+	"dubbo.apache.org/dubbo-go/v3/internal/rpcexemplar"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
 )
@@ -48,14 +49,16 @@ func init() {
 	// TODO: use single filter to simplify filter field in configuration
 	extension.SetFilter(constant.OTELServerTraceKey, func() filter.Filter {
 		return &otelServerFilter{
-			Propagators:    otel.GetTextMapPropagator(),
-			TracerProvider: otel.GetTracerProvider(),
+			Propagators:      otel.GetTextMapPropagator(),
+			TracerProvider:   otel.GetTracerProvider(),
+			captureExemplars: rpcexemplar.Enabled(),
 		}
 	})
 	extension.SetFilter(constant.OTELClientTraceKey, func() filter.Filter {
 		return &otelClientFilter{
-			Propagators:    otel.GetTextMapPropagator(),
-			TracerProvider: otel.GetTracerProvider(),
+			Propagators:      otel.GetTextMapPropagator(),
+			TracerProvider:   otel.GetTracerProvider(),
+			captureExemplars: rpcexemplar.Enabled(),
 		}
 	})
 }
@@ -81,8 +84,9 @@ var _ filter.Filter = (*otelServerFilter)(nil)
 // by creating and managing trace spans using the configured propagator
 // and tracer provider.
 type otelServerFilter struct {
-	Propagators    propagation.TextMapPropagator
-	TracerProvider trace.TracerProvider
+	Propagators      propagation.TextMapPropagator
+	TracerProvider   trace.TracerProvider
+	captureExemplars bool
 }
 
 func (f *otelServerFilter) OnResponse(ctx context.Context, result result.Result, invoker base.Invoker, protocol base.Invocation) result.Result {
@@ -109,6 +113,11 @@ func (f *otelServerFilter) Invoke(ctx context.Context, invoker base.Invoker, inv
 		trace.WithAttributes(rpcSpanAttributes(invoker.GetURL(), methodName)...),
 	)
 
+	if f.captureExemplars {
+		var release func()
+		ctx, release = rpcexemplar.WithSpan(ctx, invocation, span, trace.SpanKindServer)
+		defer release()
+	}
 	var messages *streamMessages
 	if relay := base.ServerStreamMessagesOf(ctx); relay != nil {
 		if m := newStreamMessages(span, false); m != nil && relay.Observe(m.observe) {
@@ -158,8 +167,9 @@ var _ filter.Filter = (*otelClientFilter)(nil)
 // by creating and managing trace spans using the configured propagator
 // and tracer provider.
 type otelClientFilter struct {
-	Propagators    propagation.TextMapPropagator
-	TracerProvider trace.TracerProvider
+	Propagators      propagation.TextMapPropagator
+	TracerProvider   trace.TracerProvider
+	captureExemplars bool
 }
 
 func (f *otelClientFilter) OnResponse(ctx context.Context, result result.Result, invoker base.Invoker, protocol base.Invocation) result.Result {
@@ -179,6 +189,11 @@ func (f *otelClientFilter) Invoke(ctx context.Context, invoker base.Invoker, inv
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(rpcSpanAttributes(invoker.GetURL(), invocation.MethodName())...),
 	)
+	if f.captureExemplars {
+		var release func()
+		ctx, release = rpcexemplar.WithSpan(ctx, invocation, span, trace.SpanKindClient)
+		defer release()
+	}
 
 	f.inject(ctx, invocation)
 	ctx, observation, owner := rpcerror.EnsureObservation(ctx, invocation, true)
