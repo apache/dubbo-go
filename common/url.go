@@ -19,6 +19,7 @@ package common
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"fmt"
 	"math"
@@ -350,39 +351,43 @@ func (c *URL) Address() string {
 	return c.Ip + ":" + c.Port
 }
 
-// URLEqual judge @URL and @c is equal or not.
-func (c *URL) URLEqual(url *URL) bool {
-	tmpC := c.Clone()
-	tmpC.Ip = ""
-	tmpC.Port = ""
+type urlMatch struct {
+	key, group, category, enabled string
+}
 
-	tmpURL := url.Clone()
-	tmpURL.Ip = ""
-	tmpURL.Port = ""
+func (c *URL) matchFields() urlMatch {
+	// Read one parameter snapshot without holding the lock across a SubURL lookup.
+	c.paramsLock.RLock()
+	service := c.params.Get(constant.InterfaceKey)
+	group := c.params.Get(constant.GroupKey)
+	version := c.params.Get(constant.VersionKey)
+	category := c.params.Get(constant.CategoryKey)
+	enabled := c.params.Get(constant.EnabledKey)
+	c.paramsLock.RUnlock()
 
-	cGroup := tmpC.GetParam(constant.GroupKey, "")
-	urlGroup := tmpURL.GetParam(constant.GroupKey, "")
-	cKey := tmpC.Key()
-	urlKey := tmpURL.Key()
-
-	if cGroup == constant.AnyValue {
-		cKey = strings.Replace(cKey, "group=*", "group="+urlGroup, 1)
-	} else if urlGroup == constant.AnyValue {
-		urlKey = strings.Replace(urlKey, "group=*", "group="+cGroup, 1)
+	return urlMatch{
+		key:      c.formatKey("", "", c.resolveService(service), group, version),
+		group:    group,
+		category: cmp.Or(category, constant.DefaultCategory),
+		enabled:  cmp.Or(enabled, "true"),
 	}
+}
 
-	// 1. protocol, username, password, ip, port, service name, group, version should be equal
-	if cKey != urlKey {
+// URLEqual reports whether the candidate matches this URL regardless of address.
+func (c *URL) URLEqual(candidate *URL) bool {
+	left, right := c.matchFields(), candidate.matchFields()
+	if left.group == constant.AnyValue {
+		left.key = strings.Replace(left.key, "group=*", "group="+right.group, 1)
+	} else if right.group == constant.AnyValue {
+		right.key = strings.Replace(right.key, "group=*", "group="+left.group, 1)
+	}
+	if left.key != right.key {
 		return false
 	}
-
-	// 2. if URL contains enabled key, should be true, or *
-	if tmpURL.GetParam(constant.EnabledKey, "true") != "true" && tmpURL.GetParam(constant.EnabledKey, "") != constant.AnyValue {
+	if right.enabled != "true" && right.enabled != constant.AnyValue {
 		return false
 	}
-
-	// TODO :may need add interface key any value condition
-	return isMatchCategory(tmpURL.GetParam(constant.CategoryKey, constant.DefaultCategory), tmpC.GetParam(constant.CategoryKey, constant.DefaultCategory))
+	return isMatchCategory(right.category, left.category)
 }
 
 func isMatchCategory(category1 string, category2 string) bool {
@@ -434,14 +439,14 @@ func (c *URL) String() string {
 
 // Key gets key
 func (c *URL) Key() string {
-	var buf strings.Builder
-	service := c.Service()
-	group := c.GetParam(constant.GroupKey, "")
-	version := c.GetParam(constant.VersionKey, "")
+	return c.formatKey(c.Ip, c.Port, c.Service(), c.Group(), c.Version())
+}
 
+func (c *URL) formatKey(ip, port, service, group, version string) string {
+	var buf strings.Builder
 	size := len(c.Protocol) + len("://") + len(c.Username) +
 		len(":") + len(c.Password) + len("@") +
-		len(c.Ip) + len(":") + len(c.Port) +
+		len(ip) + len(":") + len(port) +
 		len("/?interface=") + len(service) +
 		len("&group=") + len(group) +
 		len("&version=") + len(version)
@@ -453,9 +458,9 @@ func (c *URL) Key() string {
 	buf.WriteString(":")
 	buf.WriteString(c.Password)
 	buf.WriteString("@")
-	buf.WriteString(c.Ip)
+	buf.WriteString(ip)
 	buf.WriteString(":")
-	buf.WriteString(c.Port)
+	buf.WriteString(port)
 	buf.WriteString("/?interface=")
 	buf.WriteString(service)
 	buf.WriteString("&group=")
@@ -601,16 +606,17 @@ func (c *URL) EncodedServiceKey() string {
 
 // Service gets service
 func (c *URL) Service() string {
-	service := c.GetParam(constant.InterfaceKey, strings.TrimPrefix(c.Path, "/"))
-	if service != "" {
-		return service
-	} else if c.SubURL != nil {
-		service = c.SubURL.GetParam(constant.InterfaceKey, strings.TrimPrefix(c.Path, "/"))
-		if service != "" { // if URL.path is "" then return suburl's path, special for registry URL
-			return service
-		}
+	return c.resolveService(c.GetParam(constant.InterfaceKey, ""))
+}
+
+func (c *URL) resolveService(service string) string {
+	if service == "" {
+		service = strings.TrimPrefix(c.Path, "/")
 	}
-	return ""
+	if service == "" && c.SubURL != nil {
+		return c.SubURL.GetParam(constant.InterfaceKey, "")
+	}
+	return service
 }
 
 // AppendParam appends the key-value pair without replacing existing values.
