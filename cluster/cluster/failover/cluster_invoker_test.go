@@ -174,3 +174,19 @@ func TestBroadcastInvokeFailedNoServer(t *testing.T) {
 	// Assert that the result is the same as the failed result
 	assert.Equal(t, "failed to invoke the method  of the service com.ikurento.user.UserProvider .No provider is available because can't connect server", result.Error().Error())
 }
+
+func TestGetRetries(t *testing.T) {
+	url, _ := common.NewURL("dubbo://127.0.0.1:20000/com.example.Service?retries=4")
+	ctrl := gomock.NewController(t)
+	ivk := mock.NewMockInvoker(ctrl)
+	ivk.EXPECT().GetURL().Return(url).AnyTimes()
+	invokers := []base.Invoker{ivk}
+	inv := func(retries string) base.Invocation {
+		return invocation.NewRPCInvocationWithOptions(invocation.WithMethodName("Say"),
+			invocation.WithAttachments(map[string]any{constant.RetriesKey: retries}))
+	}
+
+	assert.Equal(t, 2, getRetries(invokers, "Say", inv("2")))
+	assert.Equal(t, 4, getRetries(invokers, "Say", inv("")), "an empty attachment falls back to the URL")
+	assert.Equal(t, 4, getRetries(invokers, "Say", inv("x")), "an invalid attachment falls back to the URL")
+}

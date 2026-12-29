@@ -19,11 +19,11 @@
 go go1.25.0
 
 # count per call             128B     1KiB    16KiB
-client_allocs              132.58   132.82   134.41  # profiled heap allocations on the client goroutines
-server_allocs              120.69   121.22   126.18  # profiled heap allocations on the server goroutines
+client_allocs              122.16   122.48   124.45  # profiled heap allocations on the client goroutines
+server_allocs              120.08   120.61   125.39  # profiled heap allocations on the server goroutines
 dubbo_other_allocs           0.00     0.00     0.00  # profiled heap allocations on other dubbo-go goroutines
-background_allocs            0.17     0.21     0.23  # profiled heap allocations on other background goroutines
-server_reads                 1.19     1.52     2.34  # reads of the server's socket, not checked
+background_allocs            0.18     0.22     0.23  # profiled heap allocations on other background goroutines
+server_reads                 1.23     1.59     2.44  # reads of the server's socket, not checked
 server_small_reads           0.00     0.00     0.00  # reads of the server's socket into less than 4 KiB
 server_writes                3.03     3.25     4.00  # writes to the server's socket
 server_flushes               0.00     0.00     0.00  # flushes of the response by the server handler

@@ -1498,6 +1498,21 @@ func TestMergeURLWithMethodParams(t *testing.T) {
 	assert.Equal(t, "5000", mergedUrl.GetParam("methods.testMethod."+constant.TimeoutKey, ""))
 }
 
+func TestMergeURLTakesConnectionsFromReferenceOnly(t *testing.T) {
+	serviceURL, _ := NewURL("mock2://127.0.0.1:20000", WithParamsValue(constant.ConnectionsKey, "4"))
+	withConnectionsAndMethods, _ := NewURL("mock1://127.0.0.1:1111", WithParamsValue(constant.ConnectionsKey, "2"),
+		WithMethods([]string{"testMethod"}))
+	withConnectionsNoMethods, _ := NewURL("mock1://127.0.0.1:1111", WithParamsValue(constant.ConnectionsKey, "2"))
+	withoutConnections, _ := NewURL("mock1://127.0.0.1:1111", WithMethods([]string{"testMethod"}))
+	withoutConnectionsNoMethods, _ := NewURL("mock1://127.0.0.1:1111")
+
+	assert.Equal(t, "2", serviceURL.MergeURL(withConnectionsAndMethods).GetParam(constant.ConnectionsKey, ""))
+	assert.Equal(t, "2", serviceURL.MergeURL(withConnectionsNoMethods).GetParam(constant.ConnectionsKey, ""))
+	// A provider-registered value is ignored when the reference sets none.
+	assert.Empty(t, serviceURL.MergeURL(withoutConnections).GetParam(constant.ConnectionsKey, ""))
+	assert.Empty(t, serviceURL.MergeURL(withoutConnectionsNoMethods).GetParam(constant.ConnectionsKey, ""))
+}
+
 func TestMergeURLKeepsProviderTimestampAsRemoteTimestamp(t *testing.T) {
 	serviceUrl, _ := NewURL("mock2://127.0.0.1:20000", WithParamsValue(constant.TimestampKey, "1700000000"))
 	referenceUrl, _ := NewURL("mock1://127.0.0.1:1111", WithParamsValue(constant.TimestampKey, "1600000000"))

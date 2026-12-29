@@ -86,6 +86,7 @@ func (*protocolTriple) NewClient(params *protocolClientParams) (protocolClient, 
 	return &tripleClient{
 		protocolClientParams: *params,
 		peer:                 newPeerFromURL(params.URL, ProtocolTriple),
+		unaryContentType:     tripleContentTypeFromCodecName(StreamTypeUnary, getWireCodecName(params.Codec)),
 	}, nil
 }
 
@@ -236,6 +237,9 @@ type tripleClient struct {
 	protocolClientParams
 
 	peer Peer
+	// unaryContentType is the content type of unary requests, set by
+	// NewClient.
+	unaryContentType string
 }
 
 func (c *tripleClient) Peer() Peer {
@@ -244,16 +248,19 @@ func (c *tripleClient) Peer() Peer {
 
 func (c *tripleClient) WriteRequestHeader(streamType StreamType, header http.Header) {
 	// We know these header keys are in canonical form, so we can bypass all the
-	// checks in Header.Set.
+	// checks in Header.Set. The values share one array; see headerValues.
+	values := make(headerValues, 0, 4)
 	if getHeaderCanonical(header, headerUserAgent) == "" {
-		header[headerUserAgent] = []string{defaultTripleUserAgent}
+		header[headerUserAgent] = values.add(defaultTripleUserAgent)
 	}
-	header[tripleHeaderProtocolVersion] = []string{tripleProtocolVersion}
-	header[headerContentType] = []string{
-		tripleContentTypeFromCodecName(streamType, getWireCodecName(c.Codec)),
+	header[tripleHeaderProtocolVersion] = values.add(tripleProtocolVersion)
+	contentType := c.unaryContentType
+	if streamType != StreamTypeUnary || contentType == "" {
+		contentType = tripleContentTypeFromCodecName(streamType, getWireCodecName(c.Codec))
 	}
+	header[headerContentType] = values.add(contentType)
 	if acceptCompression := c.CompressionPools.CommaSeparatedNames(); acceptCompression != "" {
-		header[tripleUnaryHeaderAcceptCompression] = []string{acceptCompression}
+		header[tripleUnaryHeaderAcceptCompression] = values.add(acceptCompression)
 	}
 }
 
@@ -348,6 +355,9 @@ func (cc *tripleUnaryClientConn) CloseRequest() error {
 func (cc *tripleUnaryClientConn) Receive(msg any) error {
 	cc.call.BlockUntilResponseReady()
 	if err := cc.unmarshaler.Unmarshal(msg); err != nil {
+		// Record the failure on the call, as the gRPC client does, so that
+		// closing the response treats the call as failed.
+		cc.call.SetError(err)
 		return err
 	}
 	return nil // must be a literal nil: nil *Error is a non-nil error
