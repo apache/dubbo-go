@@ -48,7 +48,7 @@ license: Apache-2.0
 | `internal/` | 仅供框架内部使用的包（如 `tripleconfig`、`reflection`） |
 | `tests/` | 独立模块的端到端测试（如 `tests/codec-plugin`） |
 | `imports/` | **聚合所有扩展的 `init()` 注册**（让扩展在二进制里生效） |
-| `doc/imgs/` | 架构图 `arc.png` 与 use-case 图片 |
+| `doc/imgs/` | 模块架构图 `arc.png`、生态图 `ecosystem.png`、性能图 `performance*.png` 与 use-case 图片 |
 | `tools/` | 独立 CLI 模块与工具链：`tools/dubbogo-cli/`、`tools/imports-formatter/`、`tools/protoc-gen-*`、`tools/dubbo-go-schema/`、`tools/benchmark/` |
 
 ---
@@ -114,7 +114,7 @@ dubbo-go 用**全局注册表 + `init()` 自注册**做依赖注入，而不是�
 3. `imports/` 引用。
 
 ### 任务 D：看架构 / 画调用链
-1. 先读 `doc/imgs/arc.png`（仓库内唯一的整体架构图；同目录其余为 use-case 与邀请图片）。
+1. 先读 `doc/imgs/arc.png`（模块架构图）与 `doc/imgs/ecosystem.png`（与 Pixiu、Dubbo Admin、extensions 的协作关系）。
 2. 用 `Grep` 在 `common/extension` 找目标能力的注册/获取点，顺藤摸瓜到实现。
 
 ---
@@ -124,7 +124,7 @@ dubbo-go 用**全局注册表 + `init()` 自注册**做依赖注入，而不是�
 - `README.md` / `README_CN.md`：项目总览与快速开始
 - `CONTRIBUTING.md`：贡献与 PR 流程
 - `Makefile`、`.github/workflows/`：当前构建、测试和 CI 的实际入口
-- `doc/imgs/arc.png`：整体架构图
+- `doc/imgs/arc.png`：模块架构图；`doc/imgs/ecosystem.png`：生态协作图
 - `metrics/`、`otel/`：可观测性实现（Prometheus / OpenTelemetry）
 
 ---
