@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 )
 
 import (
@@ -588,6 +589,76 @@ func TestTryRefreshBlackList(t *testing.T) {
 	blackList := GetBlackListInvokers(10)
 	// The behavior depends on the actual IsAvailable() implementation
 	assert.NotNil(t, blackList)
+}
+
+type replacingInvoker struct {
+	*BaseInvoker
+	replacement Invoker
+}
+
+func (i *replacingInvoker) IsAvailable() bool {
+	SetInvokerUnhealthyStatus(i.replacement)
+	return true
+}
+
+func TestTryRefreshBlackListKeepsReplacement(t *testing.T) {
+	defer CleanAllStatus()
+
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	replacement := NewBaseInvoker(url)
+	replacement.SetAvailable(false)
+	old := &replacingInvoker{BaseInvoker: NewBaseInvoker(url), replacement: replacement}
+	SetInvokerUnhealthyStatus(old)
+
+	TryRefreshBlackList()
+
+	assert.False(t, GetInvokerHealthyStatus(replacement))
+	assert.Equal(t, int64(1), blackListSize.Load())
+	entries := GetBlackListInvokers(1)
+	require.Len(t, entries, 1)
+	assert.Same(t, replacement, entries[0])
+}
+
+func TestTryRefreshBlackListAsync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		CleanAllStatus()
+		defer CleanAllStatus()
+
+		TryRefreshBlackListAsync()
+		assert.Zero(t, blackListRefreshing.Load())
+		synctest.Wait()
+
+		url, _ := common.NewURL(mockCommonDubboUrl)
+		invoker := NewBaseInvoker(url)
+		key := url.GetCacheInvokerMapKey()
+
+		SetInvokerUnhealthyStatus(invoker)
+		SetInvokerUnhealthyStatus(invoker)
+		assert.EqualValues(t, 1, blackListSize.Load())
+
+		RemoveInvokerUnhealthyStatus(invoker)
+		RemoveInvokerUnhealthyStatus(invoker)
+		assert.Zero(t, blackListSize.Load())
+
+		SetInvokerUnhealthyStatus(invoker)
+		RemoveUrlKeyUnhealthyStatus(key)
+		RemoveUrlKeyUnhealthyStatus(key)
+		assert.Zero(t, blackListSize.Load())
+
+		SetInvokerUnhealthyStatus(invoker)
+		assert.False(t, GetInvokerHealthyStatus(invoker))
+		TryRefreshBlackListAsync()
+		synctest.Wait()
+		assert.True(t, GetInvokerHealthyStatus(invoker))
+		assert.Zero(t, blackListSize.Load())
+		assert.Zero(t, blackListRefreshing.Load())
+
+		SetInvokerUnhealthyStatus(invoker)
+		CleanAllStatus()
+		assert.True(t, GetInvokerHealthyStatus(invoker))
+		assert.Zero(t, blackListSize.Load())
+	})
 }
 
 func TestMultipleMethodsStatus(t *testing.T) {
