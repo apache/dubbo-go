@@ -101,16 +101,25 @@ func (f *consumerGracefulShutdownFilter) Invoke(ctx context.Context, invoker bas
 		return &result.RPCResult{Err: errors.New("provider is closing")}
 	}
 
-	if f.shutdownConfig != nil {
-		f.shutdownConfig.ConsumerActiveCount.Inc()
+	// use the same config for Inc and the deferred Dec, even if Set replaces it during the call
+	shutdownConfig := f.shutdownConfig
+	if shutdownConfig == nil {
+		return invoker.Invoke(ctx, invocation)
 	}
+	shutdownConfig.ConsumerActiveCount.Inc()
 
-	res := invoker.Invoke(ctx, invocation)
-	if f.shutdownConfig == nil {
-		return res
-	}
-
-	return markCountedResult(res)
+	// OnResponse lowers the count, but it is not called when the invoker panics.
+	// A server that calls other services recovers such a panic per request, so
+	// lower the count here, or shutdown waits for a call that no longer runs.
+	returned := false
+	defer func() {
+		if !returned {
+			shutdownConfig.ConsumerActiveCount.Dec()
+		}
+	}()
+	res := markCountedResult(invoker.Invoke(ctx, invocation))
+	returned = true
+	return res
 }
 
 // OnResponse reduces the number of active processes then return the process result

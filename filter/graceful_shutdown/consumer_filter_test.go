@@ -149,6 +149,27 @@ func TestConsumerFilterDoesNotDecrementWithoutIncrement(t *testing.T) {
 	assert.Equal(t, int32(0), filter.shutdownConfig.ConsumerActiveCount.Load())
 }
 
+func TestConsumerFilterDecrementsWhenInvokerPanics(t *testing.T) {
+	filter := &consumerGracefulShutdownFilter{
+		shutdownConfig: graceful_shutdown.NewOptions().Shutdown,
+	}
+	baseURL := common.NewURLWithOptions(common.WithParams(url.Values{}))
+	rpcInvocation := invocation.NewRPCInvocation("GetUser", []any{"OK"}, make(map[string]any))
+
+	// the panic still reaches the caller
+	assert.PanicsWithValue(t, "handler failed", func() {
+		filter.Invoke(context.Background(), &panicInvoker{BaseInvoker: *base.NewBaseInvoker(baseURL)}, rpcInvocation)
+	})
+	assert.Equal(t, int32(0), filter.shutdownConfig.ConsumerActiveCount.Load())
+
+	// a call that returns is counted until OnResponse, and once
+	invoker := newTestEmbeddedInvoker(baseURL)
+	res := filter.Invoke(context.Background(), invoker, rpcInvocation)
+	assert.Equal(t, int32(1), filter.shutdownConfig.ConsumerActiveCount.Load())
+	filter.OnResponse(context.Background(), res, invoker, rpcInvocation)
+	assert.Equal(t, int32(0), filter.shutdownConfig.ConsumerActiveCount.Load())
+}
+
 func TestClosingInvokerExpiryRestoresAvailability(t *testing.T) {
 	opt := graceful_shutdown.NewOptions()
 	opt.Shutdown.ClosingInvokerExpireTime = "20ms"
