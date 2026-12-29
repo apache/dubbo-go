@@ -1,11 +1,14 @@
 # Serialization Extensions
 
-Dubbo-go supports external serialization plugins registered by name through
-`common/extension`. Applications select a plugin with
-`client.WithSerialization` and `server.WithSerialization`. This guide covers
-the public contracts and Triple integration.
+Dubbo-go loads serialization plugins registered by name through
+`common/extension`. Select a plugin with `client.WithSerialization` and
+`server.WithSerialization`. This page covers the plugin contract and Triple;
+the Dubbo protocol and the gRPC protocol are covered in
+[protocol/dubbo](../protocol/dubbo/README.md) and
+[protocol/grpc](../protocol/grpc/README.md).
 
-Triple continues to manage HTTP headers, trailers, compression and framing.
+A plugin encodes message bodies only. Triple still owns HTTP headers,
+trailers, compression and framing.
 
 ## Getting Started
 
@@ -100,11 +103,13 @@ Registrations are identified by `(Protocol, Name)`:
 | --- | --- | --- |
 | `triple` | `MessageMode` | `WireName` equals `Name`; used for message encoding |
 | `triple` | `WrappedObjectMode` | `WireName` is `proto`; used inside Triple wrappers |
+| `dubbo` | `StreamMode` | A nonzero 5-bit `DubboID`; ID 2 is reserved for `hessian2` and ID 21 for `proto` |
+| `grpc` | `MessageMode` | `WireName` equals `Name`; `proto` and `json` are built in |
 
 Names must start with a lowercase letter or digit and contain only lowercase
-letters, digits, dots, underscores or hyphens. Use canonical protocol names when
-registering. URL protocol `tri` resolves to `triple` during lookup, and configured
-serialization `protobuf` resolves to `proto`.
+letters, digits, dots, underscores or hyphens. Register with the canonical
+names: `triple`, not `tri`, and `proto`, not `protobuf`; both aliases are rejected. In
+configuration, `tri` and `protobuf` still resolve to `triple` and `proto`.
 
 Duplicate registrations, nil factories, typed nil instances, mismatched instance
 names and incompatible capabilities are rejected. `RegisterSerialization`
@@ -218,7 +223,6 @@ serialization paths. Selecting a custom serialization or configuring an explicit
 accepted-serialization list (including an empty list) on a legacy client returns
 an initialization error: that path cannot enforce receive policies. Use the public
 `Connection` API or regenerate that client to use plugins and receive policies.
-
 
 The existing low-level Triple `Codec`, `WithCodec` and `WrapperCodec` APIs remain
 available. Existing Protobuf, ProtoJSON, Hessian2 and MsgPack formats retain their

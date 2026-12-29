@@ -735,8 +735,7 @@ func (r *report) unaryTables(idx []map[unaryKey]*result, keys []unaryKey, sizes,
 		r.payloadTable(idx, keys, size, concs)
 	}
 	r.costTable(idx, keys, sizes, concs)
-	// Resource usage of the smallest payload at the highest concurrency, as
-	// in the snapshot of the README.
+	// Resource usage of the smallest payload at the highest concurrency.
 	r.resourceTable(idx, keys, sizes[0], concs[len(concs)-1])
 }
 

@@ -1,71 +1,56 @@
 # Admin condition-route fixtures
 
-The service/application rules use Admin's existing `ConditionRoute` API. The
-service resource name is checked with `BaseServiceReq.ServiceKey()`; the YAML
-`key` contains only the interface name, as in Admin's form submission. The
-instance fixtures are produced by `CreateConditionRule` and
-`UpdateInstanceTrafficStatus`; restoring an instance keeps `=>env=stable`.
+These YAML files are condition rules written by Dubbo Admin. The tests check
+that the Go condition router reads them as Admin means them.
 
-- Admin base: `b9ee1b779fd7e87d0097edb5645e9c9176a917a7`.
-- Writer used: [Admin #1595](https://github.com/apache/dubbo-admin/pull/1595),
-  `71c70cf9cff3302e687cf0e482017277e9ff8ed0`
-  (`meshresource.MarshalRuleSpec`, called by the Nacos and ZooKeeper governors).
-- `legacy-enabled-omitted.yaml` is the unmodified old writer's disabled-service
-  payload, with only the Apache comment header added. Its missing `enabled` cannot express a disabled rule. It is kept to
-  check that omitted flags do not crash the Go router.
+- The service and application rules come from Admin's `ConditionRoute` API.
+  The service resource name is `BaseServiceReq.ServiceKey()`; the YAML `key`
+  holds only the interface name, as Admin's form submits it.
+- The instance rules come from `CreateConditionRule` and
+  `UpdateInstanceTrafficStatus`. Restoring an instance keeps `=>env=stable`.
+- `legacy-enabled-omitted.yaml` is a disabled-service payload from the old
+  writer, which omits `enabled`. It checks that an omitted flag does not crash
+  the router.
 
-To regenerate, check out the writer revision in a separate Admin checkout, then
-run from this directory:
+The fixtures were captured from Dubbo Admin `b9ee1b779fd7e87d0097edb5645e9c9176a917a7`
+with its writer fix `71c70cf9cff3302e687cf0e482017277e9ff8ed0`. Each file has an Apache license
+header added above the captured payload.
+
+## Regenerate
+
+Check out the writer revision in a separate Admin checkout, then run from this
+directory:
 
 ```sh
 ./regenerate.sh /path/to/dubbo-admin
 ```
 
-Apache comment headers are added to the generated YAML; the writer payload is unchanged.
+## Run the tests
 
-The normal test suite is self-contained:
+The default tests need no external service:
 
 ```sh
-go test ./cluster/router/condition/... -count=1
-go test -race ./cluster/router/condition -count=1
+go test ./cluster/router/condition/...
 ```
 
-For real configuration-center and Triple RPC checks, run the services below on
-unused ports, then set their addresses. An explicitly configured address makes an
-unavailable service fail the test.
+`TestAdminConditionConfigCenterRPC` also writes the rules to a real Nacos and
+ZooKeeper and makes real Triple calls. It is skipped unless the addresses are
+set. Once an address is set, an unreachable service fails the test:
 
 ```sh
 docker compose -f compose.yaml up -d --wait
 DUBBO_GO_CONDITION_NACOS=127.0.0.1:18848 \
 DUBBO_GO_CONDITION_ZK=127.0.0.1:21811 \
-go test ./cluster/router/condition -run '^TestAdminConditionConfigCenterRPC$' -v -count=1
+go test ./cluster/router/condition -run '^TestAdminConditionConfigCenterRPC$' -v
 ```
 
-The test starts real Triple providers on random local ports. A uses `127.0.0.1`;
-B uses a local non-loopback IPv4 address. Set `DUBBO_GO_CONDITION_PROVIDER_B` to
-choose B explicitly. Both addresses must reach this machine. Admin disables an
-IP, so A and B cannot share a host with different ports. C uses `env=canary` to
-prove that restoring A retains the unrelated `env=stable` condition.
+The test starts three Triple providers. A listens on `127.0.0.1` and B on a
+local non-loopback IPv4 address; set `DUBBO_GO_CONDITION_PROVIDER_B` to choose
+it. A and B need different IPs because Admin disables an IP, not a port. C
+carries `env=canary` to check that restoring A keeps the `env=stable`
+condition. The fixture IP `127.0.0.2` is replaced with B's IP.
 
-The raw writes use Admin's transport contract: Nacos data ID = resource name and
-`group=dubbo`; ZooKeeper path = `/dubbo/config/dubbo/<resource-name>`, as written
-since [Admin #1553](https://github.com/apache/dubbo-admin/pull/1553). The Go
-ZooKeeper client reads that path with its default root and namespace. Admin
-0.7.0-pre and earlier wrote `/dubbo/config/<resource-name>`.
-
-Full lifecycle checks also need [the Nacos SDK deletion fix](https://github.com/apache/dubbo-go/pull/3771)
-(`v2.3.5`) and [GOST's watch-event dispatch fix](https://github.com/dubbogo/gost/pull/155)
-(included in `github.com/dubbogo/gost` ≥ `v1.15.0`). This tree already requires those
-versions in `go.mod`. Older combinations (`nacos-sdk-go/v2` `v2.2.5`, GOST `v1.14.5`)
-fail native Nacos deletion and ZooKeeper updates; the tests keep those failures
-visible rather than calling `Process` directly in the RPC run.
-
-The test checks a rule present before subscription, updates, rule disable/enable,
-forced empty results and deletion. The application case also checks disabling A
-and restoring it. A separate consumer-application check loads a rule before
-construction while the provider application has no rule. Each selected invoker makes a real RPC and must return its
-provider identity. An empty forced result has no invoker to call.
-
-The fixture IP `127.0.0.2` is replaced with B's reachable IP for the RPC run.
-The wire format and configuration key are unchanged. No interface-level
-registration or discovery mode is enabled by these tests.
+The rules are written where Admin writes them: Nacos data ID = resource name,
+group `dubbo`; ZooKeeper `/dubbo/config/dubbo/<resource-name>`, which the Go
+ZooKeeper client reads with its default root and namespace. Admin 0.7.0-pre and
+earlier wrote `/dubbo/config/<resource-name>`.
