@@ -19,6 +19,7 @@ package base
 
 import (
 	"hash/maphash"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -437,6 +438,49 @@ func RetainURLStatus(url *common.URL) func() {
 func GetInvokerHealthyStatus(invoker Invoker) bool {
 	_, found := invokerBlackList.Load(invoker.GetURL().GetCacheInvokerMapKey())
 	return !found
+}
+
+// PreferHealthyInvokers preserves candidate order and returns the original
+// slice if none or all are blacklisted. The bool reports the all-blacklisted
+// fallback for a nonempty input. Callers must treat the result as read-only.
+func PreferHealthyInvokers(invokers []Invoker) ([]Invoker, bool) {
+	if len(invokers) == 0 || blackListSize.Load() == 0 {
+		return invokers, false
+	}
+
+	var healthy []Invoker
+	for i, ivk := range invokers {
+		if isBlacklistedInstance(ivk) {
+			if healthy == nil {
+				healthy = make([]Invoker, i, len(invokers)-1)
+				copy(healthy, invokers[:i])
+			}
+			continue
+		}
+		if healthy != nil {
+			healthy = append(healthy, ivk)
+		}
+	}
+	if healthy == nil {
+		return invokers, false
+	}
+	if len(healthy) == 0 {
+		return invokers, true
+	}
+	return healthy, false
+}
+
+func isBlacklistedInstance(ivk Invoker) bool {
+	if ivk == nil {
+		return false
+	}
+	url := ivk.GetURL()
+	if url == nil {
+		return false
+	}
+	// A directory can replace an invoker without changing the cache key.
+	stored, found := invokerBlackList.Load(url.GetCacheInvokerMapKey())
+	return found && reflect.TypeOf(ivk).Comparable() && stored == ivk
 }
 
 // SetInvokerUnhealthyStatus add target invoker to black list

@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -65,7 +66,9 @@ func (invoker *forkingClusterInvoker) Invoke(ctx context.Context, invocation pro
 	} else {
 		loadBalance := base.GetLoadBalance(invokers[0], invocation.ActualMethodName())
 		for range forks {
-			if ivk := invoker.DoSelect(loadBalance, invocation, invokers, selected); ivk != nil {
+			// Reselection can reuse a peer once the healthy subset is exhausted.
+			ivk := invoker.DoSelect(loadBalance, invocation, invokers, selected)
+			if ivk != nil && !slices.Contains(selected, ivk) {
 				selected = append(selected, ivk)
 			}
 		}
