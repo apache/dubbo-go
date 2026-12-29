@@ -253,6 +253,7 @@ func TestMergeObservabilityFiltersProvider(t *testing.T) {
 	}{
 		{"tracing wraps provider filters", "custom", "otelServerTrace,metrics,custom", false},
 		{"exemplars keep tracing first", "custom", "otelServerTrace,metrics,custom", true},
+		{"explicit tracing precedes automatic metrics", "otelServerTrace,custom", "otelServerTrace,metrics,custom", true},
 		{"explicit order is preserved", "metrics,otelServerTrace", "metrics,otelServerTrace", true},
 		{"drop consumed suppression", "custom,-other", "otelServerTrace,metrics,custom", true},
 	} {
