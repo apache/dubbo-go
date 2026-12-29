@@ -35,7 +35,7 @@ import (
 )
 
 // buildLabels builds the labels of the RPC metrics. The label set is a stable
-// contract (see README.md#label-contract-3337): every RPC series carries exactly
+// contract (see README.md#labels): every RPC series carries exactly
 // these keys, all of which are bounded by the deployment rather than by
 // request data. The provider/consumer side is encoded in the metric name and
 // the failure category in dedicated failure metrics, so neither is a label.
