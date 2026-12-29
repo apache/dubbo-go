@@ -65,6 +65,56 @@ func TestServerHTTP2Config(t *testing.T) {
 	require.ErrorContains(t, err, "keep-alive-timeout")
 }
 
+func TestServerHTTP2ReceiveWindows(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name               string
+		protocol           string
+		tls                bool
+		stream, connection int64
+	}{
+		{"h2c minimum", constant.CallHTTP2, false, 1, 65535},
+		{"tls", constant.CallHTTP2, true, 128 << 10, 1 << 20},
+		{"tls with http3", constant.CallHTTP2AndHTTP3, true, 256 << 10, 2 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &global.TripleConfig{
+				InitialWindowSize:           &tc.stream,
+				ConnectionInitialWindowSize: &tc.connection,
+			}
+			conn, framer := connectHTTP2Peer(t, tc.protocol, cfg, tc.tls)
+			require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+			// SETTINGS acknowledgments may overtake WINDOW_UPDATE. Wait for
+			// the reply to a PING queued after the initial connection credit.
+			require.NoError(t, framer.WritePing(false, [8]byte{}))
+			var stream uint32
+			connection := uint32(65535)
+			for {
+				frame, err := framer.ReadFrame()
+				require.NoError(t, err)
+				switch f := frame.(type) {
+				case *http2.PingFrame:
+					require.True(t, f.IsAck())
+					require.Equal(t, uint32(tc.stream), stream)
+					require.Equal(t, uint32(tc.connection), connection)
+					return
+				case *http2.SettingsFrame:
+					if f.IsAck() {
+						continue
+					}
+					var ok bool
+					stream, ok = f.Value(http2.SettingInitialWindowSize)
+					require.True(t, ok)
+					require.NoError(t, framer.WriteSettingsAck())
+				case *http2.WindowUpdateFrame:
+					require.Zero(t, f.StreamID)
+					connection += f.Increment
+				}
+			}
+		})
+	}
+}
+
 // TestServerClosesSilentHTTP2Connection connects a peer that answers the
 // server's first ping and then goes silent: the server must keep the
 // connection while the peer answers, and close it once a ping goes
@@ -81,30 +131,7 @@ func TestServerClosesSilentHTTP2Connection(t *testing.T) {
 		{"tls with http3", constant.CallHTTP2AndHTTP3, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var tlsConf *tls.Config
-			if test.tls {
-				tlsConf = newTestTLSConfig(t)
-			}
-			srv, errCh := startTestServer(t, test.protocol, cfg, tlsConf)
-			waitForTCPReady(t, srv.addr, 3*time.Second)
-			t.Cleanup(func() {
-				_ = srv.Stop()
-				_ = waitForServerExit(t, errCh, 5*time.Second)
-			})
-
-			var conn net.Conn
-			var err error
-			if test.tls {
-				conn, err = tls.Dial("tcp", srv.addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}) //nolint:gosec
-			} else {
-				conn, err = net.Dial("tcp", srv.addr)
-			}
-			require.NoError(t, err)
-			defer conn.Close()
-			_, err = conn.Write([]byte(http2.ClientPreface))
-			require.NoError(t, err)
-			framer := http2.NewFramer(conn, conn)
-			require.NoError(t, framer.WriteSettings())
+			conn, framer := connectHTTP2Peer(t, test.protocol, cfg, test.tls)
 
 			// Answer SETTINGS and the first PING like a live peer: the
 			// connection must survive and be pinged again. Then stop
@@ -139,4 +166,33 @@ func TestServerClosesSilentHTTP2Connection(t *testing.T) {
 			require.True(t, pinged, "the server closed the connection without pinging it again after a reply")
 		})
 	}
+}
+
+func connectHTTP2Peer(t *testing.T, protocol string, cfg *global.TripleConfig, useTLS bool) (net.Conn, *http2.Framer) {
+	t.Helper()
+	var tlsConf *tls.Config
+	if useTLS {
+		tlsConf = newTestTLSConfig(t)
+	}
+	srv, errCh := startTestServer(t, protocol, cfg, tlsConf)
+	t.Cleanup(func() {
+		_ = srv.Stop()
+		_ = waitForServerExit(t, errCh, 5*time.Second)
+	})
+	waitForTCPReady(t, srv.addr, 3*time.Second)
+
+	var conn net.Conn
+	var err error
+	if useTLS {
+		conn, err = tls.Dial("tcp", srv.addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}) //nolint:gosec
+	} else {
+		conn, err = net.Dial("tcp", srv.addr)
+	}
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = conn.Write([]byte(http2.ClientPreface))
+	require.NoError(t, err)
+	framer := http2.NewFramer(conn, conn)
+	require.NoError(t, framer.WriteSettings())
+	return conn, framer
 }

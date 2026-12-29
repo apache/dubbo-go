@@ -68,7 +68,7 @@ func (a *ArgumentConditionMatcher) GetValue(sample map[string]string, url *commo
 		return ""
 	}
 
-	if index < 0 || index > len(invocation.Arguments()) {
+	if index < 0 || index >= len(invocation.Arguments()) {
 		logger.Warnf("[Router][Condition] argument not found: index=%d", index)
 		return ""
 	}

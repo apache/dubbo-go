@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -100,16 +101,25 @@ func (f *consumerGracefulShutdownFilter) Invoke(ctx context.Context, invoker bas
 		return &result.RPCResult{Err: errors.New("provider is closing")}
 	}
 
-	if f.shutdownConfig != nil {
-		f.shutdownConfig.ConsumerActiveCount.Inc()
+	// use the same config for Inc and the deferred Dec, even if Set replaces it during the call
+	shutdownConfig := f.shutdownConfig
+	if shutdownConfig == nil {
+		return invoker.Invoke(ctx, invocation)
 	}
+	shutdownConfig.ConsumerActiveCount.Inc()
 
-	res := invoker.Invoke(ctx, invocation)
-	if f.shutdownConfig == nil {
-		return res
-	}
-
-	return markCountedResult(res)
+	// OnResponse lowers the count, but it is not called when the invoker panics.
+	// A server that calls other services recovers such a panic per request, so
+	// lower the count here, or shutdown waits for a call that no longer runs.
+	returned := false
+	defer func() {
+		if !returned {
+			shutdownConfig.ConsumerActiveCount.Dec()
+		}
+	}()
+	res := markCountedResult(invoker.Invoke(ctx, invocation))
+	returned = true
+	return res
 }
 
 // OnResponse reduces the number of active processes then return the process result
@@ -216,6 +226,13 @@ func (f *consumerGracefulShutdownFilter) expireClosingInvoker(key string, entry 
 	}
 }
 
+// invokerDestroyed reports whether invoker has been destroyed. Invokers that do
+// not expose IsDestroyed are treated as alive.
+func invokerDestroyed(invoker base.Invoker) bool {
+	destroyed, ok := invoker.(interface{ IsDestroyed() bool })
+	return ok && destroyed != nil && destroyed.IsDestroyed()
+}
+
 // restoreAvailability makes invoker available again, unless it is destroyed,
 // and reports whether it did. Destroy marks an invoker destroyed before it
 // makes it unavailable, so checking again after the store keeps a concurrent
@@ -225,59 +242,73 @@ func restoreAvailability(invoker base.Invoker) bool {
 	if !ok {
 		return false
 	}
-	destroyed, _ := invoker.(interface{ IsDestroyed() bool })
-	if destroyed != nil && destroyed.IsDestroyed() {
+	if invokerDestroyed(invoker) {
 		return false
 	}
 	setter.SetAvailable(true)
-	if destroyed != nil && destroyed.IsDestroyed() {
+	if invokerDestroyed(invoker) {
 		setter.SetAvailable(false)
 		return false
 	}
 	return true
 }
 
-// isClosingResponse checks if response contains closing flag
+// isClosingResponse checks if response contains closing flag. Providers set the
+// flag as the string "true", while Triple response trailers arrive as []string
+// under the lowercase key; other values and types are ignored so a malformed
+// flag cannot mark a healthy provider as closing. Only an exact "true" value
+// counts.
 func (f *consumerGracefulShutdownFilter) isClosingResponse(result result.Result) bool {
-	if result != nil && result.Attachments() != nil {
-		if v, ok := result.Attachments()[constant.GracefulShutdownClosingKey]; ok {
-			if v == "true" {
-				return true
-			}
-		}
+	if result == nil {
+		return false
+	}
+	switch v := result.Attachments()[constant.GracefulShutdownClosingKey].(type) {
+	case string:
+		return v == "true"
+	case []string:
+		return slices.Contains(v, "true")
 	}
 	return false
 }
 
 // markClosingInvoker marks invoker as closing and sets available=false
 func (f *consumerGracefulShutdownFilter) markClosingInvoker(invoker base.Invoker) {
-	key := invoker.GetURL().String()
+	url := invoker.GetURL()
+	if url == nil || invokerDestroyed(invoker) {
+		return
+	}
+	key := url.String()
 	expireTime := f.currentTime().Add(f.getClosingInvokerExpireTime())
 	if _, replaced := f.closingInvokers.Swap(key, &closingEntry{expireAt: expireTime, invoker: invoker}); !replaced {
 		f.closingCount.Add(1)
 	}
 	f.lowerNextSweep(expireTime)
 
-	logger.Infof("[Filter][GracefulShutdown] marked invoker as closing, key=%s expireTime=%v isAvailable=%v",
-		key, expireTime, invoker.IsAvailable())
+	// IsAvailable is not logged: on a Triple invoker it can wait for a pending
+	// Destroy, which waits for the calls in flight.
+	logger.Infof("[Filter][GracefulShutdown] marked invoker as closing, key=%s expireTime=%v",
+		key, expireTime)
 
 	if setter, ok := invoker.(base.AvailabilitySetter); ok {
 		setter.SetAvailable(false)
-		logger.Infof("[Filter][GracefulShutdown] set invoker unavailable, key=%s isAvailable=%v",
-			key, invoker.IsAvailable())
+		logger.Infof("[Filter][GracefulShutdown] set invoker unavailable, key=%s", key)
 	}
 }
 
 func (f *consumerGracefulShutdownFilter) handleClosingEvent(invoker base.Invoker, source string) {
-	if f.closingEventHandler == nil || invoker == nil || invoker.GetURL() == nil {
+	if f.closingEventHandler == nil || invoker == nil {
+		return
+	}
+	url := invoker.GetURL()
+	if url == nil || invokerDestroyed(invoker) {
 		return
 	}
 
 	f.closingEventHandler.HandleClosingEvent(gracefulshutdown.ClosingEvent{
 		Source:      source,
-		InstanceKey: invoker.GetURL().GetCacheInvokerMapKey(),
-		ServiceKey:  invoker.GetURL().ServiceKey(),
-		Address:     invoker.GetURL().Location,
+		InstanceKey: url.GetCacheInvokerMapKey(),
+		ServiceKey:  url.ServiceKey(),
+		Address:     url.Location,
 	})
 }
 

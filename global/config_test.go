@@ -597,6 +597,19 @@ func TestReferenceConfigOptions(t *testing.T) {
 		assert.Equal(t, 8080, ref.MeshProviderPort)
 	})
 
+	t.Run("WithReference_Connections", func(t *testing.T) {
+		ref := &ReferenceConfig{}
+		WithReference_Connections(2)(ref)
+		assert.Equal(t, 2, ref.Connections)
+
+		copied := &ReferenceConfig{}
+		for _, opt := range ref.GetOptions() {
+			opt(copied)
+		}
+		assert.Equal(t, 2, copied.Connections)
+		assert.Equal(t, 2, ref.Clone().Connections)
+	})
+
 	t.Run("WithReference_KeepAliveInterval", func(t *testing.T) {
 		ref := &ReferenceConfig{}
 		opt := WithReference_KeepAliveInterval("1m")

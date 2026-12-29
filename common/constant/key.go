@@ -144,6 +144,7 @@ const (
 	WarmupKey                          = "warmup"
 	RetriesKey                         = "retries"
 	StickyKey                          = "sticky"
+	ConnectionsKey                     = "connections" // connections a consumer opens to each provider, as in Dubbo Java
 	BeanName                           = "bean.name"
 	FailBackTasksKey                   = "failbacktasks"
 	ForksKey                           = "forks"

@@ -25,6 +25,21 @@ type TripleConfig struct {
 	//
 	// for server
 	//
+	// InitialWindowSize sets the server's HTTP/2 receive window per stream
+	// in bytes (1 to 2147483647, default 4 MiB). A window much smaller than
+	// a message can throttle uploads as the sender waits for WINDOW_UPDATE.
+	InitialWindowSize *int64 `yaml:"initial-window-size" json:"initial-window-size,omitempty" property:"initial-window-size"`
+
+	// ConnectionInitialWindowSize sets the HTTP/2 receive window shared by
+	// all streams on a server connection (65535 to 2147483647 bytes, default
+	// 4 MiB). More credit permits more unread data without preallocating it.
+	ConnectionInitialWindowSize *int64 `yaml:"connection-initial-window-size" json:"connection-initial-window-size,omitempty" property:"connection-initial-window-size"`
+
+	// H2CReadBufferSize sets the extra read buffer per cleartext HTTP/2
+	// connection (16 bytes to 1 MiB, default 32 KiB). Zero disables it.
+	// The buffer is allocated only after the full HTTP/2 client preface.
+	H2CReadBufferSize *int64 `yaml:"h2c-read-buffer-size" json:"h2c-read-buffer-size,omitempty" property:"h2c-read-buffer-size"`
+
 	// ServerCompressMinBytes skips compression of responses whose serialized size
 	// is below this value. Responses at or above it are compressed when
 	// compression was negotiated. Zero compresses every response; nil uses the
@@ -32,6 +47,14 @@ type TripleConfig struct {
 	// limit plus one so the send limit is checked against the compressed size.
 	// Service-level parameters take precedence over this setting.
 	ServerCompressMinBytes *int `yaml:"server-compress-min-bytes" json:"server-compress-min-bytes,omitempty"`
+	// ServerCompressOnAccept makes the server compress responses with an
+	// algorithm the caller accepts (Grpc-Accept-Encoding or Accept-Encoding),
+	// also when the request is uncompressed. Unset or false, a response uses
+	// the compression of its request, as in grpc-go, grpc-java and Dubbo Java.
+	// Turn it on for links where bandwidth costs more than CPU, such as
+	// browsers calling the server directly. ServerCompressMinBytes applies
+	// either way. Service-level parameters take precedence over this setting.
+	ServerCompressOnAccept *bool `yaml:"server-compress-on-accept" json:"server-compress-on-accept,omitempty"`
 	// MaxServerSendMsgSize defines the maximum size of messages sent by server.
 	// Supported units include 1mb=1000kb=1000000b and 1mib=1024kb=1048576b.
 	// For more details, see https://pkg.go.dev/github.com/dustin/go-humanize#pkg-constants.
@@ -52,6 +75,12 @@ type TripleConfig struct {
 	//
 	// for client
 	//
+	// MaxFrameSize sets the largest incoming HTTP/2 frame payload advertised
+	// by the new Triple client (16384 to 16777215 bytes, default 64 KiB).
+	// Larger frames may grow the connection's read buffer. Legacy generated
+	// clients using NewDubbo3Invoker and RPC message limits are unaffected.
+	MaxFrameSize *int64 `yaml:"max-frame-size" json:"max-frame-size,omitempty" property:"max-frame-size"`
+
 	// KeepAliveInterval is how long an HTTP/2 connection may receive nothing
 	// before it is pinged. It applies to the server as well, where it ends the
 	// handlers of a consumer that went away without closing its connection.
@@ -71,6 +100,13 @@ type TripleConfig struct {
 	// less, Send waits for as long as the peer applies backpressure, which is
 	// the default.
 	StreamSendTimeout string `yaml:"stream-send-timeout" json:"stream-send-timeout,omitempty" property:"stream-send-timeout"`
+	// RequestCompression compresses the consumer's request messages with this
+	// algorithm: "gzip", or "identity" (the default) for none. dubbo-go and
+	// grpc-go providers answer a gzipped request with gzipped responses of at
+	// least their compression threshold; grpc-java and Dubbo Java providers
+	// answer uncompressed unless the service selects compression.
+	RequestCompression string `yaml:"request-compression" json:"request-compression,omitempty" property:"request-compression"`
+
 	// UnaryFastPath enables the unary fast path for client, on by default.
 	// It applies to unary calls on both the gRPC and the Triple (connect)
 	// wire formats; streaming calls always use duplexHTTPCall.
@@ -123,20 +159,39 @@ func (t *TripleConfig) Clone() *TripleConfig {
 		newServerCompressMinBytes = new(int)
 		*newServerCompressMinBytes = *t.ServerCompressMinBytes
 	}
+	var newServerCompressOnAccept *bool
+	if t.ServerCompressOnAccept != nil {
+		newServerCompressOnAccept = new(bool)
+		*newServerCompressOnAccept = *t.ServerCompressOnAccept
+	}
 
 	return &TripleConfig{
-		WireProtocol:           t.WireProtocol,
-		ServerCompressMinBytes: newServerCompressMinBytes,
-		MaxServerSendMsgSize:   t.MaxServerSendMsgSize,
-		MaxServerRecvMsgSize:   t.MaxServerRecvMsgSize,
-		Http3:                  t.Http3.Clone(),
-		Cors:                   t.Cors.Clone(),
-		OpenAPI:                t.OpenAPI.Clone(),
+		WireProtocol:                t.WireProtocol,
+		InitialWindowSize:           cloneInt64(t.InitialWindowSize),
+		ConnectionInitialWindowSize: cloneInt64(t.ConnectionInitialWindowSize),
+		H2CReadBufferSize:           cloneInt64(t.H2CReadBufferSize),
+		MaxFrameSize:                cloneInt64(t.MaxFrameSize),
+		ServerCompressMinBytes:      newServerCompressMinBytes,
+		ServerCompressOnAccept:      newServerCompressOnAccept,
+		MaxServerSendMsgSize:        t.MaxServerSendMsgSize,
+		MaxServerRecvMsgSize:        t.MaxServerRecvMsgSize,
+		Http3:                       t.Http3.Clone(),
+		Cors:                        t.Cors.Clone(),
+		OpenAPI:                     t.OpenAPI.Clone(),
 
-		KeepAliveInterval: t.KeepAliveInterval,
-		KeepAliveTimeout:  t.KeepAliveTimeout,
-		StreamSendTimeout: t.StreamSendTimeout,
-		UnaryFastPath:     newUnaryFastPath,
-		WriteBuffering:    newWriteBuffering,
+		KeepAliveInterval:  t.KeepAliveInterval,
+		KeepAliveTimeout:   t.KeepAliveTimeout,
+		StreamSendTimeout:  t.StreamSendTimeout,
+		RequestCompression: t.RequestCompression,
+		UnaryFastPath:      newUnaryFastPath,
+		WriteBuffering:     newWriteBuffering,
 	}
+}
+
+func cloneInt64(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	value := *v
+	return &value
 }

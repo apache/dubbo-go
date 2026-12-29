@@ -35,6 +35,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/cluster/router"
 	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
@@ -383,6 +384,64 @@ func TestAddRoutersAppliesAscendingPriorityOrder(t *testing.T) {
 	chain.Route(consumerURL, invocation.NewRPCInvocation("Say", nil, nil))
 
 	assert.Equal(t, []int64{10, 20, 30}, order)
+}
+
+type namedRouterFactory struct {
+	name    string
+	caching bool
+}
+
+func (f namedRouterFactory) NewPriorityRouter(*common.URL) (router.PriorityRouter, error) {
+	if f.caching {
+		return &cachingNamedRouter{namedRouter{name: f.name}}, nil
+	}
+	return &namedRouter{name: f.name}, nil
+}
+
+type namedRouter struct {
+	mockRouter
+	name string
+}
+
+// cachingNamedRouter uses the address cache, as the tag router does.
+type cachingNamedRouter struct {
+	namedRouter
+}
+
+func (*cachingNamedRouter) SetCache(router.Cache) {}
+
+func TestNewRouterChainOrdersEqualPriorities(t *testing.T) {
+	factories := []namedRouterFactory{
+		{name: "order-test-c"},
+		{name: "order-test-z", caching: true},
+		{name: "order-test-a"},
+		{name: "order-test-d"},
+		{name: "order-test-b"},
+	}
+	for _, f := range factories {
+		extension.SetRouterFactory(f.name, func() router.PriorityRouterFactory { return f })
+		t.Cleanup(func() { extension.UnregisterRouterFactory(f.name) })
+	}
+	consumerURL, err := common.NewURL(testConsumerServiceURL)
+	require.NoError(t, err)
+
+	// The router that uses the address cache comes first, the others follow
+	// by name. Map iteration would give a different order in some of the runs.
+	want := []string{"order-test-z", "order-test-a", "order-test-b", "order-test-c", "order-test-d"}
+	for range 20 {
+		chain, err := NewRouterChain(consumerURL)
+		require.NoError(t, err)
+		var got []string
+		for _, r := range chain.routers {
+			switch nr := r.(type) {
+			case *namedRouter:
+				got = append(got, nr.name)
+			case *cachingNamedRouter:
+				got = append(got, nr.name)
+			}
+		}
+		assert.Equal(t, want, got)
+	}
 }
 
 // TestRouteWithNilInvokersReturnsEmpty verifies that a nil invoker list produces an empty route result.

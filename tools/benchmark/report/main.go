@@ -16,8 +16,7 @@
  */
 
 // Command report turns the results of the Benchmark workflow into a markdown
-// report in the shape of the README's Benchmark Report, and compares it with
-// the summaries of earlier runs.
+// report and compares it with the summaries of earlier runs.
 //
 //	go run ./tools/benchmark/report \
 //	  -unary results/bench-unary-1 -unary results/bench-unary-2 \

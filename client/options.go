@@ -35,6 +35,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/global"
 	"dubbo.apache.org/dubbo-go/v3/graceful_shutdown"
 	"dubbo.apache.org/dubbo-go/v3/internal"
+	"dubbo.apache.org/dubbo-go/v3/internal/tripleconfig"
 	"dubbo.apache.org/dubbo-go/v3/metrics/probe"
 	"dubbo.apache.org/dubbo-go/v3/protocol"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
@@ -77,6 +78,16 @@ func defaultReferenceOptions() *ReferenceOptions {
 		Protocols:   make(map[string]*global.ProtocolConfig),
 		Registries:  global.DefaultRegistriesConfig(),
 	}
+}
+
+// Validate before discovery, even when no provider is currently available.
+// A transport error during Refer can otherwise be reduced to a nil invoker.
+func validateTripleFrameSize(protocol string, cfg *global.ClientProtocolConfig) error {
+	if protocol != constant.TriProtocol || cfg == nil {
+		return nil
+	}
+	_, err := tripleconfig.ClientMaxFrameSize(cfg.TripleConfig)
+	return err
 }
 
 func (refOpts *ReferenceOptions) init(opts ...ReferenceOption) error {
@@ -137,6 +148,10 @@ func (refOpts *ReferenceOptions) init(opts ...ReferenceOption) error {
 		if refOpts.Consumer != nil && refOpts.Consumer.Protocol != "" {
 			refConf.Protocol = refOpts.Consumer.Protocol
 		}
+	}
+
+	if err := validateTripleFrameSize(refConf.Protocol, refConf.ProtocolClientConfig); err != nil {
+		return err
 	}
 
 	// init serialization
@@ -491,6 +506,23 @@ func WithSticky() ReferenceOption {
 	}
 }
 
+// WithConnections spreads the calls to each provider over n HTTP/2
+// transports, each with its own connection, like the connections setting of
+// Dubbo Java. A transport opens another connection only when the provider's
+// stream limit is reached. Triple over HTTP/2 honors it; other protocols
+// ignore it. One transport is the default, and 0 means the default too. Only
+// the consumer's value counts: a connections value registered by the
+// provider is ignored, as Dubbo Java's Triple consumers do. Several
+// connections help a consumer that sends many concurrent calls to few
+// providers, where one connection limits throughput, at the price of more
+// connections and more provider CPU per call. WithClientConnections sets the
+// default for all references.
+func WithConnections(n int) ReferenceOption {
+	return func(opts *ReferenceOptions) {
+		opts.Reference.Connections = n
+	}
+}
+
 // WithIDL sets ReferenceOptions.Reference.IDLMode for legacy clients.
 //
 // TODO: remove this function after old triple removed
@@ -745,6 +777,10 @@ func (cliOpts *ClientOptions) init(opts ...ClientOption) error {
 	// init protocol
 	if cliOpts.Consumer.Protocol == "" {
 		cliOpts.Consumer.Protocol = constant.TriProtocol
+	}
+
+	if err := validateTripleFrameSize(cliOpts.Consumer.Protocol, cliOpts.overallReference.ProtocolClientConfig); err != nil {
+		return err
 	}
 
 	// Inherit consumer defaults before applying the protocol default.
@@ -1172,6 +1208,14 @@ func WithClientRouter(routers ...*global.RouterConfig) ClientOption {
 func WithClientSticky() ClientOption {
 	return func(opts *ClientOptions) {
 		opts.overallReference.Sticky = true
+	}
+}
+
+// WithClientConnections sets the default number of connections each reference
+// opens to each provider. WithConnections overrides it for one reference.
+func WithClientConnections(n int) ClientOption {
+	return func(opts *ClientOptions) {
+		opts.overallReference.Connections = n
 	}
 }
 

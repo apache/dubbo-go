@@ -1,68 +1,78 @@
 # Contributing
 
-## Branch
+## Branches
 
-Our default branch is `main`, which receives new features and bugfixes. Release
-branches, e.g. `release-3.0`, will not received new features but bugfixes.
-Opening a pull request for the release branches is what we called "backport".
+Open pull requests against `develop`. New features and bug fixes land there, and maintainers sync `main` from `develop` before a release.
+
+Release branches, such as `release-3.3`, take bug fixes only. A pull request to a release branch is a backport.
+
+## Before you open a pull request
+
+Run these from the repository root:
+
+```shell
+make fmt   # CI fails when this changes any Go file
+make lint
+make test
+```
+
+CI also runs `make test-race`, the integration tests and a check on the cost of a Triple unary call.
 
 ## Title
 
-The format of the title of PRs should be:
+Use a [Conventional Commits](https://www.conventionalcommits.org/) title, with an optional scope:
 
 ```
-<type>: One line summary of the PR
+<type>(<scope>): one line summary
 ```
 
-The types are including(https://www.freecodecamp.org/news/how-to-write-better-git-commit-messages/):
+For example, `fix(triple): honor the graceful shutdown flag in response trailers`.
 
-- feat: a new feature is introduced with the changes
-- fix: a bug fix has occurred
-- chore: changes that do not relate to a fix or feature and don't modify src or test files (for example updating dependencies)
-- refactor: refactored code that neither fixes a bug nor adds a feature
-- docs: updates to documentation such as a the README or other markdown files
-- style: changes that do not affect the meaning of the code, likely related to code formatting such as white-space, missing semi-- - colons, and so on.
-- test: including new or correcting previous tests
-- perf: performance improvements
-- ci: continuous integration related
-- build: changes that affect the build system or external dependencies
-- revert: reverts a previous commit
+| Type | Use for |
+| --- | --- |
+| `feat` | a new feature |
+| `fix` | a bug fix |
+| `perf` | a performance improvement |
+| `refactor` | a change that neither fixes a bug nor adds a feature |
+| `test` | new or corrected tests |
+| `docs` | documentation only |
+| `ci` | CI configuration |
+| `build` | the build system or dependencies |
+| `chore` | other changes that touch neither source nor tests |
+| `revert` | a revert of an earlier commit |
 
-If this PR is to backport to other branchs, e.g. `3.0`, then the title would be:
+Prefix backport titles with the target branch, for example `[3.3] fix(triple): ...`.
 
-```
-[3.0] <type>: One line summary of the PR
-```
+## Description
 
-## Commit message
-
-Each pull request **MUST** have a corresponding issue to explain what does this PR do. The format of message should be:
+Link the issue the pull request resolves:
 
 ```
-(A brief description about this PR.) Lorem ipsum dolor sit amet, consectetur
-adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna
-aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi
-ut aliquip ex ea commodo consequat.
-
-Fixes: #1000
-
-Signed-off-by: Example <example@example.com>
+Fixes #1234
 ```
 
-The signed-off message will be appended automaticaly if the developers commit
-with `-s` option, for example, `git commit -s`.
+Sign off your commits with `git commit -s`.
+
+## What reviewers check
+
+- Every new goroutine has an exit path: a canceled context, a closed channel, or a stop call.
+- Maps and slices shared between goroutines are guarded. A struct that holds a lock is never copied.
+- No I/O or remote call runs while a lock is held.
+- Network and RPC calls take the caller's `ctx` and honor its cancellation and deadline.
+- Errors are returned, not dropped, and are wrapped with `%w`.
+- A function that returns an interface never returns a typed nil pointer as a non-nil error or value.
+- Entry points that run user code, such as protocol decoding, filters and callbacks, recover from panics. Internal code does not use `recover` to hide bugs.
+- Extension registration (protocols, routers, load balancers, registries, filters) is idempotent and safe to run from `init()`.
+- Exported functions, interfaces, struct fields and configuration keys stay compatible. A breaking change is deprecated first and documented with a migration path.
+- A new method on an interface that users implement, such as `Filter` or `Router`, is checked against existing implementations.
+- A changed default is called out in the pull request so that the CHANGELOG lists it.
+- A bug fix comes with a test, and a concurrency fix with a test that fails under `-race` without it.
+- Content from a configuration center, such as routing rules and scripts, is validated before use.
+- TLS settings keep certificate verification on.
+- No credentials or tokens outside tests. Logs go through the dubbo-go logger and carry no secrets, personal data or attachments.
 
 ## AI coding agents
 
-A repository-local onboarding skill lives at
-`.agents/skills/dubbogo-onboarding/SKILL.md`. It uses the
-[Agent Skills open format](https://agentskills.io/specification), and
-`.agents/skills/` is the shared discovery path used by several agent clients
-(Codex, Cursor, GitHub Copilot / VS Code, Gemini CLI, among others), so those
-tools pick it up without any per-tool configuration. Contributors using other
-tools can load the file explicitly.
+A repository onboarding skill lives at `.agents/skills/dubbogo-onboarding/SKILL.md`, in the [Agent Skills format](https://agentskills.io/specification). Codex, Cursor, GitHub Copilot, Gemini CLI and other clients discover `.agents/skills/` without extra setup. Other tools can load the file directly.
 
-The skill is a map of the repository and its validation commands, not an
-authoritative specification: when it disagrees with the source tree, the
-source tree wins. Please update it when Makefile targets, module layout, or
-the extension registration APIs change.
+The skill is a map of the repository and its validation commands. When it disagrees with the source tree, the source tree wins. Update it when Makefile targets, the module layout or the extension registration APIs change.

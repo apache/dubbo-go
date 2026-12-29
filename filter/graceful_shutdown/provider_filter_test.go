@@ -89,6 +89,32 @@ func TestProviderFilterOnResponseDoesNotDecrementRejectedRequest(t *testing.T) {
 	assert.Equal(t, int32(0), opt.Shutdown.ProviderActiveCount.Load())
 }
 
+type panicInvoker struct{ base.BaseInvoker }
+
+func (*panicInvoker) Invoke(context.Context, base.Invocation) result.Result {
+	panic("handler failed")
+}
+
+func TestProviderFilterDecrementsWhenInvokerPanics(t *testing.T) {
+	baseURL := common.NewURLWithOptions(common.WithParams(url.Values{}))
+	rpcInvocation := invocation.NewRPCInvocation("GetUser", []any{"OK"}, make(map[string]any))
+	opt := graceful_shutdown.NewOptions()
+	providerFilter := &providerGracefulShutdownFilter{shutdownConfig: opt.Shutdown}
+
+	// the panic still reaches the caller
+	assert.PanicsWithValue(t, "handler failed", func() {
+		providerFilter.Invoke(context.Background(), &panicInvoker{BaseInvoker: *base.NewBaseInvoker(baseURL)}, rpcInvocation)
+	})
+	assert.Equal(t, int32(0), opt.Shutdown.ProviderActiveCount.Load())
+
+	// a call that returns is counted until OnResponse, and once
+	invoker := base.NewBaseInvoker(baseURL)
+	res := providerFilter.Invoke(context.Background(), invoker, rpcInvocation)
+	assert.Equal(t, int32(1), opt.Shutdown.ProviderActiveCount.Load())
+	providerFilter.OnResponse(context.Background(), res, invoker, rpcInvocation)
+	assert.Equal(t, int32(0), opt.Shutdown.ProviderActiveCount.Load())
+}
+
 type TestRejectedExecutionHandler struct{}
 
 // RejectedExecution will do nothing, it only log the invocation.
@@ -136,4 +162,39 @@ func TestProviderFilterRejectsWithDefaultHandler(t *testing.T) {
 	res = providerFilter.OnResponse(context.Background(), res, base.NewBaseInvoker(baseURL), rpcInvocation)
 	assert.Equal(t, "true", res.Attachment(constant.GracefulShutdownClosingKey, ""))
 	assert.Equal(t, int32(0), opt.Shutdown.ProviderActiveCount.Load())
+}
+
+func TestProviderFilterAddsClosingFlagToEveryResultWhileClosing(t *testing.T) {
+	opt := graceful_shutdown.NewOptions()
+	providerFilter := &providerGracefulShutdownFilter{}
+	providerFilter.Set(constant.GracefulShutdownFilterShutdownConfig, opt.Shutdown)
+	opt.Shutdown.Closing.Store(true)
+	baseURL := common.NewURLWithOptions(common.WithParamsValue(constant.InterfaceKey, "greet.GreetService"))
+	rpcInvocation := invocation.NewRPCInvocation("GetUser", []any{"OK"}, map[string]any{})
+
+	for _, tc := range []struct {
+		name string
+		res  result.Result
+	}{
+		{name: "success", res: &result.RPCResult{Rest: "ok"}},
+		{name: "business error", res: &result.RPCResult{Err: errors.New("business failure")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := providerFilter.OnResponse(context.Background(), tc.res, base.NewBaseInvoker(baseURL), rpcInvocation)
+			assert.Equal(t, "true", out.Attachment(constant.GracefulShutdownClosingKey, ""))
+		})
+	}
+}
+
+func TestProviderFilterRejectRequestWithoutClosingDoesNotAddClosingFlag(t *testing.T) {
+	opt := graceful_shutdown.NewOptions()
+	providerFilter := &providerGracefulShutdownFilter{}
+	providerFilter.Set(constant.GracefulShutdownFilterShutdownConfig, opt.Shutdown)
+	opt.Shutdown.RejectRequest.Store(true)
+	baseURL := common.NewURLWithOptions(common.WithParamsValue(constant.InterfaceKey, "greet.GreetService"))
+	rpcInvocation := invocation.NewRPCInvocation("GetUser", []any{"OK"}, map[string]any{})
+
+	out := providerFilter.OnResponse(context.Background(), &result.RPCResult{Err: errors.New("Rejected")},
+		base.NewBaseInvoker(baseURL), rpcInvocation)
+	assert.Nil(t, out.Attachment(constant.GracefulShutdownClosingKey, nil))
 }

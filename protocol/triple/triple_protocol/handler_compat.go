@@ -155,13 +155,16 @@ func generateCompatUnaryHandlerFunc(
 		ctx = context.WithValue(ctx, constant.TripleGoInterfaceName, procedure)
 		// todo(DMwangnima): deal with XXX_TRIPLE_GO_GENERIC_PAYLOAD
 		respRaw, err := unary(srv, ctx, decodeFunc, compatInterceptor.compatUnaryServerInterceptor)
+		if resp, ok := respRaw.(*Response); ok && resp != nil {
+			// merge headers even on error, so response trailers such as the
+			// graceful shutdown closing flag are still sent with the error
+			mergeHeaders(conn.ResponseHeader(), resp.Header())
+			mergeHeaders(conn.ResponseTrailer(), resp.Trailer())
+		}
 		if err != nil {
 			return err
 		}
 		resp := respRaw.(*Response)
-		// merge headers
-		mergeHeaders(conn.ResponseHeader(), resp.Header())
-		mergeHeaders(conn.ResponseTrailer(), resp.Trailer())
 		return conn.Send(resp.Any())
 	}
 }

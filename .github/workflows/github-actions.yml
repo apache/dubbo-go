@@ -45,13 +45,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Check shell scripts
+        run: git ls-files -z '*.sh' | xargs -0 -r shellcheck -x -S warning
+
       - name: Setup Go
         uses: ./.github/actions/setup-go
 
       - name: Setup Java for ZooKeeper tests
         uses: actions/setup-java@v5
         with:
-          distribution: temurin
+          distribution: zulu
           java-version: '8'
 
       - name: Prepare ZooKeeper test dependency
@@ -87,6 +90,27 @@ jobs:
           fail_ci_if_error: true # optional (default = false)
           token: ${{ secrets.CODECOV_TOKEN }}
           verbose: true # optional (default = false)
+
+  unary-cost:
+    name: Triple Unary Cost
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      # Fails when a Triple unary call allocates, reads, writes, flushes or
+      # sends response fields and frames beyond
+      # protocol/triple/triple_protocol/testdata/unary_cost_baseline.txt. The
+      # output prints every count and, when a count moved beyond its margin,
+      # the updated baseline to commit. The test counts the allocations of
+      # the whole process, so it runs alone.
+      - name: Compare the cost of a unary call with the baseline
+        run: go test -tags unary_cost ./protocol/triple/triple_protocol -run '^TestUnaryCallCost$' -count=1 -v -timeout 5m
 
   Integration-Test:
     name: Integration Test

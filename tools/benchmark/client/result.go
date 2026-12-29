@@ -101,6 +101,10 @@ type Env struct {
 	GOMAXPROCS int    `json:"gomaxprocs"`
 	GitSHA     string `json:"git_sha,omitempty"`
 	Runner     string `json:"runner,omitempty"`
+	// ClientTuning and ServerTuning hold the GC settings and the PGO profile
+	// of the client and of a Go server; nil when they keep the defaults.
+	ClientTuning *Tuning `json:"client_tuning,omitempty"`
+	ServerTuning *Tuning `json:"server_tuning,omitempty"`
 }
 
 type Latency struct {
@@ -220,16 +224,18 @@ func newStep(s *engine.Statistics) *Step {
 	return st
 }
 
-func currentEnv(gitSHA string) Env {
+func currentEnv(gitSHA string, serverPID int) Env {
 	env := Env{
-		GoVersion:  runtime.Version(),
-		GOOS:       runtime.GOOS,
-		GOARCH:     runtime.GOARCH,
-		CPUModel:   cpuModel(),
-		HostCPUs:   currentHost().CPUs,
-		NumCPU:     runtime.NumCPU(),
-		GOMAXPROCS: runtime.GOMAXPROCS(0),
-		GitSHA:     gitSHA,
+		GoVersion:    runtime.Version(),
+		GOOS:         runtime.GOOS,
+		GOARCH:       runtime.GOARCH,
+		CPUModel:     cpuModel(),
+		HostCPUs:     currentHost().CPUs,
+		NumCPU:       runtime.NumCPU(),
+		GOMAXPROCS:   runtime.GOMAXPROCS(0),
+		GitSHA:       gitSHA,
+		ClientTuning: clientTuning(),
+		ServerTuning: serverTuning(serverPID),
 	}
 	if env.GitSHA == "" {
 		env.GitSHA = os.Getenv("GITHUB_SHA")

@@ -513,6 +513,7 @@ type handlerConfig struct {
 	InnerCodecs                 map[string]Codec
 	MessageCodecs               map[string]Codec
 	CompressMinBytes            int
+	CompressAcceptedResponses   bool
 	Interceptor                 Interceptor
 	Procedure                   string
 	HandleGRPC                  bool
@@ -581,6 +582,7 @@ func (c *handlerConfig) newProtocolHandlers(streamType StreamType) []protocolHan
 			InnerCodecs:       c.InnerCodecs, MessageCodecs: c.MessageCodecs,
 			// Config content
 			CompressMinBytes:            c.CompressMinBytes,
+			CompressAcceptedResponses:   c.CompressAcceptedResponses,
 			BufferPool:                  c.BufferPool,
 			ReadMaxBytes:                c.ReadMaxBytes,
 			SendMaxBytes:                c.SendMaxBytes,

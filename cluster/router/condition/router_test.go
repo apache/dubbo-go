@@ -623,6 +623,13 @@ func TestRouteArguments(t *testing.T) {
 
 			wantVal: 2,
 		},
+		{
+			name:     "Argument index equals argument count",
+			argument: "a",
+			rule:     "arguments[1] = a => host = 127.0.0.1",
+
+			wantVal: 3,
+		},
 	}
 
 	for _, data := range testData {

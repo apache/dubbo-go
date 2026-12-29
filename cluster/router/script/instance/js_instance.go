@@ -42,7 +42,6 @@ const (
 // defaultScriptTimeout bounds the execution of a user-provided routing script.
 // Without it a runaway/looping script (e.g. `while (true) {}`) would block the
 // routing goroutine indefinitely, causing a denial of service.
-// See CODE_REVIEW_GUIDE.md §4.2.2.
 const defaultScriptTimeout = 500 * time.Millisecond
 
 // jsInstances is the JavaScript engine.

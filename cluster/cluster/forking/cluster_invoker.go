@@ -79,15 +79,16 @@ func (invoker *forkingClusterInvoker) Invoke(ctx context.Context, invocation pro
 	}
 
 	// Each fork can send its result even if Invoke has already returned.
-	resCh := make(chan result.Result, len(selected))
+	resCh := make(chan forkResult, len(selected))
 	forkCtx, cancel := context.WithCancel(ctx)
 	// Cancellation is best-effort: providers must honor the context to stop early.
 	defer cancel()
 
 	for _, ivk := range selected {
-		go func(k protocolbase.Invoker) {
-			resCh <- k.Invoke(forkCtx, invocation)
-		}(ivk)
+		fork := cloneForFork(invocation)
+		go func(k protocolbase.Invoker, f *forkInvocation) {
+			resCh <- forkResult{res: k.Invoke(forkCtx, f.invocation), fork: f}
+		}(ivk, fork)
 	}
 
 	// A non-positive timeout disables the Forking timer.
@@ -100,18 +101,19 @@ func (invoker *forkingClusterInvoker) Invoke(ctx context.Context, invocation pro
 	var providerErrs []error
 	for range selected {
 		select {
-		case res := <-resCh:
+		case fr := <-resCh:
 			// A provider may send its result as the caller's context is canceled.
 			if err := ctx.Err(); err != nil {
 				return &result.RPCResult{Err: err}
 			}
-			if res == nil {
+			if fr.res == nil {
 				providerErrs = append(providerErrs, errors.New("forking provider returned a nil result"))
 				continue
 			}
-			err := res.Error()
+			err := fr.res.Error()
 			if err == nil {
-				return res
+				fr.fork.commit(fr.res)
+				return fr.res
 			}
 			providerErrs = append(providerErrs, err)
 		case <-ctx.Done():

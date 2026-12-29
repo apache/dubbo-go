@@ -140,7 +140,8 @@ func isBizError(err error) bool {
 
 func getRetries(invokers []protocolbase.Invoker, methodName string, invocation protocolbase.Invocation) int {
 	// Todo(finalt) Temporarily solve the problem that the retries is not valid
-	if retries, ok := invocation.GetAttachment(constant.RetriesKey); ok {
+	// An unset retries attachment is empty; skip it without a failed parse.
+	if retries, ok := invocation.GetAttachment(constant.RetriesKey); ok && retries != "" {
 		if rInt, err := strconv.Atoi(retries); err == nil {
 			return rInt
 		}

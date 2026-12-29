@@ -19,27 +19,16 @@ package active
 
 import (
 	"context"
-	"strconv"
+	"reflect"
 	"sync"
 )
 
 import (
-	"github.com/dubbogo/gost/log/logger"
-)
-
-import (
-	"dubbo.apache.org/dubbo-go/v3/common"
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
 	"dubbo.apache.org/dubbo-go/v3/filter"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
-	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
-)
-
-const (
-	dubboInvokeStartTime = "dubboInvokeStartTime"
-	dubboInvokeURL       = "dubboInvokeURL"
 )
 
 var (
@@ -65,46 +54,22 @@ func newActiveFilter() filter.Filter {
 
 // Invoke starts to record the requests status
 func (f *activeFilter) Invoke(ctx context.Context, invoker base.Invoker, inv base.Invocation) result.Result {
-	rpcInv := inv.(*invocation.RPCInvocation)
-
-	// Record the start time
-	rpcInv.SetAttachment(dubboInvokeStartTime, strconv.FormatInt(base.CurrentTimeMillis(), 10))
-
-	// Cache the URL object to ensure BeginCount and EndCount use the same URL instance
-	// This prevents statistics inconsistency when the invoker is destroyed concurrently
-	url := invoker.GetURL()
-	rpcInv.SetAttribute(dubboInvokeURL, url)
-	base.BeginCount(url, inv.MethodName())
-	return invoker.Invoke(ctx, inv)
+	startTime := base.CurrentTimeMillis()
+	// Keep the counters local because cluster attempts can share an invocation.
+	call := base.BeginStatusCall(invoker.GetURL(), inv.MethodName())
+	succeeded := false
+	defer func() {
+		call.End(base.CurrentTimeMillis()-startTime, succeeded)
+	}()
+	res := invoker.Invoke(ctx, inv)
+	value := reflect.ValueOf(res)
+	if res == nil || (value.Kind() == reflect.Pointer && value.IsNil()) {
+		return nil
+	}
+	succeeded = res.Error() == nil
+	return res
 }
 
-// OnResponse update the active count base on the request result.
-func (f *activeFilter) OnResponse(ctx context.Context, result result.Result, invoker base.Invoker, inv base.Invocation) result.Result {
-	rpcInv := inv.(*invocation.RPCInvocation)
-
-	/// Retrieve the cached URL from Invoke phase with a nil default value
-	rawUrl := rpcInv.GetAttributeWithDefaultValue(dubboInvokeURL, nil)
-
-	// Safely assert the type. If rawUrl is nil, ok will be false and panic is avoided.
-	url, ok := rawUrl.(*common.URL)
-
-	// If the URL is missing or invalid, it means the Invoke phase was likely interrupted.
-	// Skip EndCount to prevent statistic inconsistency or panics.
-	if !ok || url == nil {
-		logger.CtxWarn(ctx, "[Filter][Active] activeFilter cannot get cached URL from attribute, skip EndCount. Invoker may not have passed Invoke phase.")
-		return result
-	}
-
-	startTime, err := strconv.ParseInt(rpcInv.GetAttachmentWithDefaultValue(dubboInvokeStartTime, "0"), 10, 64)
-	if err != nil {
-		result.SetError(err)
-		logger.CtxError(ctx, "[Filter][Active] parse dubbo_invoke_start_time to int64 failed")
-		// When err is not nil, use default elapsed value of 1
-		base.EndCount(url, inv.MethodName(), 1, false)
-		return result
-	}
-
-	elapsed := base.CurrentTimeMillis() - startTime
-	base.EndCount(url, inv.MethodName(), elapsed, result.Error() == nil)
-	return result
+func (f *activeFilter) OnResponse(_ context.Context, res result.Result, _ base.Invoker, _ base.Invocation) result.Result {
+	return res
 }

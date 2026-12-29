@@ -109,6 +109,74 @@ func TestMetadataInfoRemoveServiceKeepsRemainingMatchKeyService(t *testing.T) {
 	assert.Equal(t, url2, metadataInfo.GetExportedServiceURLs()[0])
 }
 
+func TestMetadataInfoAddServiceTwiceThenRemoveOnce(t *testing.T) {
+	metadataInfo := NewMetadataInfo("foo", "")
+	url, err := common.NewURL("dubbo://127.0.0.1:20000?application=foo&interface=com.foo.Bar&methods=GetPetByID&side=provider&version=1.0.0")
+	require.NoError(t, err)
+
+	metadataInfo.AddService(url)
+	metadataInfo.AddService(url.Clone())
+	require.Len(t, metadataInfo.GetExportedServiceURLs(), 1)
+	metadataInfo.RemoveService(url.Clone())
+
+	assert.Empty(t, metadataInfo.GetExportedServiceURLs())
+	assert.Empty(t, metadataInfo.Services)
+}
+
+func TestMetadataInfoAddServiceReplacesSameAddress(t *testing.T) {
+	metadataInfo := NewMetadataInfo("foo", "")
+	url, err := common.NewURL("dubbo://127.0.0.1:20000?application=foo&interface=com.foo.Bar&side=provider&version=1.0.0")
+	require.NoError(t, err)
+	overridden := url.Clone()
+	overridden.SetParam(constant.TimeoutKey, "5000")
+	otherPort, err := common.NewURL("dubbo://127.0.0.1:20001?application=foo&interface=com.foo.Bar&side=provider&version=1.0.0")
+	require.NoError(t, err)
+
+	metadataInfo.AddService(url)
+	metadataInfo.AddService(otherPort)
+	metadataInfo.AddService(overridden)
+
+	urls := metadataInfo.GetExportedServiceURLs()
+	require.Len(t, urls, 2, "an override replaces its URL, another port stays")
+	for _, u := range urls {
+		if u.Port == "20000" {
+			assert.Equal(t, "5000", u.GetParam(constant.TimeoutKey, ""))
+		}
+	}
+
+	metadataInfo.RemoveService(otherPort.Clone())
+	urls = metadataInfo.GetExportedServiceURLs()
+	require.Len(t, urls, 1, "removal prefers the URL of the same address")
+	assert.Equal(t, "20000", urls[0].Port)
+
+	metadataInfo.RemoveService(url.Clone())
+	assert.Empty(t, metadataInfo.GetExportedServiceURLs())
+	assert.Empty(t, metadataInfo.Services)
+}
+
+func TestMetadataInfoChangeAndResetRevision(t *testing.T) {
+	metadataInfo := NewMetadataInfo("foo", "")
+	url, err := common.NewURL("dubbo://127.0.0.1:20000?application=foo&interface=com.foo.Bar&side=provider&version=1.0.0")
+	require.NoError(t, err)
+
+	metadataInfo.SetRevision("1")
+	metadataInfo.AddServiceAndResetRevision(url)
+	assert.Empty(t, metadataInfo.GetRevision())
+	assert.Len(t, metadataInfo.Services, 1)
+
+	metadataInfo.SetRevision("2")
+	metadataInfo.RemoveServiceAndResetRevision(url.Clone())
+	assert.Empty(t, metadataInfo.GetRevision())
+	assert.Empty(t, metadataInfo.Services)
+}
+
+func TestMetadataInfoRevisionAccessors(t *testing.T) {
+	metadataInfo := NewMetadataInfo("foo", "")
+	metadataInfo.SetRevision("1")
+	assert.Equal(t, "1", metadataInfo.GetRevision())
+	assert.Equal(t, "1", metadataInfo.Snapshot().Revision)
+}
+
 func TestHessian(t *testing.T) {
 	metadataInfo := &MetadataInfo{
 		App:                   "test",

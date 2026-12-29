@@ -55,6 +55,38 @@ func NewOptions(opts ...Option) *Options {
 
 type Option func(*Options)
 
+// WithInitialWindowSize sets the server's HTTP/2 receive window per stream
+// in bytes. The default is 4 MiB.
+func WithInitialWindowSize(size int64) Option {
+	return func(opts *Options) {
+		opts.Triple.InitialWindowSize = &size
+	}
+}
+
+// WithConnectionInitialWindowSize sets the server's HTTP/2 receive window
+// per connection in bytes. The default is 4 MiB.
+func WithConnectionInitialWindowSize(size int64) Option {
+	return func(opts *Options) {
+		opts.Triple.ConnectionInitialWindowSize = &size
+	}
+}
+
+// WithH2CReadBufferSize sets the server's extra read buffer per cleartext
+// HTTP/2 connection in bytes. Zero disables it. The default is 32 KiB.
+func WithH2CReadBufferSize(size int64) Option {
+	return func(opts *Options) {
+		opts.Triple.H2CReadBufferSize = &size
+	}
+}
+
+// WithMaxFrameSize sets the largest incoming HTTP/2 frame payload in bytes
+// for the new Triple client. The default is 64 KiB.
+func WithMaxFrameSize(size int64) Option {
+	return func(opts *Options) {
+		opts.Triple.MaxFrameSize = &size
+	}
+}
+
 // ServerCompressMinBytesParam overrides the server response compression
 // threshold for one exported service. It takes precedence over protocol-level
 // configuration and the default value.
@@ -68,6 +100,31 @@ const ServerCompressMinBytesParam = "server-compress-min-bytes"
 func WithServerCompressMinBytes(min int) Option {
 	return func(opts *Options) {
 		opts.Triple.ServerCompressMinBytes = &min
+	}
+}
+
+// ServerCompressOnAcceptParam overrides, for one exported service, whether
+// responses are compressed whenever the caller accepts it. The
+// value is a boolean ("true" or "false"). It takes precedence over
+// protocol-level configuration.
+const ServerCompressOnAcceptParam = "server-compress-on-accept"
+
+// WithServerCompressOnAccept makes the server compress responses with an
+// algorithm the caller accepts, also when the request is uncompressed. By default a response uses the compression of its request.
+// The threshold of WithServerCompressMinBytes still applies.
+func WithServerCompressOnAccept() Option {
+	return func(opts *Options) {
+		enabled := true
+		opts.Triple.ServerCompressOnAccept = &enabled
+	}
+}
+
+// WithRequestCompression makes the consumer compress request messages with
+// the named algorithm: "gzip", or "identity" for none, which is the default.
+// A dubbo-go provider answers a gzipped request with gzipped responses.
+func WithRequestCompression(name string) Option {
+	return func(opts *Options) {
+		opts.Triple.RequestCompression = name
 	}
 }
 

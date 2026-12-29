@@ -58,7 +58,14 @@ type cellConfig struct {
 	Warmup              string `json:"warmup"`
 	Duration            string `json:"duration"`
 	ResultSchemaVersion int    `json:"result_schema_version"`
+	// Tuning holds the GC settings and PGO profiles; empty for the defaults
+	// and mixedTuning when the runs of the cell disagree.
+	Tuning string `json:"tuning,omitempty"`
 }
+
+// mixedTuning is the Tuning of a cell whose runs used different Go runtime
+// settings; such a cell is compared with no other.
+const mixedTuning = "mixed"
 
 type summaryRun struct {
 	Run      string  `json:"run"`
@@ -257,7 +264,7 @@ func diff(cur, prev *summary, model string) *baseline {
 			b.Missing = append(b.Missing, old.key())
 			continue
 		}
-		if cell.Config != old.Config {
+		if cell.Config != old.Config || cell.Config.Tuning == mixedTuning {
 			b.ConfigChanged++
 			continue
 		}

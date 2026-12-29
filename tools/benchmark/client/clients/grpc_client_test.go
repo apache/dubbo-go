@@ -67,10 +67,18 @@ func (echoServer) Generate(req *benchmark.GenerateRequest, stream benchmark.Benc
 
 func startEcho(t *testing.T) string {
 	t.Helper()
+	return startGrpc(t, echoServer{})
+}
+
+// startGrpc serves impl on a gRPC-Go server with the message limit of the
+// benchmark servers and returns its address.
+func startGrpc(t *testing.T, impl benchmark.BenchmarkServiceServer, opts ...grpc.ServerOption) string {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	s := grpc.NewServer(grpc.MaxRecvMsgSize(response.MessageLimit), grpc.MaxSendMsgSize(response.MessageLimit))
-	benchmark.RegisterBenchmarkServiceServer(s, echoServer{})
+	opts = append([]grpc.ServerOption{grpc.MaxRecvMsgSize(response.MessageLimit), grpc.MaxSendMsgSize(response.MessageLimit)}, opts...)
+	s := grpc.NewServer(opts...)
+	benchmark.RegisterBenchmarkServiceServer(s, impl)
 	go func() { _ = s.Serve(lis) }()
 	t.Cleanup(s.Stop)
 	return lis.Addr().String()

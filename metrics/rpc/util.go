@@ -35,7 +35,7 @@ import (
 )
 
 // buildLabels builds the labels of the RPC metrics. The label set is a stable
-// contract (see README.md#label-contract-3337): every RPC series carries exactly
+// contract (see README.md#labels): every RPC series carries exactly
 // these keys, all of which are bounded by the deployment rather than by
 // request data. The provider/consumer side is encoded in the metric name and
 // the failure category in dedicated failure metrics, so neither is a label.
@@ -54,22 +54,54 @@ func buildLabels(url *common.URL, invocation base.Invocation) map[string]string 
 	}
 }
 
-// methodLabel returns the method label of invocation: for a generic call, the
-// method it invokes. On the provider that name is request data, so it is kept
-// only when the service exports the method, and the label is $invoke
-// otherwise.
+// unknownMethodLabel is the method label of a provider call whose method the
+// service does not export. The method name in a Dubbo request is not bounded by
+// code, so it must not become a label value: every distinct name would create
+// new series for the life of the process (issue #3947).
+const unknownMethodLabel = "unknown"
+
+// methodLabel returns the method label of invocation. On the consumer, the
+// method name comes from the application's own code, so it is used as is.
+//
+// On the provider, the method name comes from the request. For a generic call,
+// the label is the method it invokes when the service exports that method, and
+// $invoke otherwise. For any other call, the label is the method name when the
+// service exports it or the call is $echo, and a fixed value otherwise (issue
+// #3947).
 func methodLabel(url *common.URL, invocation base.Invocation) string {
 	method := invocation.ActualMethodName()
-	if method == invocation.MethodName() || isConsumer(url) {
+	original := invocation.MethodName()
+	if isConsumer(url) {
 		return method
 	}
+	providerURL := url
 	if (url.Protocol == constant.RegistryProtocol || url.Protocol == constant.ServiceRegistryProtocol) && url.SubURL != nil {
-		url = url.SubURL
+		providerURL = url.SubURL
 	}
-	if slices.Contains(url.Methods, method) {
+	if method != original || original == constant.Generic || original == constant.GenericAsync {
+		// Generic call: the invoked method name is request data on the
+		// provider. A malformed or unexported name keeps the generic method
+		// name ($invoke / $invokeAsync), which is fixed.
+		if slices.Contains(providerURL.Methods, method) {
+			return method
+		}
+		return original
+	}
+	if !isProvider(providerURL) {
+		// Neither side: the caller is not a framework-managed RPC invocation
+		// (the RPC recorder ignores it), so keep the legacy label.
 		return method
 	}
-	return invocation.MethodName()
+	if len(providerURL.Methods) == 0 {
+		// The framework's server export always publishes its method list, so
+		// this is a custom invoker. Keep its label instead of collapsing every
+		// method to one value.
+		return method
+	}
+	if method == constant.Echo || slices.Contains(providerURL.Methods, method) {
+		return method
+	}
+	return unknownMethodLabel
 }
 
 // metricProtocol returns the RPC protocol (e.g. "dubbo", "tri") of url. A
