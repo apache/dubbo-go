@@ -1,25 +1,27 @@
-# Dubbo Serialization and Remoting Codec Extensions
+# Dubbo protocol extensions
 
-Dubbo supports two independent extension points: `serialization` selects a
-message-body serializer, while `codec` selects complete request/response framing.
-Register plugins through `common/extension`, then select their names on both
-endpoints using the client/server configuration.
+The Dubbo protocol has two extension points:
 
-The public serialization contracts and configuration snapshot lifecycle are
-described in the [serialization guide](../../serialization/README.md).
+- `serialization` replaces the message-body serializer.
+- `codec` replaces the whole request and response framing.
+
+Register a plugin through `common/extension` and select its name on both the
+provider and the consumer. The general plugin contract is in the
+[serialization guide](../../serialization/README.md).
 
 For a body plugin, register `Protocol: "dubbo"`, `Mode: serialization.StreamMode`
 and the agreed `DubboID`, and return a `serialization.StreamCodec` from its factory.
 Select it with `client.WithSerialization` and `server.WithSerialization`.
-An explicit `accepted-serializations` list restricts the IDs accepted by the
-binding. Omitting it preserves the default receive behavior.
+An `accepted-serializations` list restricts the IDs the endpoint accepts.
+Without it, the default receive behavior applies.
 
 ## Body Serialization
 
 A stream registration must implement `serialization.StreamCodec` and provide a
-nonzero 5-bit `DubboID`. IDs 2 and 21 are reserved for Hessian2 and Protobuf.
-ID 21 has no built-in body implementation; selecting it requires a plugin.
-Agree on custom IDs and wire formats with the peer.
+nonzero 5-bit `DubboID`. ID 2 is reserved for `hessian2`, the built-in
+serializer. ID 21 is reserved for a registration named `proto`; there is no
+built-in one, so using it takes a plugin. Agree on custom IDs and wire formats
+with the peer.
 
 Each encoder or decoder owns one complete message body, including protocol
 fields, arguments, reference tables and attachments. Do not concatenate
@@ -78,8 +80,8 @@ if err != nil {
 }
 ```
 
-In YAML, set `codec` on the provider's named protocol and `protocol_config.codec`
-on the consumer reference. Without a custom name, the built-in Dubbo framing is
+In YAML, set `codec` on the provider's protocol and `protocol_config.codec` on
+the consumer reference. Without a custom name, the built-in Dubbo framing is
 used. Instances are shared across sessions and must support concurrent calls;
 partial-frame state belongs in the caller's input buffer.
 
@@ -95,7 +97,8 @@ the shared instance; reconnection constructs a fresh generation from the
 original local configuration. Services sharing a compatible listener reuse its
 binding, which is released on listener shutdown.
 
-The legacy `impl.Serializer`, `SetSerializer`, `GetSerializerById`, `LoadSerializer`,
-`RegistryCodec` and `GetCodec` APIs retain their compatibility behavior.
+The legacy APIs keep working: `impl.Serializer`, `impl.SetSerializer`,
+`impl.GetSerializerById` and `impl.LoadSerializer` in `protocol/dubbo/impl`, and
+`remoting.RegistryCodec` and `remoting.GetCodec` in `remoting`.
 Custom Go serializers do not establish Java interoperability: peers must agree
 on the serialization ID, body format and parameter type mappings.
