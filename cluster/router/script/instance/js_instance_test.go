@@ -813,7 +813,7 @@ func TestRunScriptInPanic(t *testing.T) {
 
 // TestRunScriptTimeout guards against a runaway/looping routing script blocking
 // the routing goroutine indefinitely (denial of service).
-// See CODE_REVIEW_GUIDE.md §4.2.2 and apache/dubbo-go#3566.
+// See apache/dubbo-go#3566.
 func TestRunScriptTimeout(t *testing.T) {
 	j := newJsInstance()
 	pg, err := goja.Compile("", "while (true) {}", true)

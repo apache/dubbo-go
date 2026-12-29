@@ -28,6 +28,7 @@ license: Apache-2.0
 |------|------|
 | `dubbo.go` / `options.go` / `instance_options_init.go` / `loader.go` | 应用入口、配置项、配置加载 |
 | `client/` | 客户端调用（reference 配置与调用链路） |
+| `server/` | 服务端：服务注册与启动（`server.NewServer`、`Serve`） |
 | `cluster/` | 集群治理：路由(router)、负载均衡(loadbalance)、重试、容错 |
 | `common/` | 公共能力与**扩展注册表 `common/extension`**（SPI 核心） |
 | `config_center/` | 配置中心（nacos/zk/apollo…）适配 |
@@ -36,11 +37,16 @@ license: Apache-2.0
 | `logger/` | 日志抽象与实现 |
 | `metadata/` | 元数据中心 |
 | `metrics/` / `otel/` | 可观测性（Prometheus / OpenTelemetry） |
-| `protocol/` | 协议层（dubbo/triple/grpc…） |
+| `protocol/` | 协议层（triple/dubbo/grpc/jsonrpc/rest…） |
 | `proxy/` | 代理生成（invoker 包装） |
 | `registry/` | 注册中心（zookeeper/nacos/etcdv3/polaris…） |
 | `remoting/` | 底层通信：`remoting/getty/` 传输、`remoting/exchange_client.go` / `remoting/exchange_server.go` 交换层 |
 | `graceful_shutdown/` | 优雅下线 |
+| `qos/` | QoS 运维命令服务（与 Dubbo Java 兼容，含健康探针与 `metrics` 命令） |
+| `serialization/` | 可插拔序列化扩展，说明见 `serialization/README.md` |
+| `tls/` | TLS 配置与证书加载 |
+| `internal/` | 仅供框架内部使用的包（如 `tripleconfig`、`reflection`） |
+| `tests/` | 独立模块的端到端测试（如 `tests/codec-plugin`） |
 | `imports/` | **聚合所有扩展的 `init()` 注册**（让扩展在二进制里生效） |
 | `doc/imgs/` | 架构图 `arc.png` 与 use-case 图片 |
 | `tools/` | 独立 CLI 模块与工具链：`tools/dubbogo-cli/`、`tools/imports-formatter/`、`tools/protoc-gen-*`、`tools/dubbo-go-schema/`、`tools/benchmark/` |
