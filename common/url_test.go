@@ -1762,7 +1762,7 @@ func TestURLEqualConsistentParams(t *testing.T) {
 		}
 	}()
 	defer func() { close(stop); <-done }()
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		if a.URLEqual(b) {
 			t.Fatal("matched parameters from different updates")
 		}
@@ -1773,7 +1773,7 @@ func BenchmarkURLEqual(b *testing.B) {
 	for _, n := range []int{0, 8, 32, 256} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
 			a := &URL{Protocol: "dubbo", Path: "/demo.Service", Ip: "127.0.0.1", Port: "20000"}
-			for i := 0; i < n; i++ {
+			for i := range n {
 				a.SetParam("option"+strconv.Itoa(i), "value")
 			}
 			other := a.Clone()
