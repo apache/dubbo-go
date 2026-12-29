@@ -89,6 +89,32 @@ func TestProviderFilterOnResponseDoesNotDecrementRejectedRequest(t *testing.T) {
 	assert.Equal(t, int32(0), opt.Shutdown.ProviderActiveCount.Load())
 }
 
+type panicInvoker struct{ base.BaseInvoker }
+
+func (*panicInvoker) Invoke(context.Context, base.Invocation) result.Result {
+	panic("handler failed")
+}
+
+func TestProviderFilterDecrementsWhenInvokerPanics(t *testing.T) {
+	baseURL := common.NewURLWithOptions(common.WithParams(url.Values{}))
+	rpcInvocation := invocation.NewRPCInvocation("GetUser", []any{"OK"}, make(map[string]any))
+	opt := graceful_shutdown.NewOptions()
+	providerFilter := &providerGracefulShutdownFilter{shutdownConfig: opt.Shutdown}
+
+	// the panic still reaches the caller
+	assert.PanicsWithValue(t, "handler failed", func() {
+		providerFilter.Invoke(context.Background(), &panicInvoker{BaseInvoker: *base.NewBaseInvoker(baseURL)}, rpcInvocation)
+	})
+	assert.Equal(t, int32(0), opt.Shutdown.ProviderActiveCount.Load())
+
+	// a call that returns is counted until OnResponse, and once
+	invoker := base.NewBaseInvoker(baseURL)
+	res := providerFilter.Invoke(context.Background(), invoker, rpcInvocation)
+	assert.Equal(t, int32(1), opt.Shutdown.ProviderActiveCount.Load())
+	providerFilter.OnResponse(context.Background(), res, invoker, rpcInvocation)
+	assert.Equal(t, int32(0), opt.Shutdown.ProviderActiveCount.Load())
+}
+
 type TestRejectedExecutionHandler struct{}
 
 // RejectedExecution will do nothing, it only log the invocation.
