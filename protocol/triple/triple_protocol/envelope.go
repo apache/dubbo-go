@@ -442,42 +442,54 @@ func (r *envelopeReader) Read(env *envelope) *Error {
 		return errorf(CodeResourceExhausted, "message size %d is larger than configured max %d", size, r.readMaxBytes)
 	}
 	if size > 0 {
-		env.Data.Grow(size)
-		// At layer 7, we don't know exactly what's happening down in L4. Large
-		// length-prefixed messages may arrive in chunks, so we may need to read
-		// the request body past EOF. We also need to take care that we don't retry
-		// forever if the message is malformed.
-		remaining := int64(size)
-		for remaining > 0 {
-			bytesRead, err := io.CopyN(env.Data, r.reader, remaining)
-			if err != nil && !errors.Is(err, io.EOF) {
-				if tripleErr, ok := asError(err); ok {
-					// For example the end of the call's context.
-					return tripleErr
-				}
-				if maxBytesErr := asMaxBytesError(err, "read %d byte message", size); maxBytesErr != nil {
-					// We're reading from an http.MaxBytesHandler, and we've exceeded the read limit.
-					return maxBytesErr
-				}
-				if tripleErr := peerEndedError(r.ctx, err); tripleErr != nil {
-					return tripleErr
-				}
-				return errorf(CodeUnknown, "read enveloped message: %w", err)
-			}
-			if errors.Is(err, io.EOF) && bytesRead == 0 {
-				// We've gotten zero-length chunk of data. Message is likely malformed,
-				// don't wait for additional chunks.
-				return errorf(
-					CodeInvalidArgument,
-					"protocol error: promised %d bytes in enveloped message, got %d bytes",
-					size,
-					int64(size)-remaining,
-				)
-			}
-			remaining -= bytesRead
+		if err := r.readMessageBody(env.Data, size); err != nil {
+			return err
 		}
 	}
 	env.Flags = prefixes[0]
+	return nil
+}
+
+func (r *envelopeReader) readMessageBody(buf *bytes.Buffer, size int) *Error {
+	buf.Grow(size)
+	remaining := size
+	for remaining > 0 {
+		dst := buf.AvailableBuffer()[:remaining]
+		bytesRead, err := r.reader.Read(dst)
+		if bytesRead < 0 || bytesRead > len(dst) {
+			panic(errors.New("envelopeReader: invalid read count"))
+		}
+		if bytesRead > 0 {
+			_, _ = buf.Write(dst[:bytesRead])
+			remaining -= bytesRead
+		}
+		if remaining == 0 {
+			break
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if bytesRead == 0 {
+					return errorf(
+						CodeInvalidArgument,
+						"protocol error: promised %d bytes in enveloped message, got %d bytes",
+						size,
+						size-remaining,
+					)
+				}
+				continue
+			}
+			if tripleErr, ok := asError(err); ok {
+				return tripleErr
+			}
+			if maxBytesErr := asMaxBytesError(err, "read %d byte message", size); maxBytesErr != nil {
+				return maxBytesErr
+			}
+			if tripleErr := peerEndedError(r.ctx, err); tripleErr != nil {
+				return tripleErr
+			}
+			return errorf(CodeUnknown, "read enveloped message: %w", err)
+		}
+	}
 	return nil
 }
 
