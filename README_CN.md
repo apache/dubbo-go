@@ -16,6 +16,11 @@ Apache Dubbo-go 是 [Apache Dubbo](https://cn.dubbo.apache.org/) 的 Go 语言�
 
 详细变更见 [CHANGELOG.md](CHANGELOG.md)。
 
+- **3.3.3**（[更新日志](CHANGELOG.md#333)）：
+  - **一元调用**：16 KiB 以内吞吐为 3.3.2 的 1.7–3.2 倍，1 MiB 达到 13–14 倍。16 KiB 起持平或超过 Dubbo Java，最高 1.9 倍，内存至多为其五分之一。
+  - **流式**：4,000 并发流下完成的流数是 3.3.2 的 5–6 倍，与 gRPC-Go 相差 4% 以内；读端停滞时内存低于 gRPC-Go。
+  - **运维**：借助兼容 Java 的 QoS 服务、接口级服务定义与对齐的 RPC 指标，Dubbo Admin 与 Dubbo Java 服务一并管理 Go 服务。
+  - **升级**：响应压缩与 RPC 指标的默认行为有调整，升级前请先阅读更新日志。
 - **[3.3.2](https://github.com/apache/dubbo-go/releases/tag/v3.3.2)**：要求 Go 1.25，移除旧版 `config` 包。直接导入该包的应用需迁移到实例/选项 API 与 `global` 下的配置类型，见 [3.3.2 更新日志](CHANGELOG.md#332)与 [dubbo-go-samples](https://github.com/apache/dubbo-go-samples)。
 - **3.3.1**：配置热加载改用基于内容的缓存；新增实验性 HTTP/3、Apollo 集成与 Triple 的 OpenAPI 生成；修复高并发下服务发现的竞态。
 - **3.3.0**：引入脚本路由、多目标条件路由、Triple keepalive 与连接池、Nacos 多类别订阅。

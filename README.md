@@ -16,6 +16,11 @@ Write Go services that call Dubbo Java and gRPC services directly, carry long-ru
 
 See [CHANGELOG.md](CHANGELOG.md) for details.
 
+- **3.3.3** ([changelog](CHANGELOG.md#333)):
+  - **Unary**: 1.7–3.2× the throughput of 3.3.2 up to 16 KiB and 13–14× at 1 MiB. Dubbo-go now matches or beats Dubbo Java from 16 KiB up, by up to 1.9×, on at most a fifth of its memory.
+  - **Streaming**: 5–6× as many completed streams as 3.3.2 at 4,000 concurrent streams, within 4% of gRPC-Go, and less memory than gRPC-Go when readers stall.
+  - **Operations**: Dubbo Admin manages Go services next to Dubbo Java ones, through a Java-compatible QoS server, interface-level service definitions and aligned RPC metrics.
+  - **Upgrading**: response compression and RPC metrics change by default; read the changelog first.
 - **[3.3.2](https://github.com/apache/dubbo-go/releases/tag/v3.3.2)**: requires Go 1.25 and removes the legacy `config` package. Applications that imported it migrate to the instance/options APIs and the configuration types under `global`; see the [3.3.2 changelog](CHANGELOG.md#332) and [dubbo-go-samples](https://github.com/apache/dubbo-go-samples).
 - **3.3.1**: content-based caching for configuration hot reloading, experimental HTTP/3, Apollo, and OpenAPI generation for Triple; fixes races in service discovery under high concurrency.
 - **3.3.0**: script routing, multi-destination condition routing, Triple keepalive and connection pooling, and Nacos multi-category subscriptions.
