@@ -12,36 +12,36 @@ Write Go services that call Dubbo Java and gRPC services directly, carry long-ru
 
 [Getting started](#getting-started) · [Performance](#performance) · [Ecosystem](#ecosystem) · [User guide](https://dubbo.apache.org/en/overview/mannual/golang-sdk/)
 
+## Recent Updates
+
+See [CHANGELOG.md](CHANGELOG.md) for details.
+
+- **[3.3.2](https://github.com/apache/dubbo-go/releases/tag/v3.3.2)**: requires Go 1.25 and removes the legacy `config` package. Applications that imported it migrate to the instance/options APIs and the configuration types under `global`; see the [3.3.2 changelog](CHANGELOG.md#332) and [dubbo-go-samples](https://github.com/apache/dubbo-go-samples).
+- **3.3.1**: content-based caching for configuration hot reloading, experimental HTTP/3, Apollo, and OpenAPI generation for Triple; fixes races in service discovery under high concurrency.
+- **3.3.0**: script routing, multi-destination condition routing, Triple keepalive and connection pooling, and Nacos multi-category subscriptions.
+
 ## Why Dubbo-go
 
 - **Talks to Dubbo Java and gRPC.** Triple speaks the gRPC protocol over HTTP/2 and plain JSON over HTTP/1.1 and HTTP/2, and the Dubbo protocol with Hessian2 reaches existing Dubbo Java services. Go and Java services share registries, metadata and routing rules.
-- **Up to 1.9× Dubbo Java, on a fifth of the memory.** A 3.3.3 server matches or beats Dubbo Java from 16 KiB up and reaches 70–86% of it on smaller calls. See [Performance](#performance).
+- **Up to 1.9× Dubbo Java, on a fifth of the memory.** A Dubbo-go server matches or beats Dubbo Java from 16 KiB up and reaches 70–86% of it on smaller calls. See [Performance](#performance).
 - **Governance built in.** Routing, load balancing, cluster strategies, rate limiting and graceful shutdown ship with the framework, as do Prometheus and OTLP metrics and OpenTelemetry tracing.
 - **Built for long-running streams.** Server, client and bidirectional streams propagate cancellation, and the client batches small writes. An optional send timeout resets a stream whose reader stalls and frees its goroutine.
 
 ## Performance
 
-3.3.3 serves 1.7–3.2× the unary calls of 3.3.2 up to 16 KiB and 13–14× at 1 MiB, and completes 2.6–3× the streams at 2,000 concurrent streams.
+Dubbo-go matches or beats Dubbo Java from 16 KiB up on about a fifth of its memory, outruns gRPC-Go at 1 MiB, and keeps pace with gRPC-Go on thousands of concurrent streams while using less memory when readers stall.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/performance-unary-dark.png">
-  <img alt="Unary throughput and server memory of Dubbo-go 3.3.3, 3.3.2, Dubbo Java and gRPC-Go" src="./doc/imgs/performance-unary.png">
+  <img alt="Unary throughput and server memory of Dubbo-go, Dubbo Java and gRPC-Go" src="./doc/imgs/performance-unary.png">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/performance-streaming-dark.png">
-  <img alt="Streaming throughput and slow-reader cost of Dubbo-go 3.3.3, 3.3.2 and gRPC-Go" src="./doc/imgs/performance-streaming.png">
+  <img alt="Streaming throughput and slow-reader cost of Dubbo-go and gRPC-Go" src="./doc/imgs/performance-streaming.png">
 </picture>
 
-Measured with [tools/benchmark](./tools/benchmark/README.md) on GitHub-hosted runners, two runners per scenario, the server on 2 of 4 vCPUs and the client on the other 2. Unary runs interleave the versions on one machine. The 3.3.3 numbers come from the release code before tagging.
-
-- **Against 3.3.2**: at 1 MiB and 100 concurrent callers, 3.3.2 saturates its cores with a p99 above 3 seconds.
-- **Against Dubbo Java 3.2.0** (default JVM settings, same Dubbo-go client): 70–86% at 128 B and 1 KiB, where the client saturates first; 98–108% at 16 KiB; 161–191% at 1 MiB. Up to 16 KiB the Dubbo-go server peaks at 52–59 MiB of RSS against Java's 292–509 MiB.
-- **Against gRPC-Go** (its own client): gRPC-Go is 2.6–3× faster below 1 MiB and uses less memory, spending less CPU per call on both sides. At 1 MiB Dubbo-go is 1.2–1.3× faster.
-- **AI streaming**: each stream lasts about 2 seconds, so 2,000 concurrent streams cap out near 960 completions per second. 3.3.3 and gRPC-Go both reach it; 3.3.2 manages 321–367 with a p99 of 12–13 seconds. At 4,000 streams 3.3.3 completes 1,846–1,912 on its 2 vCPUs, gRPC-Go 1,917 with CPU to spare, and 3.3.2 296–353 with failures.
-- **Slow readers** (200 stalled streams next to 50 normal ones): the 3.3.3 server stays at 83–85 MiB against gRPC-Go's 142–147 MiB. Both hold about 270 goroutines without a send timeout; a 5-second timeout brings 3.3.3 to about 120.
-
-[TUNING.md](./tools/benchmark/TUNING.md) covers the Go runtime settings that push these numbers further.
+Measured with [tools/benchmark](./tools/benchmark/README.md) on GitHub-hosted runners. [TUNING.md](./tools/benchmark/TUNING.md) covers the Go runtime settings that push these numbers further.
 
 ## Getting started
 
@@ -138,6 +138,11 @@ The [helloworld sample](https://github.com/apache/dubbo-go-samples/tree/main/hel
 
 ## Features
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/arc-dark.png">
+  <img alt="Dubbo-go capabilities" src="./doc/imgs/arc.png">
+</picture>
+
 - **Protocols**: Triple (gRPC-compatible, over HTTP/2, with experimental HTTP/3), Dubbo, gRPC, JSON-RPC and REST.
 - **Service discovery**: Nacos, ZooKeeper, etcd and Polaris, with interface-level and application-level discovery.
 - **Load balancing**: random, round robin, least active, consistent hashing, interleaved weighted round robin, alias method, P2C and adaptive.
@@ -175,14 +180,6 @@ This repository stays focused on the RPC and governance runtime; the gateway, th
 | [dubbo-go-samples](https://github.com/apache/dubbo-go-samples) | Runnable examples for Triple, streaming, Go–Java interoperability, Dubbo Admin, observability and traffic governance. |
 
 Dubbo-go builds on [dubbo-go-hessian2](https://github.com/apache/dubbo-go-hessian2) (Hessian 2.0 serialization compatible with Dubbo Java), [dubbo-getty](https://github.com/apache/dubbo-getty) (the network library under the Dubbo protocol) and [gost](https://github.com/dubbogo/gost) (shared Go utilities).
-
-## Recent Updates
-
-See [CHANGELOG.md](CHANGELOG.md) for details.
-
-- **[3.3.2](https://github.com/apache/dubbo-go/releases/tag/v3.3.2)**: requires Go 1.25 and removes the legacy `config` package. Applications that imported it migrate to the instance/options APIs and the configuration types under `global`; see the [3.3.2 changelog](CHANGELOG.md#332) and [dubbo-go-samples](https://github.com/apache/dubbo-go-samples).
-- **3.3.1**: content-based caching for configuration hot reloading, experimental HTTP/3, Apollo, and OpenAPI generation for Triple; fixes races in service discovery under high concurrency.
-- **3.3.0**: script routing, multi-destination condition routing, Triple keepalive and connection pooling, and Nacos multi-category subscriptions.
 
 ## Documentation
 

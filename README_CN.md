@@ -12,36 +12,36 @@ Apache Dubbo-go 是 [Apache Dubbo](https://cn.dubbo.apache.org/) 的 Go 语言�
 
 [快速开始](#快速开始) · [性能](#性能) · [生态](#生态) · [用户文档](https://cn.dubbo.apache.org/zh-cn/overview/mannual/golang-sdk/)
 
+## 近期更新
+
+详细变更见 [CHANGELOG.md](CHANGELOG.md)。
+
+- **[3.3.2](https://github.com/apache/dubbo-go/releases/tag/v3.3.2)**：要求 Go 1.25，移除旧版 `config` 包。直接导入该包的应用需迁移到实例/选项 API 与 `global` 下的配置类型，见 [3.3.2 更新日志](CHANGELOG.md#332)与 [dubbo-go-samples](https://github.com/apache/dubbo-go-samples)。
+- **3.3.1**：配置热加载改用基于内容的缓存；新增实验性 HTTP/3、Apollo 集成与 Triple 的 OpenAPI 生成；修复高并发下服务发现的竞态。
+- **3.3.0**：引入脚本路由、多目标条件路由、Triple keepalive 与连接池、Nacos 多类别订阅。
+
 ## 为什么选择 Dubbo-go
 
 - **与 Dubbo Java、gRPC 互通。** Triple 在 HTTP/2 上承载 gRPC 协议，也在 HTTP/1.1 与 HTTP/2 上承载普通 JSON 请求；Dubbo 协议配合 Hessian2 直连存量 Dubbo Java 服务。Go 与 Java 服务共用注册中心、元数据与路由规则。
-- **最高达 Dubbo Java 的 1.9 倍，内存约五分之一。** 3.3.3 服务端在 16 KiB 及以上追平或超过 Dubbo Java，更小的调用达到它的 70%–86%，详见[性能](#性能)。
+- **最高达 Dubbo Java 的 1.9 倍，内存约五分之一。** Dubbo-go 服务端在 16 KiB 及以上追平或超过 Dubbo Java，更小的调用达到它的 70%–86%，详见[性能](#性能)。
 - **治理能力内置。** 路由、负载均衡、集群策略、限流与优雅停机随框架提供，Prometheus 与 OTLP 指标、OpenTelemetry 链路追踪同样内置。
 - **为长时流式调用而生。** 服务端流、客户端流与双向流都会传播取消，客户端会合并小块写入。可选的发送超时会重置读端停滞的流并回收其 goroutine。
 
 ## 性能
 
-3.3.3 的一元吞吐在 16 KiB 及以下是 3.3.2 的 1.7–3.2 倍，1 MiB 下是 13–14 倍；2,000 条并发流下完成的流数是 3.3.2 的 2.6–3 倍。
+Dubbo-go 在 16 KiB 及以上追平或超过 Dubbo Java，内存约为它的五分之一；1 MiB 下快于 gRPC-Go；数千条并发流下与 gRPC-Go 并驾齐驱，读端停滞时内存更低。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/performance-unary-dark.png">
-  <img alt="Dubbo-go 3.3.3、3.3.2、Dubbo Java 与 gRPC-Go 的一元吞吐与服务端内存" src="./doc/imgs/performance-unary.png">
+  <img alt="Dubbo-go、Dubbo Java 与 gRPC-Go 的一元吞吐与服务端内存" src="./doc/imgs/performance-unary.png">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/performance-streaming-dark.png">
-  <img alt="Dubbo-go 3.3.3、3.3.2 与 gRPC-Go 的流式吞吐与慢读端开销" src="./doc/imgs/performance-streaming.png">
+  <img alt="Dubbo-go 与 gRPC-Go 的流式吞吐与慢读端开销" src="./doc/imgs/performance-streaming.png">
 </picture>
 
-数据由 [tools/benchmark](./tools/benchmark/README_CN.md) 在 GitHub 托管的 runner 上测得，每个场景各用两台 runner，服务端绑定 4 个 vCPU 中的 2 个，客户端绑定另外 2 个。一元场景中各版本在同一台机器上交替运行。3.3.3 的数据取自发版前的发布代码。
-
-- **对比 3.3.2**：1 MiB、100 并发下，3.3.2 已跑满 CPU，p99 超过 3 秒。
-- **对比 Dubbo Java 3.2.0**（默认 JVM 参数，使用同一个 Dubbo-go 客户端）：128 B 与 1 KiB 为 70%–86%，此时客户端先跑满；16 KiB 为 98%–108%；1 MiB 为 161%–191%。16 KiB 及以下，Dubbo-go 服务端 RSS 峰值为 52–59 MiB，Java 为 292–509 MiB。
-- **对比 gRPC-Go**（使用自己的客户端）：gRPC-Go 在 1 MiB 以下快 2.6–3 倍，内存也更少，客户端与服务端每次调用的 CPU 开销都更低。1 MiB 下 Dubbo-go 快 1.2–1.3 倍。
-- **AI 流式**：每条流持续约 2 秒，因此 2,000 条并发流每秒最多完成约 960 条。3.3.3 与 gRPC-Go 都达到这个上限；3.3.2 每秒完成 321–367 条，p99 为 12–13 秒。4,000 条并发流下，3.3.3 用满 2 个 vCPU 完成 1,846–1,912 条，gRPC-Go 完成 1,917 条且 CPU 仍有余量，3.3.2 完成 296–353 条并出现失败。
-- **慢读端**（50 条正常流之外叠加 200 条停止读取的流）：3.3.3 服务端内存保持在 83–85 MiB，gRPC-Go 为 142–147 MiB。关闭发送超时时两者都持有约 270 个 goroutine；设置 5 秒发送超时后，3.3.3 降到约 120 个。
-
-[TUNING_CN.md](./tools/benchmark/TUNING_CN.md) 介绍了能进一步提升这些数字的 Go 运行时参数。
+数据由 [tools/benchmark](./tools/benchmark/README_CN.md) 在 GitHub 托管的 runner 上测得。[TUNING_CN.md](./tools/benchmark/TUNING_CN.md) 介绍了能进一步提升这些数字的 Go 运行时参数。
 
 ## 快速开始
 
@@ -138,6 +138,11 @@ func main() {
 
 ## 功能
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/arc-dark.png">
+  <img alt="Dubbo-go 能力全景" src="./doc/imgs/arc.png">
+</picture>
+
 - **协议**：Triple（兼容 gRPC，基于 HTTP/2，HTTP/3 为实验特性）、Dubbo、gRPC、JSON-RPC、REST。
 - **服务发现**：Nacos、ZooKeeper、etcd、Polaris，支持接口级与应用级服务发现。
 - **负载均衡**：随机、轮询、最少活跃、一致性哈希、交错加权轮询、别名采样、P2C、自适应。
@@ -175,14 +180,6 @@ func main() {
 | [dubbo-go-samples](https://github.com/apache/dubbo-go-samples) | 可运行的示例，覆盖 Triple、流式调用、Go 与 Java 互通、Dubbo Admin、可观测与流量治理。 |
 
 Dubbo-go 构建在 [dubbo-go-hessian2](https://github.com/apache/dubbo-go-hessian2)（与 Dubbo Java 兼容的 Hessian 2.0 序列化）、[dubbo-getty](https://github.com/apache/dubbo-getty)（Dubbo 协议使用的网络库）与 [gost](https://github.com/dubbogo/gost)（公共 Go 工具库）之上。
-
-## 近期更新
-
-详细变更见 [CHANGELOG.md](CHANGELOG.md)。
-
-- **[3.3.2](https://github.com/apache/dubbo-go/releases/tag/v3.3.2)**：要求 Go 1.25，移除旧版 `config` 包。直接导入该包的应用需迁移到实例/选项 API 与 `global` 下的配置类型，见 [3.3.2 更新日志](CHANGELOG.md#332)与 [dubbo-go-samples](https://github.com/apache/dubbo-go-samples)。
-- **3.3.1**：配置热加载改用基于内容的缓存；新增实验性 HTTP/3、Apollo 集成与 Triple 的 OpenAPI 生成；修复高并发下服务发现的竞态。
-- **3.3.0**：引入脚本路由、多目标条件路由、Triple keepalive 与连接池、Nacos 多类别订阅。
 
 ## 文档
 
