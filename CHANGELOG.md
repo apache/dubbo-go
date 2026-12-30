@@ -168,8 +168,6 @@ Special thanks to all contributors to Apache Dubbo-go 3.3.3:
 @yumestk
 @ywxzm03
 
-Thanks also to Chendi Li.
-
 **Full Changelog:** https://github.com/apache/dubbo-go/compare/v3.3.2...v3.3.3
 
 ## 3.3.2
