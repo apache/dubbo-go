@@ -163,9 +163,7 @@ func (di *DubboInvoker) Invoke(ctx context.Context, ivc base.Invocation) result.
 func (di *DubboInvoker) getTimeout(ivc *invocation.RPCInvocation) time.Duration {
 	timeout := di.timeout                                                //default timeout
 	if attachTimeout, ok := ivc.GetAttachment(constant.TimeoutKey); ok { //check invocation timeout
-		if d, err := time.ParseDuration(attachTimeout); err == nil {
-			timeout = d
-		} else if d, err := time.ParseDuration(attachTimeout + "ms"); err == nil {
+		if d, ok := parseTimeout(attachTimeout); ok {
 			timeout = d
 		}
 	} else { // check method timeout
@@ -174,13 +172,25 @@ func (di *DubboInvoker) getTimeout(ivc *invocation.RPCInvocation) time.Duration 
 			methodName = ivc.Arguments()[0].(string)
 		}
 		mTimeout := di.GetURL().GetParam(strings.Join([]string{constant.MethodKeys, methodName, constant.TimeoutKey}, "."), "")
-		if len(mTimeout) != 0 {
-			timeout, _ = time.ParseDuration(mTimeout)
+		if d, ok := parseTimeout(mTimeout); ok {
+			timeout = d
 		}
 	}
 	// set timeout into invocation
 	ivc.SetAttachment(constant.TimeoutKey, strconv.Itoa(int(timeout.Milliseconds())))
 	return timeout
+}
+
+// parseTimeout parses a duration like "3s", or a positive number of
+// milliseconds like "3000", the same way as parseTimeout in triple_protocol.
+func parseTimeout(s string) (time.Duration, bool) {
+	if d, err := time.ParseDuration(s); err == nil {
+		return d, true
+	}
+	if d, err := time.ParseDuration(s + "ms"); err == nil && d > 0 {
+		return d, true
+	}
+	return 0, false
 }
 
 func (di *DubboInvoker) IsAvailable() bool {
