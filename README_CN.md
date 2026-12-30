@@ -6,7 +6,11 @@
 
 [English](README.md) | 中文
 
-Apache Dubbo-go 是 [Apache Dubbo](https://cn.dubbo.apache.org/) 的 Go 语言实现，一个 RPC 与微服务框架。它与 Dubbo Java 及其他语言的 Dubbo 实现互通，提供服务发现、负载均衡、路由与流量控制。
+Apache Dubbo-go 是 [Apache Dubbo](https://cn.dubbo.apache.org/) 的 Go 语言实现，一个面向生产服务的 RPC 与流量治理框架，以兼容 gRPC 的 Triple 协议为核心。
+
+用 Dubbo-go 编写的 Go 服务可以直接调用 Dubbo Java 与 gRPC 服务，承载大模型与 Agent 场景的长时 token 流，并与 Dubbo 体系共用服务发现、路由、负载均衡与可观测能力。[Pixiu](https://github.com/apache/dubbo-go-pixiu) 作为 API 与 AI 网关把这些服务暴露出去，[Dubbo Admin](https://github.com/apache/dubbo-admin) 在同一个控制台里把它们与 Java 服务一起管理。
+
+[快速开始](#快速开始) · [性能](#性能) · [生态](#生态) · [用户文档](https://cn.dubbo.apache.org/zh-cn/overview/mannual/golang-sdk/)
 
 ## 近期更新
 
@@ -15,6 +19,29 @@ Apache Dubbo-go 是 [Apache Dubbo](https://cn.dubbo.apache.org/) 的 Go 语言�
 - **[3.3.2](https://github.com/apache/dubbo-go/releases/tag/v3.3.2)**：要求 Go 1.25，移除旧版 `config` 包。直接导入该包的应用需迁移到实例/选项 API 与 `global` 下的配置类型，见 [3.3.2 更新日志](CHANGELOG.md#332)与 [dubbo-go-samples](https://github.com/apache/dubbo-go-samples)。
 - **3.3.1**：配置热加载改用基于内容的缓存；新增实验性 HTTP/3、Apollo 集成与 Triple 的 OpenAPI 生成；修复高并发下服务发现的竞态。
 - **3.3.0**：引入脚本路由、多目标条件路由、Triple keepalive 与连接池、Nacos 多类别订阅。
+
+## 为什么选择 Dubbo-go
+
+- **与 Dubbo Java、gRPC 互通。** Triple 在 HTTP/2 上承载 gRPC 协议，也在 HTTP/1.1 与 HTTP/2 上承载普通 JSON 请求；Dubbo 协议配合 Hessian2 直连存量 Dubbo Java 服务。Go 与 Java 服务共用注册中心、元数据与路由规则。
+- **最高达 Dubbo Java 的 1.9 倍，内存约五分之一。** Dubbo-go 服务端在 16 KiB 及以上追平或超过 Dubbo Java，更小的调用达到它的 70%–86%，详见[性能](#性能)。
+- **治理能力内置。** 路由、负载均衡、集群策略、限流与优雅停机随框架提供，Prometheus 与 OTLP 指标、OpenTelemetry 链路追踪同样内置。
+- **为长时流式调用而生。** 服务端流、客户端流与双向流都会传播取消，客户端会合并小块写入。可选的发送超时会重置读端停滞的流并回收其 goroutine。
+
+## 性能
+
+Dubbo-go 在 16 KiB 及以上追平或超过 Dubbo Java，内存约为它的五分之一；1 MiB 下快于 gRPC-Go；数千条并发流下与 gRPC-Go 并驾齐驱，读端停滞时内存更低。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/performance-unary-dark.png">
+  <img alt="Dubbo-go、Dubbo Java 与 gRPC-Go 的一元吞吐与服务端内存" src="./doc/imgs/performance-unary.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/performance-streaming-dark.png">
+  <img alt="Dubbo-go 与 gRPC-Go 的流式吞吐与慢读端开销" src="./doc/imgs/performance-streaming.png">
+</picture>
+
+数据由 [tools/benchmark](./tools/benchmark/README_CN.md) 在 GitHub 托管的 runner 上测得。[TUNING_CN.md](./tools/benchmark/TUNING_CN.md) 介绍了能进一步提升这些数字的 Go 运行时参数。
 
 ## 快速开始
 
@@ -111,7 +138,10 @@ func main() {
 
 ## 功能
 
-![dubbo-go-architecture](./doc/imgs/arc.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/arc-dark.png">
+  <img alt="Dubbo-go 能力全景" src="./doc/imgs/arc.png">
+</picture>
 
 - **协议**：Triple（兼容 gRPC，基于 HTTP/2，HTTP/3 为实验特性）、Dubbo、gRPC、JSON-RPC、REST。
 - **服务发现**：Nacos、ZooKeeper、etcd、Polaris，支持接口级与应用级服务发现。
@@ -135,10 +165,21 @@ func main() {
 
 ## 生态
 
-- [dubbo-go-samples](https://github.com/apache/dubbo-go-samples)：可运行的示例。
-- [dubbo-go-pixiu](https://github.com/apache/dubbo-go-pixiu)：Dubbo 与 gRPC 流量的网关与代理。
-- [dubbo-go-extensions](https://github.com/apache/dubbo-go-extensions)：在本仓库之外维护的扩展。
-- [dubbo-admin](https://github.com/apache/dubbo-admin)：Dubbo 控制台。
+本仓库专注 RPC 与治理运行时，网关、控制台与可选扩展由配套仓库承担。Pixiu 基于 Dubbo-go 构建，Dubbo Admin 通过 Dubbo-go 调用服务。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/ecosystem-dark.png">
+  <img alt="Dubbo-go 与配套项目" src="./doc/imgs/ecosystem.png">
+</picture>
+
+| 仓库 | 定位 |
+| --- | --- |
+| [dubbo-go-pixiu](https://github.com/apache/dubbo-go-pixiu) | API 与 AI 网关。把 HTTP 请求转为 Dubbo 或 Triple 调用，对外提供 MCP 工具，代理大模型流量，也可作为 Kubernetes Ingress Controller 运行。示例见 [dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples)。 |
+| [dubbo-admin](https://github.com/apache/dubbo-admin) | 在一个控制台里管理 Go 与 Java 服务：从 Nacos 或 ZooKeeper 读取实例与元数据，下发条件路由和标签路由规则，通过泛化调用或服务端反射在线调试，并经 QoS `/metrics` 命令采集指标。 |
+| [dubbo-go-extensions](https://github.com/apache/dubbo-go-extensions) | 核心模块之外维护的可选扩展，例如 Hystrix 熔断 filter，按各扩展 README 的说明导入并注册即可启用。 |
+| [dubbo-go-samples](https://github.com/apache/dubbo-go-samples) | 可运行的示例，覆盖 Triple、流式调用、Go 与 Java 互通、Dubbo Admin、可观测与流量治理。 |
+
+Dubbo-go 构建在 [dubbo-go-hessian2](https://github.com/apache/dubbo-go-hessian2)（与 Dubbo Java 兼容的 Hessian 2.0 序列化）、[dubbo-getty](https://github.com/apache/dubbo-getty)（Dubbo 协议使用的网络库）与 [gost](https://github.com/dubbogo/gost)（公共 Go 工具库）之上。
 
 ## 文档
 

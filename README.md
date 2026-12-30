@@ -6,7 +6,11 @@
 
 English | [中文](README_CN.md)
 
-Apache Dubbo-go is the Go implementation of [Apache Dubbo](https://dubbo.apache.org/), an RPC and microservice framework. It interoperates with Dubbo Java and the other Dubbo implementations, and provides service discovery, load balancing, routing and traffic control.
+Apache Dubbo-go is the Go implementation of [Apache Dubbo](https://dubbo.apache.org/): an RPC and traffic-governance framework for production services, built around the gRPC-compatible Triple protocol.
+
+Write Go services that call Dubbo Java and gRPC services directly, carry long-running token streams for LLM and agent workloads, and share discovery, routing, load balancing and observability with the rest of the Dubbo stack. [Pixiu](https://github.com/apache/dubbo-go-pixiu) puts them behind an API and AI gateway, and [Dubbo Admin](https://github.com/apache/dubbo-admin) manages them next to Java services in one console.
+
+[Getting started](#getting-started) · [Performance](#performance) · [Ecosystem](#ecosystem) · [User guide](https://dubbo.apache.org/en/overview/mannual/golang-sdk/)
 
 ## Recent Updates
 
@@ -15,6 +19,29 @@ See [CHANGELOG.md](CHANGELOG.md) for details.
 - **[3.3.2](https://github.com/apache/dubbo-go/releases/tag/v3.3.2)**: requires Go 1.25 and removes the legacy `config` package. Applications that imported it migrate to the instance/options APIs and the configuration types under `global`; see the [3.3.2 changelog](CHANGELOG.md#332) and [dubbo-go-samples](https://github.com/apache/dubbo-go-samples).
 - **3.3.1**: content-based caching for configuration hot reloading, experimental HTTP/3, Apollo, and OpenAPI generation for Triple; fixes races in service discovery under high concurrency.
 - **3.3.0**: script routing, multi-destination condition routing, Triple keepalive and connection pooling, and Nacos multi-category subscriptions.
+
+## Why Dubbo-go
+
+- **Talks to Dubbo Java and gRPC.** Triple speaks the gRPC protocol over HTTP/2 and plain JSON over HTTP/1.1 and HTTP/2, and the Dubbo protocol with Hessian2 reaches existing Dubbo Java services. Go and Java services share registries, metadata and routing rules.
+- **Up to 1.9× Dubbo Java, on a fifth of the memory.** A Dubbo-go server matches or beats Dubbo Java from 16 KiB up and reaches 70–86% of it on smaller calls. See [Performance](#performance).
+- **Governance built in.** Routing, load balancing, cluster strategies, rate limiting and graceful shutdown ship with the framework, as do Prometheus and OTLP metrics and OpenTelemetry tracing.
+- **Built for long-running streams.** Server, client and bidirectional streams propagate cancellation, and the client batches small writes. An optional send timeout resets a stream whose reader stalls and frees its goroutine.
+
+## Performance
+
+Dubbo-go matches or beats Dubbo Java from 16 KiB up on about a fifth of its memory, outruns gRPC-Go at 1 MiB, and keeps pace with gRPC-Go on thousands of concurrent streams while using less memory when readers stall.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/performance-unary-dark.png">
+  <img alt="Unary throughput and server memory of Dubbo-go, Dubbo Java and gRPC-Go" src="./doc/imgs/performance-unary.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/performance-streaming-dark.png">
+  <img alt="Streaming throughput and slow-reader cost of Dubbo-go and gRPC-Go" src="./doc/imgs/performance-streaming.png">
+</picture>
+
+Measured with [tools/benchmark](./tools/benchmark/README.md) on GitHub-hosted runners. [TUNING.md](./tools/benchmark/TUNING.md) covers the Go runtime settings that push these numbers further.
 
 ## Getting started
 
@@ -111,7 +138,10 @@ The [helloworld sample](https://github.com/apache/dubbo-go-samples/tree/main/hel
 
 ## Features
 
-![dubbo-go-architecture](./doc/imgs/arc.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/arc-dark.png">
+  <img alt="Dubbo-go capabilities" src="./doc/imgs/arc.png">
+</picture>
 
 - **Protocols**: Triple (gRPC-compatible, over HTTP/2, with experimental HTTP/3), Dubbo, gRPC, JSON-RPC and REST.
 - **Service discovery**: Nacos, ZooKeeper, etcd and Polaris, with interface-level and application-level discovery.
@@ -135,10 +165,21 @@ The [helloworld sample](https://github.com/apache/dubbo-go-samples/tree/main/hel
 
 ## Ecosystem
 
-- [dubbo-go-samples](https://github.com/apache/dubbo-go-samples): runnable examples.
-- [dubbo-go-pixiu](https://github.com/apache/dubbo-go-pixiu): a gateway and proxy for Dubbo and gRPC traffic.
-- [dubbo-go-extensions](https://github.com/apache/dubbo-go-extensions): extensions maintained outside this repository.
-- [dubbo-admin](https://github.com/apache/dubbo-admin): the Dubbo console.
+This repository stays focused on the RPC and governance runtime; the gateway, the console and optional extensions live alongside it. Pixiu is built on Dubbo-go, and Dubbo Admin uses Dubbo-go to call services.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./doc/imgs/ecosystem-dark.png">
+  <img alt="Dubbo-go and its companion projects" src="./doc/imgs/ecosystem.png">
+</picture>
+
+| Repository | Role |
+| --- | --- |
+| [dubbo-go-pixiu](https://github.com/apache/dubbo-go-pixiu) | API and AI gateway. It turns HTTP requests into Dubbo or Triple calls, serves MCP tools, proxies LLM traffic and runs as a Kubernetes Ingress controller. Examples live in [dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples). |
+| [dubbo-admin](https://github.com/apache/dubbo-admin) | One console for Go and Java services: instances and metadata from Nacos or ZooKeeper, condition and tag routing rules, debug calls through generic invocation or server reflection, and metrics from the QoS `/metrics` command. |
+| [dubbo-go-extensions](https://github.com/apache/dubbo-go-extensions) | Optional extensions kept out of the core module, such as the Hystrix circuit-breaker filter. Import one and register it as its README describes. |
+| [dubbo-go-samples](https://github.com/apache/dubbo-go-samples) | Runnable examples for Triple, streaming, Go–Java interoperability, Dubbo Admin, observability and traffic governance. |
+
+Dubbo-go builds on [dubbo-go-hessian2](https://github.com/apache/dubbo-go-hessian2) (Hessian 2.0 serialization compatible with Dubbo Java), [dubbo-getty](https://github.com/apache/dubbo-getty) (the network library under the Dubbo protocol) and [gost](https://github.com/dubbogo/gost) (shared Go utilities).
 
 ## Documentation
 
