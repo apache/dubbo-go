@@ -155,6 +155,143 @@ func TestURLWithoutSchema(t *testing.T) {
 		"ZX&pid=1447&revision=0.0.1&side=provider&timeout=3000&timestamp=1556509797245", u.String())
 }
 
+func TestNewURLQueryRoundTrip(t *testing.T) {
+	for _, tag := range []string{"plain", "A B", "C++", "A&B", "50%", "%2B", "a;b=c#d", "你好"} {
+		t.Run(tag, func(t *testing.T) {
+			original, err := NewURL("dubbo://127.0.0.1:20000/demo.Service")
+			require.NoError(t, err)
+			original.SetParam("tag", tag)
+			original.SetParam("empty", "")
+			raw := original.String()
+			withoutSchema := raw[len("dubbo://"):]
+			for _, input := range []string{raw, url.QueryEscape(raw), withoutSchema, url.QueryEscape(withoutSchema)} {
+				parsed, err := NewURL(input, WithProtocol("dubbo"))
+				if assert.NoError(t, err, "%s", input) {
+					assert.Equal(t, original.GetParams(), parsed.GetParams(), "%s", input)
+					assert.Equal(t, raw, parsed.String(), "%s", input)
+				}
+			}
+		})
+	}
+}
+
+func TestNewURLPreservesEncodedComponents(t *testing.T) {
+	params := url.Values{"a&b": {"C++", "50%"}, "nested": {"dubbo://127.0.0.1:20001/demo.Service?x=y"}}
+	raw := "zookeeper://user%2Bname:pass%25word@127.0.0.1:2181,127.0.0.2:2182/demo%2BService?" + params.Encode()
+	for _, input := range []string{raw, url.QueryEscape(raw)} {
+		parsed, err := NewURL(input)
+		if assert.NoError(t, err, "%s", input) {
+			assert.Equal(t, "zookeeper", parsed.Protocol)
+			assert.Equal(t, "user+name", parsed.Username)
+			assert.Equal(t, "pass%word", parsed.Password)
+			assert.Equal(t, "127.0.0.1:2181,127.0.0.2:2182", parsed.Location)
+			assert.Equal(t, "127.0.0.1", parsed.Ip)
+			assert.Equal(t, "2181", parsed.Port)
+			assert.Equal(t, "/demo+Service", parsed.Path)
+			assert.Equal(t, params, parsed.GetParams())
+		}
+	}
+}
+
+func TestNewURLAddressForms(t *testing.T) {
+	for _, tc := range []struct {
+		input, location, ip, port, path string
+	}{
+		{"localhost", "localhost", "", "", ""},
+		{"127.0.0.1:20000", "127.0.0.1:20000", "127.0.0.1", "20000", ""},
+		{"[::1]:20000", "[::1]:20000", "::1", "20000", ""},
+		{"127.0.0.1:20000/demo%20Service%2B", "127.0.0.1:20000", "127.0.0.1", "20000", "/demo Service+"},
+	} {
+		for _, input := range []string{tc.input, url.QueryEscape(tc.input), url.PathEscape(tc.input)} {
+			parsed, err := NewURL(input, WithProtocol("dubbo"))
+			require.NoError(t, err, "%s", input)
+			assert.Equal(t, "dubbo", parsed.Protocol)
+			assert.Equal(t, tc.location, parsed.Location)
+			assert.Equal(t, tc.ip, parsed.Ip)
+			assert.Equal(t, tc.port, parsed.Port)
+			assert.Equal(t, tc.path, parsed.Path)
+		}
+	}
+}
+
+func TestNewURLPartiallyEscapedAuthority(t *testing.T) {
+	params := url.Values{"literal&key": {"C++", "50%"}, "a+b": {"%2B"}, "empty": {""}}
+	for _, tc := range []struct {
+		address, protocol, location, ip, port, username string
+	}{
+		{"127.0.0.1%3A20000", "dubbo", "127.0.0.1:20000", "127.0.0.1", "20000", ""},
+		{"dubbo://127.0.0.1%3A20000", "dubbo", "127.0.0.1:20000", "127.0.0.1", "20000", ""},
+		{"dubbo://" + url.PathEscape("[::1]:20000"), "dubbo", "[::1]:20000", "::1", "20000", ""},
+		{"%5b::1%5d:20000", "dubbo", "[::1]:20000", "::1", "20000", ""},
+		{"dubbo://sample%40127.0.0.1:20000", "dubbo", "127.0.0.1:20000", "127.0.0.1", "20000", "sample"},
+		{"sample%40127.0.0.1:20000", "dubbo", "127.0.0.1:20000", "127.0.0.1", "20000", "sample"},
+		{"zookeeper://127.0.0.1:2181%2C127.0.0.2:2182", "zookeeper", "127.0.0.1:2181,127.0.0.2:2182", "127.0.0.1", "2181", ""},
+		{"127.0.0.1:2181%2c127.0.0.2:2182", "zookeeper", "127.0.0.1:2181,127.0.0.2:2182", "127.0.0.1", "2181", ""},
+	} {
+		input := tc.address + "/demo.Service"
+		parsed, err := NewURL(input, WithProtocol(tc.protocol))
+		require.NoError(t, err, "%s", input)
+		assert.Equal(t, tc.protocol, parsed.Protocol)
+		assert.Equal(t, tc.location, parsed.Location)
+		assert.Equal(t, tc.ip, parsed.Ip)
+		assert.Equal(t, tc.port, parsed.Port)
+		assert.Equal(t, tc.username, parsed.Username)
+		assert.Equal(t, "/demo.Service", parsed.Path)
+
+		parsed, err = NewURL(input+"%252F", WithProtocol(tc.protocol))
+		if assert.NoError(t, err, "%s", input) {
+			assert.Equal(t, "/demo.Service%2F", parsed.Path)
+		}
+
+		parsed, err = NewURL(input+"?"+params.Encode(), WithProtocol(tc.protocol))
+		if assert.NoError(t, err, "%s", input) {
+			assert.Equal(t, tc.location, parsed.Location)
+			assert.Equal(t, tc.username, parsed.Username)
+			assert.Equal(t, "/demo.Service", parsed.Path)
+			assert.Equal(t, params, parsed.GetParams())
+		}
+	}
+}
+
+func TestNewURLMixedSchemeDelimiters(t *testing.T) {
+	params := url.Values{"literal&key": {"C++", "50%"}, "empty": {""}}
+	for _, colon := range []string{":", "%3a"} {
+		for _, firstSlash := range []string{"/", "%2F"} {
+			for _, secondSlash := range []string{"/", "%2f"} {
+				input := "dubbo" + colon + firstSlash + secondSlash + "127.0.0.1:20000/demo.Service"
+				for _, opts := range [][]Option{nil, {WithProtocol("dubbo")}} {
+					parsed, err := NewURL(input, opts...)
+					require.NoError(t, err, "%s", input)
+					assert.Equal(t, "dubbo", parsed.Protocol, "%s", input)
+					assert.Equal(t, "127.0.0.1:20000", parsed.Location, "%s", input)
+					assert.Equal(t, "127.0.0.1", parsed.Ip, "%s", input)
+					assert.Equal(t, "20000", parsed.Port, "%s", input)
+					assert.Equal(t, "/demo.Service", parsed.Path, "%s", input)
+
+					parsed, err = NewURL(input+"%252F?"+params.Encode(), opts...)
+					if assert.NoError(t, err, "%s", input) {
+						assert.Equal(t, "127.0.0.1:20000", parsed.Location, "%s", input)
+						assert.Equal(t, "/demo.Service%2F", parsed.Path, "%s", input)
+						assert.Equal(t, params, parsed.GetParams(), "%s", input)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestNewURLRejectsMalformedQueryEscapes(t *testing.T) {
+	for _, prefix := range []string{
+		"dubbo://127.0.0.1:20000/demo.Service?",
+		"127.0.0.1%3A20000/demo.Service?",
+	} {
+		for _, query := range []string{"tag=%", "tag=%2", "tag=%GG", "%=value"} {
+			_, err := NewURL(prefix+query, WithProtocol("dubbo"))
+			assert.Error(t, err)
+		}
+	}
+}
+
 func TestURLEqual(t *testing.T) {
 	u1, err := NewURL("dubbo://127.0.0.1:20000/com.ikurento.user.UserProvider?interface=com.ikurento.user.UserProvider&group=&version=2.6.0")
 	require.NoError(t, err)
