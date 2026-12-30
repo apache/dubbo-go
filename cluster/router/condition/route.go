@@ -374,7 +374,7 @@ func (s *destSets) randDest() *destination {
 	sum := rand.Intn(s.weightSum) //NOSONAR
 	for _, d := range s.destinations {
 		sum -= d.weight
-		if sum <= 0 {
+		if sum < 0 {
 			return d
 		}
 	}
