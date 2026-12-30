@@ -1,3 +1,175 @@
+## 3.3.3
+
+Triple unary throughput is 1.7–3.2× that of 3.3.2 up to 16 KiB and 13–14× at 1 MiB, and at 2,000 concurrent streams Triple completes 2.6–3× as many streams as 3.3.2, matching gRPC-Go. Dubbo Admin can now manage Go services next to Dubbo Java ones, through a Java-compatible QoS server, interface-level `ServiceDefinition` publishing and RPC metrics aligned with Dubbo Java.
+
+### Breaking changes
+
+- Triple providers now compress a response only when its request was compressed, matching gRPC-Go, gRPC Java and Dubbo Java, and skip responses under 512 bytes; set `server-compress-on-accept: true` to compress whenever the caller sends `Accept-Encoding`, and tune the threshold with `server-compress-min-bytes`. ([#3782](https://github.com/apache/dubbo-go/pull/3782), [#3991](https://github.com/apache/dubbo-go/pull/3991))
+- Triple consumers now coalesce small streaming writes in a 32 KiB buffer and send unary calls through a new fast path, both on by default; set `write-buffering: false` or `unary-fast-path: false` to turn them off. ([#3746](https://github.com/apache/dubbo-go/pull/3746), [#3749](https://github.com/apache/dubbo-go/pull/3749), [#3754](https://github.com/apache/dubbo-go/pull/3754), [#3896](https://github.com/apache/dubbo-go/pull/3896), [#3706](https://github.com/apache/dubbo-go/pull/3706))
+- Triple servers now default the HTTP/2 stream and connection receive windows to 4 MiB, and Triple clients default `max-frame-size` to 64 KiB. ([#4001](https://github.com/apache/dubbo-go/pull/4001))
+- All RPC metrics now carry a `protocol` label, and failures once counted in `*_requests_unknown_failed_total` move to the `timeout`, `limit`, `service_unavailable`, `business`, `codec` and `network` counters; update PromQL queries that match the full label set. ([#3837](https://github.com/apache/dubbo-go/pull/3837), [#3867](https://github.com/apache/dubbo-go/pull/3867))
+- Consumer metrics now report the local application in `application_name` and `application_version` instead of the provider's. ([#3770](https://github.com/apache/dubbo-go/pull/3770))
+- Generic calls are now labeled with the invoked method instead of `$invoke`, provider rate-limit rejections count in `dubbo_provider_requests_limit_total`, and services that list the `metrics` filter explicitly are counted once. ([#3937](https://github.com/apache/dubbo-go/pull/3937))
+- Provider calls to unexported methods are labeled `method="unknown"`, which bounds Prometheus series; `$echo` keeps its label. ([#3961](https://github.com/apache/dubbo-go/pull/3961), [#4044](https://github.com/apache/dubbo-go/pull/4044))
+- Framework services such as `grpc.health.v1.Health` and reflection no longer emit RPC metrics or server spans and bypass TPS and execute limits. ([#3877](https://github.com/apache/dubbo-go/pull/3877), [#3924](https://github.com/apache/dubbo-go/pull/3924))
+- Execute-limit and TPS rejections now fail with Triple `Unavailable` and trigger failover instead of returning an empty result; the Dubbo protocol writes them as status `70` (`SERVICE_ERROR`), and Dubbo consumers classify statuses `70` and `100` as `network` failures. ([#3882](https://github.com/apache/dubbo-go/pull/3882), [#3969](https://github.com/apache/dubbo-go/pull/3969))
+- Invalid `execute.limit` values now fail calls, method-level `execute.limit` applies per method, and `tps.limit.interval` defaults to 60 seconds. ([#3887](https://github.com/apache/dubbo-go/pull/3887), [#3924](https://github.com/apache/dubbo-go/pull/3924))
+- Plain Go errors on the Dubbo protocol now encode as `java.lang.RuntimeException` instead of `java.lang.Throwable`, which Dubbo Java 3.3 strict deserialization rejects. ([#3936](https://github.com/apache/dubbo-go/pull/3936))
+- `metrics.aggregation` settings now take effect: `enabled` defaults to `true` and gates QPS, `*_aggregate` and RT quantile metrics, and `bucket-num` and `time-window-seconds` size the window; pass `metrics.WithAggregationDisabled()` to turn them off. ([#3860](https://github.com/apache/dubbo-go/pull/3860))
+- Unknown `generic` modes now fail at reference creation and in filters instead of falling back to `map`. ([#3500](https://github.com/apache/dubbo-go/pull/3500), [#3501](https://github.com/apache/dubbo-go/pull/3501))
+- Streaming RPCs on the Triple wire protocol (`wire-protocol: triple`, `triple.WithWireProtocol("triple")`) now fail at once with `CodeUnimplemented`. ([#3996](https://github.com/apache/dubbo-go/pull/3996))
+- `MetadataInfo` revisions now use the Dubbo Java format, so revision hashes differ from 3.3.2. ([#3578](https://github.com/apache/dubbo-go/pull/3578))
+- The ZooKeeper config center now caches data locally for 30 seconds by default; set `config-center.cache-ttl` between `1s` and `10m`, or to `0` to turn the cache off. ([#3612](https://github.com/apache/dubbo-go/pull/3612))
+- Every provider now runs the adaptive load balance filter by default. ([#3913](https://github.com/apache/dubbo-go/pull/3913))
+- ZooKeeper-facing APIs such as `CacheListener.WatchRegistered` now use `github.com/go-zookeeper/zk` types instead of `github.com/dubbogo/go-zookeeper`. ([#3690](https://github.com/apache/dubbo-go/pull/3690))
+- `common/extension.Config` now requires `New`, `Init` and `FilterNames`, and `SetConfig` is replaced by `RegisterConfig` and `MustRegisterConfig`; this affects custom extension authors only. ([#3687](https://github.com/apache/dubbo-go/pull/3687))
+- Dubbo-go now requires `go.yaml.in/yaml/v4` v4.0.0-rc.7, which can break dependencies built against rc.6. ([#3786](https://github.com/apache/dubbo-go/pull/3786))
+- `protoc-gen-triple-openapi` now needs Go 1.26 to build or install. ([#3787](https://github.com/apache/dubbo-go/pull/3787))
+
+### Deprecations
+
+- Deprecate `metrics.probe` and `metrics.WithProbe*`; enable QoS (`dubbo.application.qos-enable`, off by default) and point Kubernetes probes at `/live`, `/ready` and `/startup` on `qos-port`, since custom probe paths have no QoS equivalent. The old settings log a one-time warning until the next major release removes them. ([#3972](https://github.com/apache/dubbo-go/pull/3972))
+- Deprecate the Jaeger trace exporter (`otel/trace/jaeger`, `trace.WithJaegerExporter`); export traces to Jaeger over OTLP instead. ([#3859](https://github.com/apache/dubbo-go/pull/3859))
+
+### New features
+
+- Add a Java-compatible QoS server (`qos-enable`, port `22222`, `dubbo.WithQos`) with an IP whitelist, permission levels, health probes and a `metrics` command in Prometheus text format for Dubbo Admin; allow the Admin host with `qos-accept-foreign-ip-whitelist`. ([#3926](https://github.com/apache/dubbo-go/pull/3926), [#3966](https://github.com/apache/dubbo-go/pull/3966), [#3972](https://github.com/apache/dubbo-go/pull/3972))
+- Publish interface-level `FullServiceDefinition` metadata for non-IDL and Triple IDL services to Nacos and ZooKeeper, so Dubbo Admin lists Go services and their methods. ([#3711](https://github.com/apache/dubbo-go/pull/3711), [#3796](https://github.com/apache/dubbo-go/pull/3796), [#3798](https://github.com/apache/dubbo-go/pull/3798))
+- Register `$invoke` for IDL-exported Triple services, support the `bean` generic mode on Triple, and return generic exceptions and typed-result decoding errors to callers. ([#3507](https://github.com/apache/dubbo-go/pull/3507), [#3752](https://github.com/apache/dubbo-go/pull/3752), [#3917](https://github.com/apache/dubbo-go/pull/3917))
+- Add `adaptive` load balancing compatible with Dubbo Java, which exchanges server load over attachments. ([#3913](https://github.com/apache/dubbo-go/pull/3913))
+- Export metrics over OTLP HTTP or gRPC (`metrics.otlp`). ([#3862](https://github.com/apache/dubbo-go/pull/3862))
+- Add opt-in RPC latency histograms with configurable buckets (`metrics.histogram`). ([#3791](https://github.com/apache/dubbo-go/pull/3791))
+- Export Triple active connection and stream gauges (health watch streams excluded), network and codec failure counters, failover retry counts and provider rate-limit rejections. ([#3784](https://github.com/apache/dubbo-go/pull/3784), [#3861](https://github.com/apache/dubbo-go/pull/3861), [#3906](https://github.com/apache/dubbo-go/pull/3906), [#3937](https://github.com/apache/dubbo-go/pull/3937), [#3954](https://github.com/apache/dubbo-go/pull/3954))
+- Add consumer logical spans with routing and retry details, record message counts and time to first response on streaming spans, which now end with the stream, and carry `trace_id` in framework and access logs. ([#3838](https://github.com/apache/dubbo-go/pull/3838), [#3853](https://github.com/apache/dubbo-go/pull/3853), [#3876](https://github.com/apache/dubbo-go/pull/3876), [#3892](https://github.com/apache/dubbo-go/pull/3892))
+- Classify metadata errors and add observability for metadata source, storage type and service-to-application mapping. ([#3605](https://github.com/apache/dubbo-go/pull/3605), [#3685](https://github.com/apache/dubbo-go/pull/3685), [#3707](https://github.com/apache/dubbo-go/pull/3707))
+- Register custom serialization factories and named remoting codecs for Triple, Dubbo and gRPC, and dispatch Triple non-IDL wrapper decoding by `SerializeType`. ([#3550](https://github.com/apache/dubbo-go/pull/3550), [#3812](https://github.com/apache/dubbo-go/pull/3812), [#3815](https://github.com/apache/dubbo-go/pull/3815), [#3816](https://github.com/apache/dubbo-go/pull/3816))
+- Choose the gRPC or Triple wire format for unary calls with `wire-protocol` (`triple.WithWireProtocol`). ([#3812](https://github.com/apache/dubbo-go/pull/3812))
+- Spread consumer calls over several HTTP/2 connections per provider with `connections` (`client.WithConnections`). ([#4025](https://github.com/apache/dubbo-go/pull/4025))
+- Configure Triple HTTP/2 receive windows, the client `max-frame-size` and the `h2c-read-buffer-size`. ([#4027](https://github.com/apache/dubbo-go/pull/4027))
+- Bound how long a streaming `Send` waits on a stalled peer with `stream-send-timeout` (`triple.WithStreamSendTimeout`). ([#3914](https://github.com/apache/dubbo-go/pull/3914))
+- Share HTTP/3 QUIC settings between server and client, and configure HTTP/3 transport options and receive windows. ([#3299](https://github.com/apache/dubbo-go/pull/3299), [#3620](https://github.com/apache/dubbo-go/pull/3620), [#3681](https://github.com/apache/dubbo-go/pull/3681), [#3704](https://github.com/apache/dubbo-go/pull/3704))
+- Record registrations per registry, so shutdown unregisters from every registry and application-level discovery unregisters a single service. ([#3939](https://github.com/apache/dubbo-go/pull/3939))
+- Add `tools/benchmark`, which compares Dubbo-go, Dubbo Java and gRPC-Go on unary calls, an open-loop ramp and an AI streaming scenario with slow clients, and splits the unary gap into client and server cost. ([#3502](https://github.com/apache/dubbo-go/pull/3502), [#3689](https://github.com/apache/dubbo-go/pull/3689), [#3955](https://github.com/apache/dubbo-go/pull/3955), [#3963](https://github.com/apache/dubbo-go/pull/3963), [#4019](https://github.com/apache/dubbo-go/pull/4019), [#4038](https://github.com/apache/dubbo-go/pull/4038))
+- Support `oneof` fields, proto-comment descriptions, enum components and map value schemas in `protoc-gen-triple-openapi`. ([#3609](https://github.com/apache/dubbo-go/pull/3609), [#3630](https://github.com/apache/dubbo-go/pull/3630), [#3637](https://github.com/apache/dubbo-go/pull/3637))
+
+### Performance improvements
+
+- Measured with `tools/benchmark`, both versions taking turns on the same GitHub-hosted runner with the server on 2 of 4 vCPUs: Triple unary throughput is 1.7–1.9× that of 3.3.2 at 128 B, 2.0–2.2× at 1 KiB, 3.0–3.2× at 16 KiB and 13–14× at 1 MiB, where 3.3.2 saturates its cores. At 2,000 concurrent streams Triple completes 960 streams per second, the scenario ceiling, against 321–367 for 3.3.2, and at 4,000 it completes 1,846–1,912 against 296–353. Tracking issue [#3997](https://github.com/apache/dubbo-go/issues/3997).
+- Marshal Triple messages through a pooled `MarshalAppend` path, the client non-IDL wrapper included. ([#3706](https://github.com/apache/dubbo-go/pull/3706), [#3718](https://github.com/apache/dubbo-go/pull/3718), [#3727](https://github.com/apache/dubbo-go/pull/3727))
+- Send the gRPC message prefix and payload in a single write and cut per-call client allocations. ([#4001](https://github.com/apache/dubbo-go/pull/4001))
+- Cut client-side waits in unary calls over `net/http`. ([#4025](https://github.com/apache/dubbo-go/pull/4025))
+- Reset each pooled compressor once per message and reuse the Triple MsgPack handle. ([#3958](https://github.com/apache/dubbo-go/pull/3958), [#3842](https://github.com/apache/dubbo-go/pull/3842))
+- Drop the global write lock from provider `OnMessage` and copy only the first frame when decoding Dubbo messages. ([#3920](https://github.com/apache/dubbo-go/pull/3920), [#4008](https://github.com/apache/dubbo-go/pull/4008))
+- Share one ZooKeeper or Nacos client per cluster across registry, config center and metadata report, and pipeline ZooKeeper revision reads. ([#3635](https://github.com/apache/dubbo-go/pull/3635), [#3602](https://github.com/apache/dubbo-go/pull/3602))
+- Document `GOGC`, `GOMEMLIMIT` and profile-guided optimization for Triple services, with measured gains, in [`tools/benchmark/TUNING.md`](tools/benchmark/TUNING.md). ([#4024](https://github.com/apache/dubbo-go/pull/4024))
+
+### Improvements
+
+- Migrate to upstream `go-zookeeper/zk`, move direct YAML imports to `go.yaml.in/yaml/v4`, and replace `gost` thin wrappers, `uber/atomic`, `pkg/errors`, Vault `jsonutil` and `golang/mock` with the standard library or maintained modules. ([#3690](https://github.com/apache/dubbo-go/pull/3690), [#3586](https://github.com/apache/dubbo-go/pull/3586), [#3695](https://github.com/apache/dubbo-go/pull/3695), [#3696](https://github.com/apache/dubbo-go/pull/3696), [#3699](https://github.com/apache/dubbo-go/pull/3699))
+- Upgrade `dubbo-go-hessian2` to 1.13.2 (adopting its `GenericException`), `nacos-sdk-go` to 2.3.5, `gost` to 1.15.1, `google.golang.org/grpc` to 1.83.2 and OpenTelemetry to 1.45, and update logging and WebSocket dependencies. ([#3498](https://github.com/apache/dubbo-go/pull/3498), [#3771](https://github.com/apache/dubbo-go/pull/3771), [#3773](https://github.com/apache/dubbo-go/pull/3773), [#3722](https://github.com/apache/dubbo-go/pull/3722), [#3737](https://github.com/apache/dubbo-go/pull/3737), [#3703](https://github.com/apache/dubbo-go/pull/3703), [#3702](https://github.com/apache/dubbo-go/pull/3702))
+- Lead the root README with performance and the ecosystem, add the `dubbogo-onboarding` skill for coding agents, and complete GoDoc comments across Triple, metadata, metrics, registry and router. ([#4088](https://github.com/apache/dubbo-go/pull/4088), [#4083](https://github.com/apache/dubbo-go/pull/4083), [#3565](https://github.com/apache/dubbo-go/pull/3565), [#3597](https://github.com/apache/dubbo-go/pull/3597), [#3603](https://github.com/apache/dubbo-go/pull/3603), [#3610](https://github.com/apache/dubbo-go/pull/3610), [#3642](https://github.com/apache/dubbo-go/pull/3642), [#3649](https://github.com/apache/dubbo-go/pull/3649), [#3653](https://github.com/apache/dubbo-go/pull/3653), [#3657](https://github.com/apache/dubbo-go/pull/3657), [#3662](https://github.com/apache/dubbo-go/pull/3662), [#3665](https://github.com/apache/dubbo-go/pull/3665), [#3666](https://github.com/apache/dubbo-go/pull/3666), [#3674](https://github.com/apache/dubbo-go/pull/3674), [#3682](https://github.com/apache/dubbo-go/pull/3682))
+- Gate pull requests on Triple unary per-call cost, publish benchmark reports from `main`, validate shell scripts with ShellCheck, fix the CodeQL workflow, and update the CI JDK setup. ([#4023](https://github.com/apache/dubbo-go/pull/4023), [#3973](https://github.com/apache/dubbo-go/pull/3973), [#3985](https://github.com/apache/dubbo-go/pull/3985), [#3652](https://github.com/apache/dubbo-go/pull/3652), [#3780](https://github.com/apache/dubbo-go/pull/3780), [#4015](https://github.com/apache/dubbo-go/pull/4015), [#4039](https://github.com/apache/dubbo-go/pull/4039))
+
+### Bug fixes
+
+- Triple streams now close at once before the first response, reset on client context cancellation, and report a peer reset to the handler as `Canceled`. ([#3907](https://github.com/apache/dubbo-go/pull/3907), [#3897](https://github.com/apache/dubbo-go/pull/3897), [#3904](https://github.com/apache/dubbo-go/pull/3904))
+- Triple clients now abandon a unary request when sending fails instead of dispatching an empty body, and no longer send empty timeout and retries headers, so nested calls that forward the incoming context keep their own values. ([#3994](https://github.com/apache/dubbo-go/pull/3994), [#4001](https://github.com/apache/dubbo-go/pull/4001))
+- Triple now propagates response headers and trailers in streaming handlers, restores consumer response attachments from trailers, keeps `CodeBizError`, and returns the exception of a Dubbo Java POJO response as an error. ([#4009](https://github.com/apache/dubbo-go/pull/4009), [#3891](https://github.com/apache/dubbo-go/pull/3891), [#3655](https://github.com/apache/dubbo-go/pull/3655), [#3938](https://github.com/apache/dubbo-go/pull/3938))
+- `SetHeader`, `SetTrailer` and `SendHeader` now return standard errors, and `SendHeader` writes response headers instead of request headers. ([#3633](https://github.com/apache/dubbo-go/pull/3633), [#3668](https://github.com/apache/dubbo-go/pull/3668))
+- Triple servers now ping idle HTTP/2 connections, drain cleartext HTTP/2 connections on shutdown, and honor the graceful-shutdown closing flag in response trailers. ([#3910](https://github.com/apache/dubbo-go/pull/3910), [#3909](https://github.com/apache/dubbo-go/pull/3909), [#4033](https://github.com/apache/dubbo-go/pull/4033))
+- Triple startup no longer hangs `Run` when HTTP/2 or HTTP/3 fails to bind, and server shutdown no longer reports `http.ErrServerClosed` or races on server pointers. ([#3645](https://github.com/apache/dubbo-go/pull/3645), [#3671](https://github.com/apache/dubbo-go/pull/3671), [#3639](https://github.com/apache/dubbo-go/pull/3639))
+- Triple now honors call-level timeouts and unitless millisecond values, reports keepalive parse errors, and gives the HTTP/3 server a logger. ([#3834](https://github.com/apache/dubbo-go/pull/3834), [#3622](https://github.com/apache/dubbo-go/pull/3622), [#3916](https://github.com/apache/dubbo-go/pull/3916))
+- The forking cluster no longer leaks goroutines, and now honors its timeout, context cancellation and first-success semantics with each fork isolated. ([#3436](https://github.com/apache/dubbo-go/pull/3436), [#3790](https://github.com/apache/dubbo-go/pull/3790), [#3980](https://github.com/apache/dubbo-go/pull/3980), [#4010](https://github.com/apache/dubbo-go/pull/4010))
+- Cluster invokers no longer mark invoked providers unhealthy or spawn a blacklist goroutine per call, broadcast honors context cancellation, and failback keeps its configured retries. ([#3922](https://github.com/apache/dubbo-go/pull/3922), [#3949](https://github.com/apache/dubbo-go/pull/3949), [#3971](https://github.com/apache/dubbo-go/pull/3971))
+- Load balancers now persist IWRR state across selections, rebuild the consistent-hash ring when invokers change, pick P2C invokers in random order without panicking, and select `leastactive` weights without an off-by-one error. ([#3890](https://github.com/apache/dubbo-go/pull/3890), [c2df50265](https://github.com/apache/dubbo-go/commit/c2df50265), [#3881](https://github.com/apache/dubbo-go/pull/3881), [#3591](https://github.com/apache/dubbo-go/pull/3591), [#3962](https://github.com/apache/dubbo-go/pull/3962))
+- Script routers now run under an execution timeout, condition routers keep v3.0 flags and handle missing arguments, application rules load at startup, and routers no longer log errors when `data-id` is unset or no script rule exists. ([#3575](https://github.com/apache/dubbo-go/pull/3575), [#3658](https://github.com/apache/dubbo-go/pull/3658), [#4043](https://github.com/apache/dubbo-go/pull/4043), [#3773](https://github.com/apache/dubbo-go/pull/3773), [#3851](https://github.com/apache/dubbo-go/pull/3851))
+- Polaris no longer panics on startup or on a route miss. ([#3697](https://github.com/apache/dubbo-go/pull/3697))
+- Application-level discovery now recovers from transient metadata failures, retries `AddListener` with capped backoff, subscribes `provided-by` applications initially, and re-adds an instance that restarts on the same address. ([#3625](https://github.com/apache/dubbo-go/pull/3625), [#3634](https://github.com/apache/dubbo-go/pull/3634), [#3623](https://github.com/apache/dubbo-go/pull/3623), [#3850](https://github.com/apache/dubbo-go/pull/3850))
+- Registries now publish application metadata once after registering all instances, record application-level register metrics, and no longer lose updates or race on concurrent unregister or in the cache manager. ([#3590](https://github.com/apache/dubbo-go/pull/3590), [#3847](https://github.com/apache/dubbo-go/pull/3847), [#3827](https://github.com/apache/dubbo-go/pull/3827), [#3601](https://github.com/apache/dubbo-go/pull/3601))
+- Metadata now publishes `time.Time` as `java.util.Date`, adds millisecond timestamps to instance metadata, and sets `remote.timestamp` in `MergeURL`. ([#3806](https://github.com/apache/dubbo-go/pull/3806), [#3807](https://github.com/apache/dubbo-go/pull/3807), [6ea4f0817](https://github.com/apache/dubbo-go/commit/6ea4f0817))
+- Config centers now guard the global dynamic configuration, receive Nacos rule deletions, cancel the last Nacos listener, and no longer panic or race on Apollo keys and listeners. ([#3669](https://github.com/apache/dubbo-go/pull/3669), [#3725](https://github.com/apache/dubbo-go/pull/3725), [#3771](https://github.com/apache/dubbo-go/pull/3771), [#3441](https://github.com/apache/dubbo-go/pull/3441), [#3758](https://github.com/apache/dubbo-go/pull/3758), [#3830](https://github.com/apache/dubbo-go/pull/3830))
+- The Dubbo protocol now keeps the provider request context lifecycle and the configured timeout on failover retries. ([#3833](https://github.com/apache/dubbo-go/pull/3833), [#3714](https://github.com/apache/dubbo-go/pull/3714))
+- Getty clients now drop a half-dead session from the pool after a read timeout, clean up pending responses on context cancellation, and initialize `ExchangeClient` without races. ([#3592](https://github.com/apache/dubbo-go/pull/3592), [#3832](https://github.com/apache/dubbo-go/pull/3832), [#3438](https://github.com/apache/dubbo-go/pull/3438))
+- Graceful shutdown now lowers the active count when a provider call panics, avoids hard exits, and makes lifecycle waits cancellable. ([#4082](https://github.com/apache/dubbo-go/pull/4082), [#3591](https://github.com/apache/dubbo-go/pull/3591), [#3599](https://github.com/apache/dubbo-go/pull/3599))
+- RPC status now follows invoker and call lifetimes and updates max elapsed atomically, and `time.After` timers no longer leak. ([#3953](https://github.com/apache/dubbo-go/pull/3953), [#3928](https://github.com/apache/dubbo-go/pull/3928), [#3564](https://github.com/apache/dubbo-go/pull/3564))
+- The adaptive-service filter now installs for IDL Triple services, releases its limiter slot on handler panics, and keeps sub-millisecond RTTs; rejected calls no longer take an execute-limit slot. ([#3903](https://github.com/apache/dubbo-go/pull/3903), [#3982](https://github.com/apache/dubbo-go/pull/3982), [#3984](https://github.com/apache/dubbo-go/pull/3984), [#3942](https://github.com/apache/dubbo-go/pull/3942))
+- Access logs no longer panic on nil arguments or during shutdown and close their files on error paths. ([#4014](https://github.com/apache/dubbo-go/pull/4014), [#3801](https://github.com/apache/dubbo-go/pull/3801), [#3561](https://github.com/apache/dubbo-go/pull/3561))
+- RPC metrics are now recorded synchronously, sliding windows refresh on Prometheus scrape, and OpenTelemetry `rpc.service` matches the metric interface without group or version. ([#3805](https://github.com/apache/dubbo-go/pull/3805), [#3765](https://github.com/apache/dubbo-go/pull/3765), [#3724](https://github.com/apache/dubbo-go/pull/3724), [#3743](https://github.com/apache/dubbo-go/pull/3743))
+- Generic invocation now honors `m` tags, handles typed results and typed nil pointers, and no longer panics on `$invoke` arguments. ([#3505](https://github.com/apache/dubbo-go/pull/3505), [#3709](https://github.com/apache/dubbo-go/pull/3709), [#3618](https://github.com/apache/dubbo-go/pull/3618), [#3760](https://github.com/apache/dubbo-go/pull/3760), [#3680](https://github.com/apache/dubbo-go/pull/3680))
+- JSON-RPC now omits `result` from error responses and no longer recurses in `UnmarshalJSON` under `encoding/json` v2. ([#3886](https://github.com/apache/dubbo-go/pull/3886), [#3778](https://github.com/apache/dubbo-go/pull/3778))
+- Clients now keep reference-level request timeouts over the consumer default, and the server options `WithRegistryIDs` and `WithProtocolIDs` now apply the given IDs. ([#3757](https://github.com/apache/dubbo-go/pull/3757), [#3604](https://github.com/apache/dubbo-go/pull/3604))
+- RPC paths no longer panic on unchecked type assertions, and now keep request contexts and wrapped errors and handle errors they used to drop. ([#3563](https://github.com/apache/dubbo-go/pull/3563), [#3684](https://github.com/apache/dubbo-go/pull/3684), [#3579](https://github.com/apache/dubbo-go/pull/3579), [#3580](https://github.com/apache/dubbo-go/pull/3580), [#3574](https://github.com/apache/dubbo-go/pull/3574))
+- `protoc-gen-triple-openapi` now reports parameter errors. ([#3776](https://github.com/apache/dubbo-go/pull/3776))
+- `dubbogo-cli` now restores `go.sum` in generated projects and drains in-flight requests before the engine stops. ([#3589](https://github.com/apache/dubbo-go/pull/3589), [#3677](https://github.com/apache/dubbo-go/pull/3677))
+
+### Contributors
+
+Special thanks to all contributors to Apache Dubbo-go 3.3.3:
+
+@0z5a
+@641-git641
+@Aias00
+@Alanxtl
+@AlexStocks
+@AriaLEntropy
+@arimu1
+@AsperforMias
+@Bin-1455498510
+@bodapatisaikrishna
+@CAICAIIs
+@chaojixinren
+@codeAnqiang-ma
+@cyy081021
+@DadaVinqi
+@DaWesen
+@dodjdnh
+@Eialna
+@eye-gu
+@Forest537
+@GerardGao
+@Gitesg
+@GodD001
+@Hack15951
+@HasonoCell
+@Hazenix
+@HTFSince2018
+@huynhhongan2005
+@hysuuuu
+@JiHeWeiHuan
+@ka-snap1
+@Kilsme
+@Lcos-000
+@Lcraneo
+@lizining1231
+@madhavzanwar
+@MaoMengww
+@Modo-me
+@muin-s
+@NeverENG
+@nightcityblade
+@Oxidaner
+@PDGGK
+@pujitha24
+@Qianlin1455
+@salapenar-max
+@Saramanda9988
+@shangxinxiaolin
+@SilentNul
+@Snow-kal
+@SouthwestAsiaFloat
+@susheelg1197
+@tangerineyu
+@Tsukikage7
+@xiaobaicai66695
+@XiaoFeiASK
+@xiaoyulox
+@XnLemon
+@yashisrani
+@yumestk
+@ywxzm03
+
+**Full Changelog:** https://github.com/apache/dubbo-go/compare/v3.3.2...v3.3.3
+
 ## 3.3.2
 
 ### Summary
