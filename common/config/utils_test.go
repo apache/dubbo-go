@@ -132,6 +132,12 @@ func TestRemoveMinus(t *testing.T) {
 		{"empty", []string{}, ""},
 		{"no minus", []string{"a", "b", "c"}, "a,b,c"},
 		{"with minus", []string{"a", "-b", "b", "c"}, "a,c"},
+		{"minus does not alter a longer name", []string{"generic_service", "-generic"}, "generic_service"},
+		{"minus removes only the exact name", []string{"generic_service", "generic", "-generic"}, "generic_service"},
+		{"space before the name", []string{"a", " token", "-token"}, "a"},
+		{"space before the minus", []string{"a", "token", " -token"}, "a"},
+		{"minus removes one of two equal names", []string{"a", "b", "a", "-a"}, "b,a"},
+		{"all names removed", []string{"a", "b", "-a", "-b"}, ""},
 		{"all minus", []string{"-a", "-b"}, ""},
 		{"minus not found", []string{"a", "-x", "b"}, "a,b"},
 	}
