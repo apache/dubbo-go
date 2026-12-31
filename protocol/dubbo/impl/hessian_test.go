@@ -34,6 +34,7 @@ import (
 
 import (
 	"dubbo.apache.org/dubbo-go/v3/common"
+	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	hessianstream "dubbo.apache.org/dubbo-go/v3/serialization/hessian2"
 )
 
@@ -860,7 +861,7 @@ func TestBuildServerSidePackageBody(t *testing.T) {
 			Body: req,
 		}
 
-		buildServerSidePackageBody(pkg)
+		require.NoError(t, buildServerSidePackageBody(pkg))
 
 		body, ok := pkg.GetBody().(map[string]any)
 		assert.True(t, ok)
@@ -874,8 +875,41 @@ func TestBuildServerSidePackageBody(t *testing.T) {
 			Body: []any{},
 		}
 
-		buildServerSidePackageBody(pkg)
+		require.NoError(t, buildServerSidePackageBody(pkg))
 		// Should not panic
+	})
+
+	t.Run("rejects fields of the wrong type", func(t *testing.T) {
+		// Each case is a valid request except for the named field, and the
+		// error must name that field.
+		cases := map[string][]any{
+			"dubboVersion":          {int32(1), "p", "", "m", "", []any{}, map[string]any{}},
+			"path":                  {"2.0.2", int32(1), "", "m", "", []any{}, map[string]any{}},
+			"version":               {"2.0.2", "p", int32(1), "m", "", []any{}, map[string]any{}},
+			"method":                {"2.0.2", "p", "", int32(1), "", []any{}, map[string]any{}},
+			"argsTypes":             {"2.0.2", "p", "", "m", int32(1), []any{}, map[string]any{}},
+			"args":                  {"2.0.2", "p", "", "m", "", "x", map[string]any{}},
+			"attachments":           {"2.0.2", "p", "", "m", "", []any{}, "x"},
+			"attachments.path":      {"2.0.2", "", "", "m", "", []any{}, map[string]any{constant.PathKey: int32(1)}},
+			"attachments.interface": {"2.0.2", "p", "", "m", "", []any{}, map[string]any{constant.InterfaceKey: int32(1)}},
+			"attachments.group":     {"2.0.2", "p", "", "m", "", []any{}, map[string]any{constant.GroupKey: int32(1)}},
+		}
+		for name, body := range cases {
+			t.Run(name, func(t *testing.T) {
+				pkg := &DubboPackage{Body: body}
+				require.ErrorContains(t, buildServerSidePackageBody(pkg), `"`+name+`"`)
+			})
+		}
+	})
+
+	t.Run("nil interface attachment falls back to path", func(t *testing.T) {
+		pkg := &DubboPackage{Body: []any{
+			"2.0.2", "com.test.Path", "1.0.0", "test", "", []any{},
+			map[string]any{constant.InterfaceKey: nil},
+		}}
+
+		require.NoError(t, buildServerSidePackageBody(pkg))
+		assert.Equal(t, "com.test.Path", pkg.Service.Interface)
 	})
 }
 
