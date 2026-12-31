@@ -254,9 +254,15 @@ func (n *nacosServiceDiscovery) GetInstances(serviceName string) []registry.Serv
 			serviceName, n.group, err)
 		return make([]registry.ServiceInstance, 0)
 	}
+	return n.toServiceInstances(serviceName, instances)
+}
+
+// The SDK can share a metadata map across cache reads and notifications.
+// Strip the transport ID only from the copy owned by Dubbo.
+func (n *nacosServiceDiscovery) toServiceInstances(serviceName string, instances []model.Instance) []registry.ServiceInstance {
 	res := make([]registry.ServiceInstance, 0, len(instances))
 	for _, ins := range instances {
-		metadata := ins.Metadata
+		metadata := maps.Clone(ins.Metadata)
 		id := metadata[idKey]
 		tag := metadata[constant.Tagkey]
 
@@ -359,26 +365,7 @@ func (n *nacosServiceDiscovery) AddListener(listener registry.ServiceInstancesCh
 					logger.Errorf("[Registry][Nacos] could not handle the subscribe notification because the err is not nil, "+
 						"serviceName=%s err=%v", serviceName, err)
 				}
-				instances := make([]registry.ServiceInstance, 0, len(services))
-				for _, service := range services {
-					// we won't use the nacos instance id here but use our instance id
-					metadata := service.Metadata
-					id := metadata[idKey]
-
-					delete(metadata, idKey)
-
-					instances = append(instances, &registry.DefaultServiceInstance{
-						ID:          id,
-						ServiceName: serviceName,
-						Host:        service.Ip,
-						Port:        int(service.Port),
-						Weight:      int64(math.Round(service.Weight)),
-						Enable:      service.Enable,
-						Healthy:     true,
-						Metadata:    metadata,
-						GroupName:   n.group,
-					})
-				}
+				instances := n.toServiceInstances(serviceName, services)
 
 				var e error
 				for _, lis := range n.instanceListenerMap[serviceName].Values() {
