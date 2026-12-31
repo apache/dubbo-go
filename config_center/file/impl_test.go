@@ -41,7 +41,9 @@ const (
 
 func initFileData(t *testing.T) (*FileSystemDynamicConfiguration, error) {
 	urlString := "registry://127.0.0.1:2181"
-	regurl, err := common.NewURL(urlString)
+	// Without an explicit directory the config center lives in ~/.dubbo/config-center,
+	// which destroy would then delete.
+	regurl, err := common.NewURL(urlString, common.WithParamsValue(ConfigCenterDirParamName, t.TempDir()))
 	require.NoError(t, err)
 	factory, err := extension.GetConfigCenterFactory("file")
 	require.NoError(t, err)
@@ -160,4 +162,21 @@ type mockDataListener struct{}
 
 func (l *mockDataListener) Process(configType *config_center.ConfigChangeEvent) {
 	fmt.Printf("process!!!!! %v", configType)
+}
+
+func TestGetConfigKeysByGroupReadError(t *testing.T) {
+	file, err := initFileData(t)
+	require.NoError(t, err)
+	defer destroy(file.rootPath, file)
+
+	// a group that has nothing published yet is empty
+	gs, err := file.GetConfigKeysByGroup("unpublished")
+	require.NoError(t, err)
+	assert.Equal(t, 0, gs.Size())
+
+	// a group path that cannot be listed is an error
+	require.NoError(t, os.WriteFile(file.GetPath("", "broken"), []byte("not a directory"), 0o600))
+	gs, err = file.GetConfigKeysByGroup("broken")
+	require.Error(t, err)
+	assert.Nil(t, gs)
 }
