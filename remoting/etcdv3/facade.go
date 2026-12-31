@@ -41,19 +41,64 @@ type clientFacade interface {
 	common.Node
 }
 
+const (
+	reconnectInitialBackoff = 50 * time.Millisecond
+	reconnectMaxBackoff     = 2 * time.Second
+)
+
+func clientCtxDone(r clientFacade) <-chan struct{} {
+	lock := r.ClientLock()
+	lock.Lock()
+	client := r.Client()
+	lock.Unlock()
+	if client == nil {
+		return nil
+	}
+	ctx := client.GetCtx()
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Done()
+}
+
+func waitReconnectBackoff(done <-chan struct{}, backoff time.Duration) bool {
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // HandleClientRestart keeps the connection between client and server
 // This method should be used only once. You can use handleClientRestart() in package registry.
 func HandleClientRestart(r clientFacade) {
-	defer r.WaitGroup().Done()
+	defer func() {
+		logger.Warn("[Remoting][Etcdv3] reconnectETCDV3 goroutine exit now")
+		r.WaitGroup().Done()
+	}()
+	backoff := reconnectInitialBackoff
 	for {
-		select {
-		case <-r.Client().GetCtx().Done():
-			r.RestartCallBack()
-			// re-register all services
-			time.Sleep(10 * time.Microsecond)
-		case <-r.Done():
-			logger.Warn("[Remoting][Etcdv3] reconnectETCDV3 goroutine exit now")
+		if ctxDone := clientCtxDone(r); ctxDone != nil {
+			select {
+			case <-ctxDone:
+			case <-r.Done():
+				return
+			}
+		}
+
+		if !r.IsAvailable() {
 			return
 		}
+		if r.RestartCallBack() {
+			backoff = reconnectInitialBackoff
+			continue
+		}
+		if !waitReconnectBackoff(r.Done(), backoff) {
+			return
+		}
+		backoff = min(backoff*2, reconnectMaxBackoff)
 	}
 }

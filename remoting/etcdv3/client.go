@@ -18,6 +18,7 @@
 package etcdv3
 
 import (
+	"errors"
 	"fmt"
 )
 
@@ -25,6 +26,16 @@ import (
 	gxetcd "github.com/dubbogo/gost/database/kv/etcd/v3"
 	"github.com/dubbogo/gost/log/logger"
 )
+
+func clientNeedsRebuild(client *gxetcd.Client) bool {
+	if client == nil || !client.Valid() || client.GetRawClient() == nil {
+		return true
+	}
+	if ctx := client.GetCtx(); ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return false
+}
 
 // ValidateClient validates client and sets options
 func ValidateClient(container clientFacade, opts ...gxetcd.Option) error {
@@ -34,28 +45,36 @@ func ValidateClient(container clientFacade, opts ...gxetcd.Option) error {
 	}
 	lock := container.ClientLock()
 	lock.Lock()
-	defer lock.Unlock()
+	if !clientNeedsRebuild(container.Client()) {
+		lock.Unlock()
+		return nil
+	}
+	lock.Unlock()
 
-	// new Client
-	if container.Client() == nil {
-		newClient, err := gxetcd.NewClient(options.Name, options.Endpoints, options.Timeout, options.Heartbeat)
-		if err != nil {
-			logger.Warnf("[Remoting][Etcdv3] new etcd client, name=%s addresses=%v timeout=%s err=%v",
-				options.Name, options.Endpoints, options.Timeout.String(), err)
-			return fmt.Errorf("new client (address:%+v): %w", options.Endpoints, err)
-		}
-		container.SetClient(newClient)
+	newClient, err := gxetcd.NewClient(options.Name, options.Endpoints, options.Timeout, options.Heartbeat)
+	if err != nil {
+		logger.Warnf("[Remoting][Etcdv3] new etcd client, name=%s addresses=%v timeout=%s err=%v",
+			options.Name, options.Endpoints, options.Timeout.String(), err)
+		return fmt.Errorf("new client (address:%+v): %w", options.Endpoints, err)
 	}
 
-	// Client lose connection with etcd server
-	if container.Client().GetRawClient() == nil {
-		newClient, err := gxetcd.NewClient(options.Name, options.Endpoints, options.Timeout, options.Heartbeat)
-		if err != nil {
-			logger.Warnf("[Remoting][Etcdv3] new etcd client, name=%s addresses=%v timeout=%s err=%v",
-				options.Name, options.Endpoints, options.Timeout.String(), err)
-			return fmt.Errorf("new client (address:%+v): %w", options.Endpoints, err)
-		}
-		container.SetClient(newClient)
+	lock.Lock()
+	if !container.IsAvailable() {
+		lock.Unlock()
+		newClient.Close()
+		return errors.New("etcd client container is unavailable")
+	}
+	if !clientNeedsRebuild(container.Client()) {
+		lock.Unlock()
+		newClient.Close()
+		return nil
+	}
+	oldClient := container.Client()
+	container.SetClient(newClient)
+	lock.Unlock()
+
+	if oldClient != nil {
+		oldClient.Close()
 	}
 
 	return nil
