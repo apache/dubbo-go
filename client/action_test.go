@@ -309,6 +309,44 @@ func TestReferenceTimeoutPrecedence(t *testing.T) {
 	}
 }
 
+func TestDialReferenceParamsOverrideProviderURL(t *testing.T) {
+	p := &timeoutCaptureProtocol{}
+	extension.SetProtocol("param-override", func() base.Protocol { return p })
+	extension.SetCluster("param-override", func() cluster.Cluster { return timeoutCaptureCluster{} })
+	t.Cleanup(func() { extension.UnregisterProtocol("param-override") })
+
+	cli, err := NewClient()
+	require.NoError(t, err)
+	dial := func(t *testing.T, opts ...ReferenceOption) *common.URL {
+		t.Helper()
+		p.captured = nil
+		opts = append(opts,
+			WithProtocol("param-override"),
+			WithURL("param-override://127.0.0.1:20000/example.GreetService?timeout=10s&retries=5&loadbalance=random"),
+			WithFilter("-default"),
+			WithCluster("param-override"),
+		)
+		_, err := cli.Dial("example.GreetService", opts...)
+		require.NoError(t, err)
+		require.NotNil(t, p.captured)
+		return p.captured
+	}
+
+	t.Run("consumer default timeout", func(t *testing.T) {
+		u := dial(t)
+		require.Equal(t, "3s", u.GetParam(constant.TimeoutKey, ""))
+		require.Equal(t, "5", u.GetParam(constant.RetriesKey, ""))
+		require.Equal(t, "random", u.GetParam(constant.LoadbalanceKey, ""))
+	})
+
+	t.Run("explicit reference options", func(t *testing.T) {
+		u := dial(t, WithRequestTimeout(time.Second), WithRetries(0), WithLoadBalance("roundrobin"))
+		require.Equal(t, "1s", u.GetParam(constant.TimeoutKey, ""))
+		require.Equal(t, "0", u.GetParam(constant.RetriesKey, ""))
+		require.Equal(t, "roundrobin", u.GetParam(constant.LoadbalanceKey, ""))
+	})
+}
+
 func TestDialRequestTimeoutDoesNotLeakAcrossDials(t *testing.T) {
 	p := &timeoutCaptureProtocol{}
 	extension.SetProtocol("timeout-leak", func() base.Protocol { return p })
