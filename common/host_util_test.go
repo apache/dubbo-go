@@ -121,6 +121,20 @@ func TestIsMatchGlobPattern(t *testing.T) {
 		{"middle prefix not match", "hello*world", "hi beautiful world", false},
 		{"middle suffix not match", "hello*world", "hello beautiful earth", false},
 		{"middle both not match", "hello*world", "hi earth", false},
+
+		// prefix and suffix must not overlap
+		{"middle overlapping", "a*a", "a", false},
+		{"middle overlapping longer", "ab*bc", "abc", false},
+		{"middle just fits", "ab*bc", "abbc", true},
+
+		// more than one "*"
+		{"multiple wildcards match", "192.168.*.*", "192.168.1.2", true},
+		{"multiple wildcards empty segments", "192.168.*.*", "192.168..", true},
+		{"multiple wildcards missing segment", "192.168.*.*", "192.168.1", false},
+		{"multiple wildcards in order", "a*b*c", "axbyc", true},
+		{"multiple wildcards out of order", "a*b*c", "acb", false},
+		{"repeated wildcard", "hello**world", "helloworld", true},
+		{"repeated wildcard overlapping", "a**a", "a", false},
 	}
 
 	for _, tt := range tests {
