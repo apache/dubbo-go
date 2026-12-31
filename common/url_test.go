@@ -1727,3 +1727,63 @@ func TestCloneThreadSafe(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestURLEqualPreservesInputs(t *testing.T) {
+	a := &URL{Protocol: "dubbo", Ip: "127.0.0.1", Port: "20000", SubURL: &URL{}}
+	a.SubURL.SetParam(constant.InterfaceKey, "demo.Service")
+	b := &URL{Protocol: "dubbo", Ip: "127.0.0.2", Port: "20001", Path: "/demo.Service"}
+	for _, user := range []string{"", "other"} {
+		b.Username = user
+		left, right := a.Key(), b.Key()
+		assert.Equal(t, user == "", a.URLEqual(b))
+		assert.Equal(t, left, a.Key())
+		assert.Equal(t, right, b.Key())
+	}
+}
+
+func TestURLEqualConsistentParams(t *testing.T) {
+	a, b := &URL{}, &URL{}
+	// Neither complete state matches b. Mixing fields from both states would.
+	first := url.Values{constant.GroupKey: {"one"}, constant.VersionKey: {"1"}}
+	second := url.Values{constant.GroupKey: {"two"}, constant.VersionKey: {"2"}}
+	a.ReplaceParams(first)
+	b.ReplaceParams(url.Values{constant.GroupKey: {"one"}, constant.VersionKey: {"2"}})
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				a.ReplaceParams(second)
+				a.ReplaceParams(first)
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	for range 1000 {
+		if a.URLEqual(b) {
+			t.Fatal("matched parameters from different updates")
+		}
+	}
+}
+
+func BenchmarkURLEqual(b *testing.B) {
+	for _, n := range []int{0, 8, 32, 256} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			a := &URL{Protocol: "dubbo", Path: "/demo.Service", Ip: "127.0.0.1", Port: "20000"}
+			for i := range n {
+				a.SetParam("option"+strconv.Itoa(i), "value")
+			}
+			other := a.Clone()
+			other.Port = "20001"
+			b.ReportAllocs()
+			for b.Loop() {
+				if !a.URLEqual(other) {
+					b.Fatal("unexpected mismatch")
+				}
+			}
+		})
+	}
+}
