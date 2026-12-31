@@ -24,6 +24,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -251,6 +252,10 @@ func NewURLWithOptions(opts ...Option) *URL {
 	return newURL
 }
 
+// escapedURLSchemePrefix matches only an explicit leading scheme and its
+// delimiters, including a mixture of literal and escaped separators.
+var escapedURLSchemePrefix = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*)(:|%3[Aa])(/|%2[Ff])(/|%2[Ff])`)
+
 // NewURL will create a new URL
 // the urlString should not be empty
 func NewURL(urlString string, opts ...Option) (*URL, error) {
@@ -273,21 +278,59 @@ func NewURL(urlString string, opts ...Option) (*URL, error) {
 	}
 	urlString = urlStringTrim(urlString)
 
-	rawURLString, err := url.QueryUnescape(urlString)
-	if err != nil {
-		return &s, fmt.Errorf("URL.QueryUnescape(%s),  error{%v}", urlString, err)
+	rawURLString := urlString
+	var err error
+	// Registry URLs can be escaped as a whole with QueryEscape, which escapes
+	// all URL delimiters. Otherwise let Parse and ParseQuery decode each component.
+	wholeURLEncoded := !strings.ContainsAny(rawURLString, ":/?@#")
+	if wholeURLEncoded {
+		rawURLString, err = url.QueryUnescape(rawURLString)
+		if err != nil {
+			return &s, fmt.Errorf("URL.QueryUnescape(%s),  error{%v}", urlString, err)
+		}
+	} else if i := strings.IndexAny(rawURLString, ":%"); i > 0 && !strings.HasPrefix(rawURLString[i:], "://") {
+		// Restore only the scheme delimiters before deciding whether a scheme
+		// is missing. A partially escaped scheme can otherwise parse as a path.
+		rawURLString = escapedURLSchemePrefix.ReplaceAllString(rawURLString, "${1}://")
 	}
 
-	// rawURLString = "//" + rawURLString
+	unprefixedURL := rawURLString
+	var protocolPrefix string
 	if !strings.Contains(rawURLString, "//") {
 		t := URL{}
 		for _, opt := range opts {
 			opt(&t)
 		}
-		rawURLString = t.Protocol + "://" + rawURLString
+		protocolPrefix = t.Protocol + "://"
+		rawURLString = protocolPrefix + rawURLString
 	}
 
 	serviceURL, urlParseErr := url.Parse(rawURLString)
+	if urlParseErr != nil && !wholeURLEncoded {
+		// Keep accepting legacy partially escaped scheme/authority delimiters,
+		// but never unescape the raw path or query as part of this retry.
+		authorityStart := 0
+		if i := strings.Index(unprefixedURL, "://"); i >= 0 && !strings.ContainsAny(unprefixedURL[:i], "/?#") {
+			authorityStart = i + len("://")
+		}
+		authorityEnd := len(unprefixedURL)
+		if i := strings.IndexAny(unprefixedURL[authorityStart:], "/?#"); i >= 0 {
+			authorityEnd = authorityStart + i
+		}
+		prefix := unprefixedURL[:authorityEnd]
+		escapedPrefix := strings.ToLower(prefix)
+		if strings.Contains(escapedPrefix, "%3a") || strings.Contains(escapedPrefix, "%2f") ||
+			strings.Contains(escapedPrefix, "%5b") || strings.Contains(escapedPrefix, "%5d") ||
+			strings.Contains(escapedPrefix, "%40") || strings.Contains(escapedPrefix, "%2c") {
+			if decoded, unescapeErr := url.QueryUnescape(prefix); unescapeErr == nil {
+				rawURLString = decoded + unprefixedURL[authorityEnd:]
+				if !strings.Contains(rawURLString, "//") {
+					rawURLString = protocolPrefix + rawURLString
+				}
+				serviceURL, urlParseErr = url.Parse(rawURLString)
+			}
+		}
+	}
 	if urlParseErr != nil {
 		return &s, fmt.Errorf("URL.Parse(URL string{%s}),  error{%v}", rawURLString, urlParseErr)
 	}
