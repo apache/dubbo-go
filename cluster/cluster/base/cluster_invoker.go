@@ -201,7 +201,19 @@ func (invoker *BaseClusterInvoker) doSelectInvoker(lb loadbalance.LoadBalance, i
 }
 
 func isInvoked(selectedInvoker base.Invoker, invoked []base.Invoker) bool {
-	return slices.Contains(invoked, selectedInvoker)
+	selectedInvoker = originalInvoker(selectedInvoker)
+	return slices.ContainsFunc(invoked, func(invoker base.Invoker) bool {
+		return originalInvoker(invoker) == selectedInvoker
+	})
+}
+
+// originalInvoker returns the invoker behind a router's wrapper. The script router wraps
+// the invokers again on every call, so two wrappers of the same provider are not equal.
+func originalInvoker(invoker base.Invoker) base.Invoker {
+	if wrapper, ok := invoker.(interface{ Unwrap() base.Invoker }); ok {
+		return wrapper.Unwrap()
+	}
+	return invoker
 }
 
 func GetLoadBalance(invoker base.Invoker, methodName string) loadbalance.LoadBalance {

@@ -110,6 +110,12 @@ func (f *scriptInvokerWrapper) Invoke(ctx context.Context, inv base.Invocation) 
 	}
 }
 
+// Unwrap returns the original invoker, so that the cluster can recognize a provider
+// that it has already tried. The wrapper itself is new on every Route() call.
+func (f *scriptInvokerWrapper) Unwrap() base.Invoker {
+	return f.invoker
+}
+
 func (f *scriptInvokerWrapper) setRanMode() {
 	f.isRan = true
 }
