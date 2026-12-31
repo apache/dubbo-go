@@ -106,13 +106,17 @@ func nacosClientPoolKey(kind string, url *common.URL) string {
 	// entry, so the full credential set participates via its opaque id.
 	// Include url.Path so that nacos://host:port/pathA and nacos://host:port/pathB
 	// create separate clients (path becomes ContextPath in ServerConfig).
-	return strings.Join([]string{
+	parts := []string{
 		"dubbo-nacos", kind,
 		server,
 		url.Path,
 		url.GetParam(constant.NacosNamespaceID, ""),
 		credentialID(url),
-	}, "|")
+	}
+	if kind == "naming" {
+		parts = append(parts, strconv.FormatBool(url.GetParamBool(constant.NacosUpdateCacheWhenEmpty, true)))
+	}
+	return strings.Join(parts, "|")
 }
 
 // NewNacosConfigClientByUrl read the config from url and build an instance

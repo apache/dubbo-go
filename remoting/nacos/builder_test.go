@@ -392,3 +392,20 @@ func TestNacosClientPoolKeyDistinguishesByPath(t *testing.T) {
 	// Same path should generate same key
 	assert.Equal(t, keyNacos, key("/nacos"), "same path should create same pool key")
 }
+
+func TestNacosClientPoolKeyUpdateCacheWhenEmpty(t *testing.T) {
+	key := func(kind, value string) string {
+		m := url.Values{}
+		if value != "" {
+			m.Set(constant.NacosUpdateCacheWhenEmpty, value)
+		}
+		u, err := common.NewURL("registry://localhost:8848", common.WithParams(m))
+		require.NoError(t, err)
+		return nacosClientPoolKey(kind, u)
+	}
+
+	assert.NotEqual(t, key("naming", "true"), key("naming", "false"))
+	assert.NotEqual(t, key("naming", ""), key("naming", "false"))
+	assert.Equal(t, key("naming", ""), key("naming", "true"))
+	assert.Equal(t, key("config", "true"), key("config", "false"))
+}
