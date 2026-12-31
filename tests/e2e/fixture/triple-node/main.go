@@ -276,6 +276,7 @@ func main() { //NOSONAR
 		dubbo.WithShutdown(
 			graceful_shutdown.WithTimeout(cfg.shutdownTimeout),
 			graceful_shutdown.WithStepTimeout(cfg.shutdownTimeout),
+			graceful_shutdown.WithNotifyTimeout(time.Second),
 			graceful_shutdown.WithConsumerUpdateWaitTime(0),
 			graceful_shutdown.WithOfflineRequestWindowTimeout(0),
 		),
