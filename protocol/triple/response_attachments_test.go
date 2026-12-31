@@ -43,6 +43,7 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/invocation"
+	"dubbo.apache.org/dubbo-go/v3/protocol/result"
 	tri "dubbo.apache.org/dubbo-go/v3/protocol/triple/triple_protocol"
 )
 
@@ -341,6 +342,85 @@ func TestDubbo3OutgoingMetadataDropsAdaptiveRemaining(t *testing.T) {
 	assert.Equal(t, []string{"kept"}, md.Get("x-request"))
 	assert.Equal(t, []string{"a", "b"}, md.Get("x-list"))
 	assert.Empty(t, md.Get(constant.AdaptiveServiceRemainingKey))
+}
+
+func TestTripleServerUnaryResponseAttachmentsEndToEnd(t *testing.T) {
+	server := newServerForMethodHandlerTest()
+	for _, tc := range []struct {
+		name    string
+		wantErr bool
+	}{
+		{name: "Check"},
+		{name: "Fail", wantErr: true},
+	} {
+		methodName := tc.name
+		wantErr := tc.wantErr
+		procedure := "/test.Service/" + methodName
+		server.registerMethodHandler(procedure, common.MethodInfo{
+			Name: methodName,
+			Type: constant.CallUnary,
+			ReqInitFunc: func() any {
+				return new(emptypb.Empty)
+			},
+		}, &tripleServerTestInvoker{
+			invokeFn: func(ctx context.Context, inv base.Invocation) result.Result {
+				res := &result.RPCResult{
+					Attrs: map[string]any{
+						"resp-one":   "val",
+						"resp-multi": []string{"a", "b"},
+						"resp-omit":  123,
+					},
+				}
+				if wantErr {
+					res.SetError(tri.NewError(tri.CodeInternal, errors.New("unary failed")))
+				} else {
+					res.SetResult(tri.NewResponse(&emptypb.Empty{}))
+				}
+				return res
+			},
+		})
+	}
+
+	mux := http.NewServeMux()
+	for _, methodName := range []string{"Check", "Fail"} {
+		procedure := "/test.Service/" + methodName
+		handler, ok := getServerHandler(server.triServer, procedure)
+		require.True(t, ok)
+		mux.Handle(procedure, handler)
+	}
+
+	httpSrv := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
+	t.Cleanup(httpSrv.Close)
+
+	ti := newTestTripleInvoker(common.NewURLWithOptions(), &clientManager{
+		isIDL:     true,
+		triClient: tri.NewClient(newH2CClient(t), httpSrv.URL+"/test.Service"),
+	})
+
+	for _, tc := range []struct {
+		method  string
+		wantErr bool
+	}{
+		{method: "Check"},
+		{method: "Fail", wantErr: true},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			inv := newUnaryInvocation(tc.method)
+			var trailer http.Header
+			inv.SetAttribute(constant.ResponseTrailerKey, &trailer)
+			res := ti.Invoke(context.Background(), inv)
+			if tc.wantErr {
+				require.Error(t, res.Error())
+			} else {
+				require.NoError(t, res.Error())
+			}
+			assert.Equal(t, []string{"val"}, trailer.Values("Resp-One"))
+			assert.Equal(t, []string{"a", "b"}, trailer.Values("Resp-Multi"))
+			assert.Equal(t, []string{"val"}, res.Attachment("resp-one", nil))
+			assert.Equal(t, []string{"a", "b"}, res.Attachment("resp-multi", nil))
+			assert.NotContains(t, res.Attachments(), "resp-omit")
+		})
+	}
 }
 
 var _ base.Invoker = (*TripleInvoker)(nil)
