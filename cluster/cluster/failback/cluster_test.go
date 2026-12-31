@@ -538,3 +538,34 @@ func TestNewRetryTimerTaskMaxRetries(t *testing.T) {
 		})
 	}
 }
+
+// emptyDirectory lists no invokers but keeps a URL, like a registry
+// directory after all providers deregistered.
+type emptyDirectory struct {
+	url *common.URL
+}
+
+func (d *emptyDirectory) GetURL() *common.URL                 { return d.url }
+func (d *emptyDirectory) IsAvailable() bool                   { return false }
+func (d *emptyDirectory) Destroy()                            {}
+func (d *emptyDirectory) List(base.Invocation) []base.Invoker { return nil }
+func (d *emptyDirectory) Subscribe(*common.URL) error         { return nil }
+
+// With no provider in the directory, Invoke must return the
+// CheckInvokers error instead of an empty success result, and no
+// retry task can be enqueued for a call that never reached a provider.
+func TestFailbackNoProviderReturnsError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	invoker := mock.NewMockInvoker(ctrl)
+	clusterInvoker := registerFailback(invoker).(*failbackClusterInvoker)
+
+	clusterInvoker.Directory = &emptyDirectory{url: failbackUrl}
+
+	res := clusterInvoker.Invoke(context.Background(), &invocation.RPCInvocation{})
+	require.Error(t, res.Error())
+	assert.Nil(t, clusterInvoker.taskList)
+
+	clusterInvoker.Destroy()
+}

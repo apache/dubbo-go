@@ -180,7 +180,7 @@ func (invoker *failbackClusterInvoker) Invoke(ctx context.Context, invocation pr
 			invocation.MethodName(), invoker.GetURL().Service())
 		logger.CtxErrorf(dubboLogger.WithSpanError(ctx, spanErr), "[Cluster][Failback] check invokers failed, method=%s service=%s err=%v",
 			invocation.MethodName(), invoker.GetURL().Service(), err)
-		return &result.RPCResult{}
+		return &result.RPCResult{Err: err}
 	}
 
 	// Get the service loadbalance config
