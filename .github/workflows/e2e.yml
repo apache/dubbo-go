@@ -1,0 +1,100 @@
+name: E2E
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - 'release-*'
+      - 'feature-*'
+    paths-ignore:
+      - '**/*.md'
+      - 'doc/**'
+  pull_request:
+    branches: "*"
+    paths-ignore:
+      - '**/*.md'
+      - 'doc/**'
+  schedule:
+    # 02:00 UTC+8 (Beijing time)
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  e2e-core:
+    name: E2E Core
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Validate E2E Docker Compose config
+        run: docker compose -f tests/e2e/docker/docker-compose.yml --profile zk --profile nacos --profile etcd --profile o11y config -q
+
+      - name: Run Core E2E tests
+        run: make test-e2e-core
+
+  e2e-infra:
+    name: E2E Infra (${{ matrix.infra }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        infra: [zk, nacos, etcd]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Start ${{ matrix.infra }} dependency
+        run: docker compose -f tests/e2e/docker/docker-compose.yml --profile "${{ matrix.infra }}" up -d --wait
+
+      - name: Run ${{ matrix.infra }} E2E tests
+        run: make "test-e2e-${{ matrix.infra }}"
+
+      - name: Stop ${{ matrix.infra }} dependency
+        if: always()
+        run: docker compose -f tests/e2e/docker/docker-compose.yml --profile "${{ matrix.infra }}" down -v
+
+  e2e-o11y:
+    name: E2E Observability Stack
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Start observability stack
+        run: docker compose -f tests/e2e/docker/docker-compose.yml --profile o11y up -d --wait
+
+      - name: Run observability stack E2E tests
+        run: make test-e2e-o11y
+
+      - name: Stop observability stack
+        if: always()
+        run: docker compose -f tests/e2e/docker/docker-compose.yml --profile o11y down -v

@@ -37,6 +37,8 @@ header:
     - '**/*.json'
     - '**/*.properties'
     - '**/*.proto'
+    - '**/*.pb.go'
+    - '**/*.triple.go'
     - '**/*.tpl'
     - '**/go.mod'
     - '**/go.sum'
