@@ -160,18 +160,37 @@ func IsMatchGlobPattern(pattern, value string) bool {
 		return false
 	}
 
-	i := strings.Index(pattern, constant.AnyValue)
-	if i == -1 { // doesn't find "*"
+	segments := strings.Split(pattern, constant.AnyValue)
+	if len(segments) == 1 { // doesn't find "*"
 		return value == pattern
-	} else if i == len(pattern)-1 { // "*" is at the end
-		return strings.HasPrefix(value, pattern[0:i])
-	} else if i == 0 { // "*" is at the beginning
-		return strings.HasSuffix(value, pattern[i+1:])
-	} else { // "*" is in the middle
-		prefix := pattern[0:i]
-		suffix := pattern[i+1:]
-		return strings.HasPrefix(value, prefix) && strings.HasSuffix(value, suffix)
 	}
+
+	// The first segment must be a prefix and the last segment a suffix, and
+	// every segment in between must occur in order. Tracking how much of the
+	// value has been consumed keeps the segments from overlapping: "a*a"
+	// must not match "a" by reusing the same character as prefix and suffix.
+	consumed := 0
+	for i, segment := range segments {
+		switch {
+		case segment == "":
+			// A leading, trailing or repeated "*" matches any text,
+			// including none, so there is nothing to look for.
+		case i == 0:
+			if !strings.HasPrefix(value, segment) {
+				return false
+			}
+			consumed = len(segment)
+		case i == len(segments)-1:
+			return strings.HasSuffix(value[consumed:], segment)
+		default:
+			j := strings.Index(value[consumed:], segment)
+			if j == -1 {
+				return false
+			}
+			consumed += j + len(segment)
+		}
+	}
+	return true
 }
 
 func GetRandomPort(ip string) string {
