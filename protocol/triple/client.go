@@ -57,12 +57,17 @@ import (
 const (
 	httpPrefix  string = "http://"
 	httpsPrefix string = "https://"
+
+	// clientIdleConnTimeout bounds how long an idle HTTP/1.1 or HTTP/2
+	// connection stays open if CloseIdleConnections could not close it while a
+	// stream was still active.
+	clientIdleConnTimeout = 90 * time.Second
 )
 
 // newHTTP2Transport returns the HTTP/2 transport of a Triple client, over
 // TLS when cfg is set and cleartext otherwise. It configures keepalive
-// (ReadIdleTimeout/PingTimeout), TLS and the frame size; all other knobs keep
-// the http2.Transport defaults.
+// (ReadIdleTimeout/PingTimeout), idle connection timeout, TLS and the frame
+// size; all other knobs keep the http2.Transport defaults.
 func newHTTP2Transport(cfg *tls.Config, keepAliveInterval, keepAliveTimeout time.Duration, maxFrameSize uint32) *http2.Transport {
 	return newHTTP2TransportWithDial(cfg, keepAliveInterval, keepAliveTimeout, maxFrameSize, countedDialContext)
 }
@@ -74,38 +79,35 @@ func newHTTP2TransportWithDial(
 	maxFrameSize uint32,
 	dial func(context.Context, string, string) (net.Conn, error),
 ) *http2.Transport {
-	if cfg != nil {
-		return &http2.Transport{
-			TLSClientConfig:  cfg,
-			ReadIdleTimeout:  keepAliveInterval,
-			PingTimeout:      keepAliveTimeout,
-			MaxReadFrameSize: maxFrameSize,
-			DialTLSContext: func(ctx context.Context, network, addr string, tlsConfig *tls.Config) (net.Conn, error) {
-				return dialTLS(ctx, dial, network, addr, tlsConfig)
-			},
-		}
-	}
-	return &http2.Transport{
-		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			return dial(ctx, network, addr)
-		},
-		AllowHTTP:        true,
+	tr := &http2.Transport{
 		ReadIdleTimeout:  keepAliveInterval,
 		PingTimeout:      keepAliveTimeout,
+		IdleConnTimeout:  clientIdleConnTimeout,
 		MaxReadFrameSize: maxFrameSize,
 	}
+	if cfg != nil {
+		tr.TLSClientConfig = cfg
+		tr.DialTLSContext = func(ctx context.Context, network, addr string, tlsConfig *tls.Config) (net.Conn, error) {
+			return dialTLS(ctx, dial, network, addr, tlsConfig)
+		}
+	} else {
+		tr.AllowHTTP = true
+		tr.DialTLSContext = func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			return dial(ctx, network, addr)
+		}
+	}
+	return tr
 }
 
 // clientManager owns the service-level Triple clients used by unary, streaming,
 // and health-check calls for a Reference.
 type clientManager struct {
-	resources    *serialization.Resources
-	releaseCodec func() error
-	isIDL        bool
-	triClient    *tri.Client
-	healthClient *tri.Client
-	// closeTransport, when set, closes the connections of the transport.
-	closeTransport func()
+	resources      *serialization.Resources
+	releaseCodec   func() error
+	isIDL          bool
+	triClient      *tri.Client
+	healthClient   *tri.Client
+	closeTransport func() error
 }
 
 func (cm *clientManager) callUnary(ctx context.Context, method string, req, resp any, responseHeader, responseTrailer *http.Header) error {
@@ -149,13 +151,16 @@ func (cm *clientManager) callBidiStream(ctx context.Context, method string) (any
 }
 
 func (cm *clientManager) close() error {
-	if cm.closeTransport != nil {
-		cm.closeTransport()
-	}
+	var err error
 	if cm.releaseCodec != nil {
-		return cm.releaseCodec()
+		err = cm.releaseCodec()
+	} else {
+		err = cm.resources.Close()
 	}
-	return cm.resources.Close()
+	if cm.closeTransport != nil {
+		err = errors.Join(err, cm.closeTransport())
+	}
+	return err
 }
 
 // newClientManager resolves URL and global Triple settings, then builds the
@@ -280,11 +285,6 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 	}
 
 	// Build the HTTP transport used by the Triple client.
-	var (
-		transport      http.RoundTripper
-		closeTransport func()
-	)
-
 	var callProtocol string
 	if tripleConf != nil && tripleConf.Http3 != nil && tripleConf.Http3.Enable {
 		callProtocol = constant.CallHTTP2AndHTTP3
@@ -293,68 +293,24 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 		callProtocol = constant.CallHTTP2
 	}
 
-	switch callProtocol {
-	case constant.CallHTTP:
-		// Backward compatibility path for callers that still request HTTP/1.1.
-		// Triple itself requires HTTP/2 or HTTP/3 trailer support, so HTTP/1.1
-		// callers use the Triple (connect) protocol, which does not rely on
-		// trailers.
-		transport = &http.Transport{
-			TLSClientConfig: cfg,
-			DialContext:     countedDialContext,
-		}
-		cliOpts = append(cliOpts, tri.WithTriple())
-	case constant.CallHTTP2:
-		pool := newConnectionPool(resolveConnections(url), cfg, keepAliveInterval, keepAliveTimeout, maxFrameSize)
-		transport = pool
-		closeTransport = pool.Close
-	case constant.CallHTTP3:
-		if !tlsFlag {
-			return nil, fmt.Errorf("TRIPLE http3 client must have TLS config, but TLS config is nil")
-		}
-
-		var http3Config *global.Http3Config
-		if tripleConf != nil {
-			http3Config = tripleConf.Http3
-		}
-		quicConfig, configErr := http3config.NewQUICConfig(http3Config, &quic.Config{
-			KeepAlivePeriod: keepAliveInterval,
-			MaxIdleTimeout:  keepAliveTimeout,
-		})
-		if configErr != nil {
-			return nil, configErr
-		}
-
-		transport = &http3.Transport{
-			TLSClientConfig: cfg,
-			QUICConfig:      quicConfig,
-		}
-		logger.Info("[Triple][Client] triple http3 client transport init successfully")
-	case constant.CallHTTP2AndHTTP3:
-		if resolveConnections(url) > 1 {
-			logger.Warnf("[Triple][Client] %s is not supported with HTTP/3 and is ignored for %s",
-				constant.ConnectionsKey, url.Location)
-		}
-		if !tlsFlag {
-			return nil, fmt.Errorf("TRIPLE HTTP/2 and HTTP/3 client must have TLS config, but TLS config is nil")
-		}
-
-		var http3Config *global.Http3Config
-		if tripleConf != nil {
-			http3Config = tripleConf.Http3
-		}
-
-		// Dual transport lets the client negotiate HTTP/2 or HTTP/3 with the
-		// same URL and keepalive settings.
-		dualTransport, configErr := newDualTransport(cfg, http3Config, keepAliveInterval, keepAliveTimeout, maxFrameSize)
-		if configErr != nil {
-			return nil, configErr
-		}
-		transport = dualTransport
-		logger.Info("[Triple][Client] triple HTTP/2 and HTTP/3 client transport init successfully")
-	default:
-		return nil, fmt.Errorf("unsupported http protocol: %s", callProtocol)
+	connections := resolveConnections(url)
+	if callProtocol == constant.CallHTTP2AndHTTP3 && connections > 1 {
+		logger.Warnf("[Triple][Client] %s is not supported with HTTP/3 and is ignored for %s",
+			constant.ConnectionsKey, url.Location)
 	}
+
+	transport, closeTransport, transportOpts, err := buildClientTransport(
+		callProtocol, connections, cfg, tripleConf, keepAliveInterval, keepAliveTimeout, maxFrameSize,
+	)
+	if err != nil {
+		return nil, err
+	}
+	cliOpts = append(cliOpts, transportOpts...)
+	defer func() {
+		if !initialized && closeTransport != nil {
+			_ = closeTransport()
+		}
+	}()
 
 	healthTransport := transport
 	if dt, ok := transport.(*dualTransport); ok {
@@ -395,10 +351,10 @@ func newClientManager(url *common.URL) (*clientManager, error) {
 	return &clientManager{
 		resources:      resources,
 		releaseCodec:   release,
+		closeTransport: closeTransport,
 		isIDL:          isIDL,
 		triClient:      triClient,
 		healthClient:   healthClient,
-		closeTransport: closeTransport,
 	}, nil
 }
 
@@ -427,6 +383,81 @@ func resolveConnections(url *common.URL) int {
 		return maxConnections
 	}
 	return n
+}
+
+func buildClientTransport(
+	callProtocol string,
+	connections int,
+	cfg *tls.Config,
+	tripleConf *global.TripleConfig,
+	keepAliveInterval,
+	keepAliveTimeout time.Duration,
+	maxFrameSize uint32,
+) (http.RoundTripper, func() error, []tri.ClientOption, error) {
+	var http3Config *global.Http3Config
+	if tripleConf != nil {
+		http3Config = tripleConf.Http3
+	}
+
+	switch callProtocol {
+	case constant.CallHTTP:
+		// Backward compatibility path for callers that still request HTTP/1.1.
+		// Triple itself requires HTTP/2 or HTTP/3 trailer support, so HTTP/1.1
+		// callers use the Triple (connect) protocol, which does not rely on
+		// trailers.
+		httpTransport := &http.Transport{
+			TLSClientConfig: cfg,
+			DialContext:     countedDialContext,
+			IdleConnTimeout: clientIdleConnTimeout,
+		}
+		closeTransport := func() error {
+			httpTransport.CloseIdleConnections()
+			return nil
+		}
+		return httpTransport, closeTransport, []tri.ClientOption{tri.WithTriple()}, nil
+	case constant.CallHTTP2:
+		pool := newConnectionPool(connections, cfg, keepAliveInterval, keepAliveTimeout, maxFrameSize)
+		closeTransport := func() error {
+			pool.Close()
+			return nil
+		}
+		return pool, closeTransport, nil, nil
+	case constant.CallHTTP3:
+		if cfg == nil {
+			return nil, nil, nil, fmt.Errorf("TRIPLE http3 client must have TLS config, but TLS config is nil")
+		}
+		quicConfig, err := http3config.NewQUICConfig(http3Config, &quic.Config{
+			KeepAlivePeriod: keepAliveInterval,
+			MaxIdleTimeout:  keepAliveTimeout,
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		http3Transport := &http3.Transport{
+			TLSClientConfig: cfg,
+			QUICConfig:      quicConfig,
+		}
+		logger.Info("[Triple][Client] triple http3 client transport init successfully")
+		return http3Transport, http3Transport.Close, nil, nil
+	case constant.CallHTTP2AndHTTP3:
+		if cfg == nil {
+			return nil, nil, nil, fmt.Errorf("TRIPLE HTTP/2 and HTTP/3 client must have TLS config, but TLS config is nil")
+		}
+		// Dual transport lets the client negotiate HTTP/2 or HTTP/3 with the
+		// same URL and keepalive settings.
+		dt, err := newDualTransport(cfg, http3Config, keepAliveInterval, keepAliveTimeout, maxFrameSize)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		var closeTransport func() error
+		if dual, ok := dt.(*dualTransport); ok {
+			closeTransport = dual.Close
+		}
+		logger.Info("[Triple][Client] triple HTTP/2 and HTTP/3 client transport init successfully")
+		return dt, closeTransport, nil, nil
+	default:
+		return nil, nil, nil, fmt.Errorf("unsupported http protocol: %s", callProtocol)
+	}
 }
 
 func (cm *clientManager) callHealthWatch(ctx context.Context, service string) (*tri.ServerStreamForClient, error) {
