@@ -63,33 +63,34 @@ func TestInitServerTLS(t *testing.T) {
 	}
 
 	t.Run("valid TLS config enables SSLEnabled and TLSBuilder", func(t *testing.T) {
-		srvConf = GetDefaultServerConfig()
+		SetServerConfig(*GetDefaultServerConfig())
 		url := newURL()
 		url.SetAttribute(constant.TLSConfigKey, &global.TLSConfig{
 			TLSCertFile: "/path/to/server.crt",
 			TLSKeyFile:  "/path/to/server.key",
 		})
 		initServer(url)
-		assert.True(t, srvConf.SSLEnabled)
-		assert.NotNil(t, srvConf.TLSBuilder)
+		cfg := GetServerConfig()
+		assert.True(t, cfg.SSLEnabled)
+		assert.NotNil(t, cfg.TLSBuilder)
 	})
 
 	t.Run("invalid TLS config keeps TLS disabled", func(t *testing.T) {
-		srvConf = GetDefaultServerConfig()
+		SetServerConfig(*GetDefaultServerConfig())
 		url := newURL()
 		url.SetAttribute(constant.TLSConfigKey, &global.TLSConfig{
 			TLSCertFile: "",
 			TLSKeyFile:  "",
 		})
 		initServer(url)
-		assert.False(t, srvConf.SSLEnabled)
+		assert.False(t, GetServerConfig().SSLEnabled)
 	})
 
 	t.Run("wrong TLSConfigKey type returns early without panic", func(t *testing.T) {
-		srvConf = GetDefaultServerConfig()
+		SetServerConfig(*GetDefaultServerConfig())
 		url := newURL()
 		url.SetAttribute(constant.TLSConfigKey, "not a *global.TLSConfig")
 		initServer(url)
-		assert.False(t, srvConf.SSLEnabled)
+		assert.False(t, GetServerConfig().SSLEnabled)
 	})
 }

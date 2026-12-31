@@ -68,35 +68,27 @@ func (p *RpcClientPackageHandler) Read(ss getty.Session, data []byte) (any, int,
 
 // Write send the data to server
 func (p *RpcClientPackageHandler) Write(ss getty.Session, pkg any) ([]byte, error) {
-	req, ok := pkg.(*remoting.Request)
-	maxBufLength := clientConf.GettySessionParam.MaxMsgLen + impl.HEADER_LENGTH
-	if ok {
-		buf, err := (p.client.codec).EncodeRequest(req)
-		if err != nil {
-			logger.Warnf("[Remoting][Getty] binary.Write(req=%#v) = err=%#v", req, perrors.WithStack(err))
-			return nil, perrors.WithStack(err)
-		}
-		bufLength := buf.Len()
-		if bufLength > maxBufLength {
-			logger.Errorf("[Remoting][Getty] data length %d too large, max payload=%d", bufLength-impl.HEADER_LENGTH, clientConf.GettySessionParam.MaxMsgLen)
-			return nil, fmt.Errorf("data length %d too large, max payload %d", bufLength-impl.HEADER_LENGTH, clientConf.GettySessionParam.MaxMsgLen)
-		}
-		return buf.Bytes(), nil
+	maxMsgLen := p.client.conf.GettySessionParam.MaxMsgLen
+	if req, ok := pkg.(*remoting.Request); ok {
+		return encodeChecked(func() ([]byte, error) {
+			buf, err := (p.client.codec).EncodeRequest(req)
+			if err != nil {
+				logger.Warnf("[Remoting][Getty] binary.Write(req=%#v) = err=%#v", req, perrors.WithStack(err))
+				return nil, perrors.WithStack(err)
+			}
+			return buf.Bytes(), nil
+		}, maxMsgLen)
 	}
 
-	res, ok := pkg.(*remoting.Response)
-	if ok {
-		buf, err := (p.client.codec).EncodeResponse(res)
-		if err != nil {
-			logger.Warnf("[Remoting][Getty] binary.Write(res=%#v) = err=%#v", res, perrors.WithStack(err))
-			return nil, perrors.WithStack(err)
-		}
-		bufLength := buf.Len()
-		if bufLength > maxBufLength {
-			logger.Errorf("[Remoting][Getty] data length %d too large, max payload=%d", bufLength-impl.HEADER_LENGTH, clientConf.GettySessionParam.MaxMsgLen)
-			return nil, fmt.Errorf("data length %d too large, max payload %d", bufLength-impl.HEADER_LENGTH, clientConf.GettySessionParam.MaxMsgLen)
-		}
-		return buf.Bytes(), nil
+	if res, ok := pkg.(*remoting.Response); ok {
+		return encodeChecked(func() ([]byte, error) {
+			buf, err := (p.client.codec).EncodeResponse(res)
+			if err != nil {
+				logger.Warnf("[Remoting][Getty] binary.Write(res=%#v) = err=%#v", res, perrors.WithStack(err))
+				return nil, perrors.WithStack(err)
+			}
+			return buf.Bytes(), nil
+		}, maxMsgLen)
 	}
 
 	logger.Errorf("[Remoting][Getty] illegal pkg=%+v", pkg)
@@ -130,37 +122,41 @@ func (p *RpcServerPackageHandler) Read(ss getty.Session, data []byte) (any, int,
 
 // Write send the data to client
 func (p *RpcServerPackageHandler) Write(ss getty.Session, pkg any) ([]byte, error) {
-	res, ok := pkg.(*remoting.Response)
-	maxBufLength := srvConf.GettySessionParam.MaxMsgLen + impl.HEADER_LENGTH
-	if ok {
-		buf, err := (p.server.codec).EncodeResponse(res)
-		if err != nil {
-			logger.Warnf("[Remoting][Getty] binary.Write(res=%#v) = err=%#v", res, perrors.WithStack(err))
-			return nil, perrors.WithStack(err)
-		}
-		bufLength := buf.Len()
-		if bufLength > maxBufLength {
-			logger.Errorf("[Remoting][Getty] data length %d too large, max payload=%d", bufLength-impl.HEADER_LENGTH, srvConf.GettySessionParam.MaxMsgLen)
-			return nil, fmt.Errorf("data length %d too large, max payload %d", bufLength-impl.HEADER_LENGTH, srvConf.GettySessionParam.MaxMsgLen)
-		}
-		return buf.Bytes(), nil
+	maxMsgLen := p.server.conf.GettySessionParam.MaxMsgLen
+	if res, ok := pkg.(*remoting.Response); ok {
+		return encodeChecked(func() ([]byte, error) {
+			buf, err := (p.server.codec).EncodeResponse(res)
+			if err != nil {
+				logger.Warnf("[Remoting][Getty] binary.Write(res=%#v) = err=%#v", res, perrors.WithStack(err))
+				return nil, perrors.WithStack(err)
+			}
+			return buf.Bytes(), nil
+		}, maxMsgLen)
 	}
 
-	req, ok := pkg.(*remoting.Request)
-	if ok {
-		buf, err := (p.server.codec).EncodeRequest(req)
-		if err != nil {
-			logger.Warnf("[Remoting][Getty] binary.Write(req=%#v) = err=%#v", req, perrors.WithStack(err))
-			return nil, perrors.WithStack(err)
-		}
-		bufLength := buf.Len()
-		if bufLength > maxBufLength {
-			logger.Errorf("[Remoting][Getty] data length %d too large, max payload=%d", bufLength-impl.HEADER_LENGTH, srvConf.GettySessionParam.MaxMsgLen)
-			return nil, fmt.Errorf("data length %d too large, max payload %d", bufLength-impl.HEADER_LENGTH, srvConf.GettySessionParam.MaxMsgLen)
-		}
-		return buf.Bytes(), nil
+	if req, ok := pkg.(*remoting.Request); ok {
+		return encodeChecked(func() ([]byte, error) {
+			buf, err := (p.server.codec).EncodeRequest(req)
+			if err != nil {
+				logger.Warnf("[Remoting][Getty] binary.Write(req=%#v) = err=%#v", req, perrors.WithStack(err))
+				return nil, perrors.WithStack(err)
+			}
+			return buf.Bytes(), nil
+		}, maxMsgLen)
 	}
 
 	logger.Errorf("[Remoting][Getty] illegal pkg=%+v, type=%+v", pkg, reflect.TypeOf(pkg))
 	return nil, errors.New("invalid rpc response")
+}
+
+func encodeChecked(encode func() ([]byte, error), maxMsgLen int) ([]byte, error) {
+	data, err := encode()
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxMsgLen+impl.HEADER_LENGTH {
+		logger.Errorf("[Remoting][Getty] data length %d too large, max payload=%d", len(data)-impl.HEADER_LENGTH, maxMsgLen)
+		return nil, fmt.Errorf("data length %d too large, max payload %d", len(data)-impl.HEADER_LENGTH, maxMsgLen)
+	}
+	return data, nil
 }
