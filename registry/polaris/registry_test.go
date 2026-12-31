@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -30,6 +31,9 @@ import (
 )
 
 import (
+	gxset "github.com/dubbogo/gost/container/set"
+	"github.com/dubbogo/gost/gof/observer"
+
 	"github.com/golang/protobuf/ptypes/wrappers"
 
 	api "github.com/polarismesh/polaris-go"
@@ -1982,4 +1986,70 @@ func newPolarisTestInstance(id string, host string, port uint32, serviceName str
 		&model.ServiceKey{Namespace: testPolarisNamespace, Service: serviceName},
 		local.NewInstanceLocalValue(),
 	)
+}
+
+type recordingInstancesListener struct {
+	registry.ServiceInstancesChangedListener
+	serviceName string
+	hosts       chan []string
+}
+
+func (l *recordingInstancesListener) GetServiceNames() *gxset.HashSet {
+	return gxset.NewSet(l.serviceName)
+}
+
+func (l *recordingInstancesListener) OnEvent(e observer.Event) error {
+	hosts := []string{}
+	for _, instance := range e.(*registry.ServiceInstancesChangedEvent).Instances {
+		hosts = append(hosts, instance.GetHost())
+	}
+	l.hosts <- hosts
+	return nil
+}
+
+func TestPolarisServiceDiscoveryListenerGetsAllInstances(t *testing.T) {
+	serviceName := "test-app"
+	instanceA := newPolarisTestInstance("instance-a", "10.0.0.1", 20001, serviceName, true)
+	instanceB := newPolarisTestInstance("instance-b", "10.0.0.2", 20002, serviceName, true)
+	consumer := newGatedPolarisConsumer()
+	discovery := &polarisServiceDiscovery{
+		namespace: testPolarisNamespace,
+		consumer:  consumer,
+		watchers:  make(map[string]*PolarisServiceWatcher),
+	}
+	listener := &recordingInstancesListener{serviceName: serviceName, hosts: make(chan []string, 1)}
+	if err := discovery.AddListener(listener); err != nil {
+		t.Fatalf("AddListener() error = %v", err)
+	}
+
+	events := make(chan model.SubScribeEvent)
+	<-consumer.watchRequests
+	consumer.watchResults <- gatedPolarisWatchResult{response: &model.WatchServiceResponse{
+		EventChannel:        events,
+		GetAllInstancesResp: &model.InstancesResponse{Instances: []model.Instance{instanceA}},
+	}}
+
+	assertHosts := func(step string, want ...string) {
+		t.Helper()
+		select {
+		case got := <-listener.hosts:
+			if !slices.Equal(got, want) {
+				t.Errorf("%s: listener got hosts %v, want %v", step, got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: listener was not notified", step)
+		}
+	}
+
+	assertHosts("snapshot", "10.0.0.1")
+	events <- &model.InstanceEvent{AddEvent: &model.InstanceAddEvent{Instances: []model.Instance{instanceB}}}
+	assertHosts("add B", "10.0.0.1", "10.0.0.2")
+	events <- &model.InstanceEvent{UpdateEvent: &model.InstanceUpdateEvent{
+		UpdateList: []model.OneInstanceUpdate{{Before: instanceB, After: instanceB}},
+	}}
+	assertHosts("update B", "10.0.0.1", "10.0.0.2")
+	events <- &model.InstanceEvent{DeleteEvent: &model.InstanceDeleteEvent{Instances: []model.Instance{instanceB}}}
+	assertHosts("delete B", "10.0.0.1")
+	events <- &model.InstanceEvent{DeleteEvent: &model.InstanceDeleteEvent{Instances: []model.Instance{instanceA}}}
+	assertHosts("delete A")
 }

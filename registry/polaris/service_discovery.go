@@ -254,7 +254,11 @@ func (polaris *polarisServiceDiscovery) AddListener(listener registry.ServiceIns
 			return err
 		}
 
-		watcher.AddSubscriber(func(et remoting.EventType, instances []model.Instance) {
+		watcher.AddSubscriber(func(remoting.EventType, []model.Instance) {
+			// A watch event only carries the changed instances, but the listener replaces
+			// its whole list. The watcher has already applied the event and holds its lock
+			// here, so pass all the current instances instead.
+			instances := copyInstances(watcher.currentInstances)
 			dubboInstances := make([]registry.ServiceInstance, 0, len(instances))
 			for _, instance := range instances {
 				dubboInstances = append(dubboInstances, &registry.DefaultServiceInstance{
