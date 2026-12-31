@@ -397,7 +397,8 @@ func (svcOpts *ServiceOptions) getUrlMap() url.Values {
 	urlMap.Set(constant.OwnerKey, app.Owner)
 	urlMap.Set(constant.EnvironmentKey, app.Environment)
 	//issue #2864  nacos client add weight
-	urlMap.Set(constant.WeightKey, strconv.FormatInt(svcOpts.Provider.Weight, 10))
+	// Publish 0 when unset so older providers retain traffic during an upgrade.
+	urlMap.Set(constant.WeightKey, strconv.FormatInt(svcConf.Weight, 10))
 
 	//filter
 	filters := svcConf.Filter
@@ -457,7 +458,9 @@ func (svcOpts *ServiceOptions) getUrlMap() url.Values {
 		prefix := "methods." + v.Name + "."
 		urlMap.Set(prefix+constant.LoadbalanceKey, v.LoadBalance)
 		urlMap.Set(prefix+constant.RetriesKey, v.Retries)
-		urlMap.Set(prefix+constant.WeightKey, strconv.FormatInt(v.Weight, 10))
+		if v.Weight > 0 {
+			urlMap.Set(prefix+constant.WeightKey, strconv.FormatInt(v.Weight, 10))
+		}
 
 		urlMap.Set(prefix+constant.TPSLimitStrategyKey, v.TpsLimitStrategy)
 		urlMap.Set(prefix+constant.TPSLimitIntervalKey, v.TpsLimitInterval)
