@@ -25,6 +25,8 @@ MAKEFLAGS += --no-print-directory
 
 CLI_DIR = tools/dubbogo-cli
 IMPORTS_FORMATTER_DIR = tools/imports-formatter
+E2E_DIR = tests/e2e
+CODEC_PLUGIN_DIR = tests/codec-plugin
 
 GO ?= go
 TOOLS_DIR ?= .tools
@@ -63,7 +65,7 @@ MODERNIZE_STAMP := $(TOOLS_BIN)/.modernize-$(MODERNIZE_VERSION)
 GO_ENV := $(strip $(if $(GOOS),GOOS=$(GOOS)) $(if $(GOARCH),GOARCH=$(GOARCH)) $(if $(CGO_ENABLED),CGO_ENABLED=$(CGO_ENABLED)))
 GO_RUN = $(GO_ENV) $(GO)
 
-.PHONY: help build test test-race fmt check-fmt clean lint tools
+.PHONY: help build test test-race test-e2e-core test-e2e-zk test-e2e-nacos test-e2e-etcd test-e2e-o11y fmt check-fmt clean lint tools
 
 help: ## Show available commands
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target>\n\nTargets:\n"} /^[a-zA-Z0-9_.-]+:.*##/ {printf "  %-22s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -79,6 +81,22 @@ test: clean ## Run unit tests and write the root coverage profile
 test-race: clean ## Run unit tests with the race detector
 	$(GO_RUN) test ./... -race -skip '^($(subst $(space),|,$(RACE_SKIP_TESTS)))$$' -coverprofile=$(CURDIR)/$(COVERAGE_FILE) -covermode=atomic
 	cd $(CLI_DIR) && $(GO_RUN) test ./... -race
+
+test-e2e-core: ## Run Tier 1 E2E tests (zero Docker, zero Java) and codec-plugin tests
+	cd $(E2E_DIR) && $(GO_RUN) test -tags e2e ./core/... -count=1 -v -timeout 10m
+	cd $(CODEC_PLUGIN_DIR) && $(GO_RUN) test ./... -count=1 -v -timeout 5m
+
+test-e2e-zk: ## Run Tier 2 ZooKeeper E2E tests (requires ZooKeeper on E2E_ZK_ADDR or 127.0.0.1:2181)
+	cd $(E2E_DIR) && $(GO_RUN) test -tags e2e_zk ./infra/... -count=1 -v -timeout 10m
+
+test-e2e-nacos: ## Run Tier 2 Nacos E2E tests (requires Nacos on E2E_NACOS_ADDR or 127.0.0.1:8848)
+	cd $(E2E_DIR) && $(GO_RUN) test -tags e2e_nacos ./infra/... -count=1 -v -timeout 10m
+
+test-e2e-etcd: ## Run Tier 2 Etcd E2E tests (requires Etcd on E2E_ETCD_ADDR or 127.0.0.1:2379)
+	cd $(E2E_DIR) && $(GO_RUN) test -tags e2e_etcd ./infra/... -count=1 -v -timeout 10m
+
+test-e2e-o11y: ## Run Tier 2 Observability Stack E2E tests (requires OTel Collector, Prometheus, and Jaeger)
+	cd $(E2E_DIR) && $(GO_RUN) test -tags e2e_o11y ./infra/... -count=1 -v -timeout 10m
 
 fmt: $(MODERNIZE_STAMP) $(IMPORTS_FORMATTER_STAMP) ## Format Go code and modernize syntax
 	# Replace interface{} with any and apply the repository's import grouping rules.
