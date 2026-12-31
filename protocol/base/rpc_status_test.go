@@ -482,6 +482,138 @@ func TestRPCStatusGetters(t *testing.T) {
 	assert.Positive(t, timestamp)
 }
 
+type noURLAccessInvoker struct{ Invoker }
+
+func (noURLAccessInvoker) GetURL() *common.URL {
+	panic("empty blacklist should not inspect invokers")
+}
+
+func TestPreferHealthyInvokersEmptyBlacklist(t *testing.T) {
+	CleanAllStatus()
+	input := []Invoker{noURLAccessInvoker{}}
+	got, all := PreferHealthyInvokers(input)
+	assert.False(t, all)
+	assert.Same(t, &input[0], &got[0])
+	assert.Zero(t, testing.AllocsPerRun(100, func() {
+		PreferHealthyInvokers(input)
+	}))
+}
+
+func TestPreferHealthyInvokers(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	otherURL, err := common.NewURL("dubbo://localhost:20001/com.ikurento.user.UserProvider")
+	require.NoError(t, err)
+	old, replacement := NewBaseInvoker(url), NewBaseInvoker(url)
+	other := NewBaseInvoker(otherURL)
+	SetInvokerUnhealthyStatus(old)
+
+	got, all := PreferHealthyInvokers(nil)
+	assert.Nil(t, got)
+	assert.False(t, all)
+
+	// The old entry does not exclude a replacement with the same key.
+	input := []Invoker{replacement, other}
+	got, all = PreferHealthyInvokers(input)
+	assert.False(t, all)
+	assert.Same(t, &input[0], &got[0])
+	assert.Same(t, replacement, got[0])
+
+	input = []Invoker{other, old, replacement}
+	got, all = PreferHealthyInvokers(input)
+	assert.False(t, all)
+	require.Len(t, got, 2)
+	assert.Same(t, other, got[0])
+	assert.Same(t, replacement, got[1])
+	assert.Same(t, old, input[1])
+	assert.False(t, GetInvokerHealthyStatus(old))
+
+	SetInvokerUnhealthyStatus(replacement)
+	got, all = PreferHealthyInvokers(input)
+	assert.False(t, all)
+	require.Len(t, got, 2)
+	assert.Same(t, old, got[1])
+
+	SetInvokerUnhealthyStatus(other)
+	input = []Invoker{other, replacement}
+	got, all = PreferHealthyInvokers(input)
+	assert.True(t, all)
+	require.Len(t, got, len(input))
+	assert.Same(t, &input[0], &got[0])
+}
+
+type nilURLCandidate struct{ Invoker }
+
+func (nilURLCandidate) GetURL() *common.URL { return nil }
+
+func TestPreferHealthyInvokersValueTypes(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	value := struct{ *BaseInvoker }{NewBaseInvoker(url)}
+	uncomparable := struct {
+		*BaseInvoker
+		data []byte
+	}{BaseInvoker: NewBaseInvoker(url)}
+	SetInvokerUnhealthyStatus(value)
+	got, all := PreferHealthyInvokers([]Invoker{value, nilURLCandidate{}})
+	assert.False(t, all)
+	assert.Equal(t, []Invoker{nilURLCandidate{}}, got)
+
+	SetInvokerUnhealthyStatus(uncomparable)
+	got, all = PreferHealthyInvokers([]Invoker{uncomparable})
+	assert.False(t, all)
+	assert.Len(t, got, 1)
+}
+
+func TestPreferHealthyInvokersConcurrentReplacement(t *testing.T) {
+	t.Cleanup(CleanAllStatus)
+	url, err := common.NewURL(mockCommonDubboUrl)
+	require.NoError(t, err)
+	old, replacement := NewBaseInvoker(url), NewBaseInvoker(url)
+	input := []Invoker{old, replacement}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 10 {
+			SetInvokerUnhealthyStatus(old)
+			SetInvokerUnhealthyStatus(replacement)
+			RemoveInvokerUnhealthyStatus(replacement)
+		}
+	})
+	for range 4 {
+		wg.Go(func() {
+			for range 100 {
+				got, _ := PreferHealthyInvokers(input)
+				if len(got) == 0 {
+					t.Error("lost all candidates during replacement")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	assert.Same(t, old, input[0])
+	assert.Same(t, replacement, input[1])
+	assert.Zero(t, blackListSize.Load())
+}
+
+func BenchmarkPreferHealthyInvokersEmptyBlacklist(b *testing.B) {
+	CleanAllStatus()
+	for _, size := range []int{1, 2, 10, 100, 1000} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			input := make([]Invoker, size)
+			for i := range input {
+				input[i] = noURLAccessInvoker{}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				PreferHealthyInvokers(input)
+			}
+		})
+	}
+}
+
 func TestInvokerBlackList(t *testing.T) {
 	defer CleanAllStatus()
 

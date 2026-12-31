@@ -20,7 +20,9 @@ package forking
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -47,6 +49,35 @@ type contextTestInvoker struct {
 
 func (invoker *contextTestInvoker) Invoke(ctx context.Context, _ base.Invocation) result.Result {
 	return invoker.invoke(ctx)
+}
+
+func TestForkingBlacklistDoesNotDuplicateHealthyProvider(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(base.CleanAllStatus)
+		u, err := common.NewURL("dubbo://127.0.0.1:20000/test.Service?forks=2&loadbalance=roundrobin")
+		require.NoError(t, err)
+		var calls, skipped atomic.Int32
+		// Fail every branch so Invoke waits for all calls before we count them.
+		failure := errors.New("fork failed")
+		healthy := &contextTestInvoker{BaseInvoker: base.NewBaseInvoker(u), invoke: func(context.Context) result.Result {
+			calls.Add(1)
+			return &result.RPCResult{Err: failure}
+		}}
+		otherURL := u.Clone()
+		otherURL.Port = "20001"
+		other := &contextTestInvoker{BaseInvoker: base.NewBaseInvoker(otherURL), invoke: func(context.Context) result.Result {
+			skipped.Add(1)
+			return &result.RPCResult{Err: failure}
+		}}
+		other.SetAvailable(false)
+		base.SetInvokerUnhealthyStatus(other)
+		dir := static.NewDirectory([]base.Invoker{healthy, other})
+		res := newForkingClusterInvoker(dir).Invoke(t.Context(), invocation.NewRPCInvocation("Call", nil, nil))
+		require.ErrorIs(t, res.Error(), failure)
+		synctest.Wait()
+		assert.EqualValues(t, 1, calls.Load())
+		assert.Zero(t, skipped.Load())
+	})
 }
 
 func TestForkingInvokeCancelsOutstandingCalls(t *testing.T) {

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 )
 
 import (
@@ -176,7 +177,94 @@ func TestDoSelectBlacklistsUnavailableInvoker(t *testing.T) {
 	assert.False(t, protocolbase.GetInvokerHealthyStatus(first))
 }
 
+type recordingBalance struct {
+	pools [][]protocolbase.Invoker
+}
+
+func (lb *recordingBalance) Select(pool []protocolbase.Invoker, _ protocolbase.Invocation) protocolbase.Invoker {
+	lb.pools = append(lb.pools, pool)
+	return pool[0]
+}
+
+func TestDoSelectExcludesBlacklistedBeforeLoadBalance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(protocolbase.CleanAllStatus)
+		var pool []protocolbase.Invoker
+		for i := range 3 {
+			url, _ := common.NewURL(fmt.Sprintf(baseClusterInvokerFormat, i))
+			pool = append(pool, protocolbase.NewBaseInvoker(url))
+		}
+		first := pool[0].(*protocolbase.BaseInvoker)
+		first.SetAvailable(false)
+		protocolbase.SetInvokerUnhealthyStatus(first)
+		cluster := NewBaseClusterInvoker(newMockDirectory(pool))
+		call := invocation.NewRPCInvocation(baseClusterInvokerMethodName, nil, nil)
+		lb := &recordingBalance{}
+
+		got := cluster.DoSelect(lb, call, pool, nil)
+		assert.Same(t, pool[1], got)
+		assert.Equal(t, [][]protocolbase.Invoker{pool[1:]}, lb.pools)
+		// Exhausting the healthy subset can reuse a peer, but must not
+		// put the blacklisted peer back into the reselect pool.
+		lb.pools = nil
+		got = cluster.DoSelect(lb, call, pool, pool[1:])
+		assert.Same(t, pool[1], got)
+		assert.Equal(t, [][]protocolbase.Invoker{pool[1:], pool[2:]}, lb.pools)
+		synctest.Wait()
+
+		first.SetAvailable(true)
+		protocolbase.TryRefreshBlackList()
+		assert.Same(t, first, cluster.DoSelect(lb, call, pool, nil))
+	})
+}
+
+func TestDoSelectBlacklistAndSticky(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		availableCheck bool
+		blacklisted    []int
+		want           int
+		wantSticky     bool
+	}{
+		{"skip sticky", true, []int{0}, 1, true},
+		{"keep sticky and refresh others", true, []int{1}, 0, true},
+		{"all blacklisted", true, []int{0, 1}, 1, false},
+		{"check disabled", false, []int{1}, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				t.Cleanup(protocolbase.CleanAllStatus)
+				var pool []protocolbase.Invoker
+				for i := range 2 {
+					url, _ := common.NewURL(fmt.Sprintf(baseClusterInvokerFormat, i))
+					url.SetParam("sticky", "true")
+					pool = append(pool, protocolbase.NewBaseInvoker(url))
+				}
+				cluster := NewBaseClusterInvoker(newMockDirectory(pool))
+				cluster.AvailableCheck = tc.availableCheck
+				cluster.setStickyInvoker(pool[0])
+				// These peers are available again but haven't been probed yet.
+				for _, index := range tc.blacklisted {
+					protocolbase.SetInvokerUnhealthyStatus(pool[index])
+				}
+				call := invocation.NewRPCInvocation(baseClusterInvokerMethodName, nil, nil)
+				got := cluster.DoSelect(firstInvokerLoadBalance{}, call,
+					[]protocolbase.Invoker{pool[1], pool[0]}, nil)
+				assert.Same(t, pool[tc.want], got)
+				if tc.wantSticky {
+					assert.Same(t, got, cluster.getStickyInvoker())
+				} else {
+					assert.Nil(t, cluster.getStickyInvoker())
+				}
+				synctest.Wait()
+				assert.Empty(t, protocolbase.GetBlackListInvokers(2))
+			})
+		})
+	}
+}
+
 func BenchmarkDoSelectEmptyBlacklist(b *testing.B) {
+	b.ReportAllocs()
 	protocolbase.CleanAllStatus()
 	firstURL, _ := common.NewURL(fmt.Sprintf(baseClusterInvokerFormat, 1))
 	secondURL, _ := common.NewURL(fmt.Sprintf(baseClusterInvokerFormat, 2))

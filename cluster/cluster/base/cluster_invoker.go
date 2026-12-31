@@ -135,8 +135,15 @@ func (invoker *BaseClusterInvoker) DoSelect(lb loadbalance.LoadBalance, invocati
 	// Get the service method sticky config if have
 	sticky = url.GetMethodParamBool(invocation.MethodName(), constant.StickyKey, sticky)
 
+	var allBlacklisted bool
+	if invoker.AvailableCheck {
+		invokers, allBlacklisted = base.PreferHealthyInvokers(invokers)
+	}
+	base.TryRefreshBlackListAsync()
+
+	// During fallback the original slice still contains the blacklisted peer.
 	stickyInvoker := invoker.getStickyInvoker()
-	if stickyInvoker != nil && !isInvoked(stickyInvoker, invokers) {
+	if stickyInvoker != nil && (allBlacklisted || !isInvoked(stickyInvoker, invokers)) {
 		invoker.setStickyInvoker(nil)
 		stickyInvoker = nil
 	}
@@ -148,7 +155,7 @@ func (invoker *BaseClusterInvoker) DoSelect(lb loadbalance.LoadBalance, invocati
 	}
 
 	selectedInvoker = invoker.doSelectInvoker(lb, invocation, invokers, invoked)
-	if sticky {
+	if sticky && !allBlacklisted {
 		invoker.setStickyInvoker(selectedInvoker)
 	}
 	return selectedInvoker
@@ -158,7 +165,6 @@ func (invoker *BaseClusterInvoker) doSelectInvoker(lb loadbalance.LoadBalance, i
 	if len(invokers) == 0 {
 		return nil
 	}
-	base.TryRefreshBlackListAsync()
 	if len(invokers) == 1 {
 		if invokers[0].IsAvailable() {
 			return invokers[0]
