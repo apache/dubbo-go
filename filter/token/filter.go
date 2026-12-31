@@ -28,6 +28,7 @@ import (
 import (
 	"dubbo.apache.org/dubbo-go/v3/common/constant"
 	"dubbo.apache.org/dubbo-go/v3/common/extension"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/filter"
 	"dubbo.apache.org/dubbo-go/v3/protocol/base"
 	"dubbo.apache.org/dubbo-go/v3/protocol/result"
@@ -66,6 +67,7 @@ func (f *tokenFilter) Invoke(ctx context.Context, invoker base.Invoker, invocati
 		var remoteTkn string
 		remoteTknIface, exist := attas[constant.TokenKey]
 		if !exist || remoteTknIface == nil {
+			rpcerror.RecordServiceError(ctx, invocation)
 			return &result.RPCResult{Err: fmt.Errorf(InValidTokenFormat, invoker, invocation.MethodName())}
 		}
 		switch remoteTknIface := remoteTknIface.(type) {
@@ -76,16 +78,19 @@ func (f *tokenFilter) Invoke(ctx context.Context, invoker base.Invoker, invocati
 			// deal with triple protocol
 			remoteTkns := remoteTknIface
 			if len(remoteTkns) != 1 {
+				rpcerror.RecordServiceError(ctx, invocation)
 				return &result.RPCResult{Err: fmt.Errorf(InValidTokenFormat, invoker, invocation.MethodName())}
 			}
 			remoteTkn = remoteTkns[0]
 		default:
+			rpcerror.RecordServiceError(ctx, invocation)
 			return &result.RPCResult{Err: fmt.Errorf(InValidTokenFormat, invoker, invocation.MethodName())}
 		}
 
 		if strings.EqualFold(invokerTkn, remoteTkn) {
 			return invoker.Invoke(ctx, invocation)
 		}
+		rpcerror.RecordServiceError(ctx, invocation)
 		return &result.RPCResult{Err: fmt.Errorf(InValidTokenFormat, invoker, invocation.MethodName())}
 	}
 

@@ -156,7 +156,7 @@ func doHandleRequest(rpcInvocation *invocation.RPCInvocation) result.RPCResult {
 	if exporter == nil {
 		err := fmt.Errorf("don't have this exporter, key: %s", rpcInvocation.ServiceKey())
 		logger.Errorf("[Dubbo] decode failed, err=%v", err)
-		result.Err = err
+		result.Err = &serviceError{cause: err}
 		// reply(session, p, hessian.PackageResponse)
 		return result
 	}
@@ -183,7 +183,7 @@ func doHandleRequest(rpcInvocation *invocation.RPCInvocation) result.RPCResult {
 		}
 		result.Attrs = invokeResult.Attachments()
 	} else {
-		result.Err = fmt.Errorf("don't have the invoker, key: %s", rpcInvocation.ServiceKey())
+		result.Err = &serviceError{cause: fmt.Errorf("don't have the invoker, key: %s", rpcInvocation.ServiceKey())}
 	}
 	return result
 }

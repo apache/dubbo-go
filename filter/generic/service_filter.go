@@ -72,18 +72,21 @@ func (f *genericServiceFilter) Invoke(ctx context.Context, invoker base.Invoker,
 
 	_, g, err := resolveGenericInvocationGeneralizer(inv)
 	if err != nil {
+		rpcerror.RecordServiceError(ctx, inv)
 		return &result.RPCResult{Err: err}
 	}
 
 	// get real invocation info from the generic invocation
 	mtdName, ok := inv.Arguments()[0].(string)
 	if !ok {
+		rpcerror.RecordServiceError(ctx, inv)
 		return &result.RPCResult{Err: fmt.Errorf("$invoke: arg[0] must be string, got %T", inv.Arguments()[0])}
 	}
 	// types are not required in dubbo-go, for dubbo-go client to dubbo-go server, types could be nil
 	types := inv.Arguments()[1]
 	args, ok := inv.Arguments()[2].([]hessian.Object)
 	if !ok {
+		rpcerror.RecordServiceError(ctx, inv)
 		return &result.RPCResult{Err: fmt.Errorf("$invoke: arg[2] must be []hessian.Object, got %T", inv.Arguments()[2])}
 	}
 
@@ -94,6 +97,7 @@ func (f *genericServiceFilter) Invoke(ctx context.Context, invoker base.Invoker,
 	svc := common.ServiceMap.GetServiceByServiceKey(ivkURL.Protocol, ivkURL.ServiceKey())
 	method := svc.Method()[mtdName]
 	if method == nil {
+		rpcerror.RecordServiceError(ctx, inv)
 		return &result.RPCResult{
 			Err: fmt.Errorf("\"%s\" method is not found, service key: %s", mtdName, ivkURL.ServiceKey()),
 		}
@@ -102,12 +106,14 @@ func (f *genericServiceFilter) Invoke(ctx context.Context, invoker base.Invoker,
 	argsType := method.ArgsType()
 	err = validateGenericArgs(method.IsVariadic(), len(argsType), len(args), mtdName)
 	if err != nil {
+		rpcerror.RecordServiceError(ctx, inv)
 		return &result.RPCResult{Err: err}
 	}
 
 	// realize
 	newArgs, err := realizeInvocationArgs(g, argsType, args, method.IsVariadic(), types)
 	if err != nil {
+		rpcerror.RecordServiceError(ctx, inv)
 		return &result.RPCResult{Err: err}
 	}
 
