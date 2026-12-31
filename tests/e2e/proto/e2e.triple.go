@@ -16,8 +16,8 @@ import (
 
 import (
 	"context"
-	"reflect"
 	"net/http"
+	"reflect"
 )
 
 import (
@@ -33,7 +33,7 @@ const _ = triple_protocol.IsAtLeastVersion0_1_0
 
 const (
 	// EchoServiceName is the fully-qualified name of the EchoService service.
-	EchoServiceName = "dubbo.e2e.v1.EchoService"
+	EchoServiceName = "dubbo.e2e.v1.EchoService" //NOSONAR
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -331,7 +331,7 @@ var EchoService_ServiceInfo = server.ServiceInfo{
 				return triple_protocol.NewResponse(res), nil
 			},
 			Meta: map[string]interface{}{
-				"response.type": reflect.TypeOf(new(EchoResponse)),
+				"response.type": reflect.TypeOf(new(EchoResponse)), //NOSONAR
 			},
 		},
 		{

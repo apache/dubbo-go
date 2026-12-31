@@ -241,7 +241,7 @@ func extractE2EHeaders(ctx context.Context) map[string]string {
 	return out
 }
 
-func main() {
+func main() { //NOSONAR
 	var cfg nodeConfig
 	flag.StringVar(&cfg.appName, "app-name", "dubbo-e2e-triple-node", "application name")
 	flag.StringVar(&cfg.instanceID, "instance-id", "triple-node-1", "unique instance identifier returned in EchoResponse")

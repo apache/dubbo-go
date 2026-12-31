@@ -77,7 +77,8 @@ func (c *BinaryCache) Build(name, pkg string) (string, error) {
 	}
 	outPath := filepath.Join(c.tempDir, fileName)
 
-	cmd := exec.Command("go", "build", "-buildvcs=false", "-o", outPath, pkg)
+	// Test harness intentionally invokes the Go toolchain from PATH.
+	cmd := exec.Command("go", "build", "-buildvcs=false", "-o", outPath, pkg) //NOSONAR
 	cmd.Dir = c.e2eRoot
 	out, err := cmd.CombinedOutput()
 	if err != nil {

@@ -99,7 +99,7 @@ func (r *MockOTLPReceiver) WaitForSpans(t testing.TB, minCount int, timeout time
 	return captured
 }
 
-func (r *MockOTLPReceiver) handleTraces(w http.ResponseWriter, req *http.Request) {
+func (r *MockOTLPReceiver) handleTraces(w http.ResponseWriter, req *http.Request) { //NOSONAR
 	if req.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
