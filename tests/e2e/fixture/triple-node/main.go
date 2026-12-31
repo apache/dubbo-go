@@ -42,9 +42,6 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/qos"
 	"dubbo.apache.org/dubbo-go/v3/registry"
 	"dubbo.apache.org/dubbo-go/v3/server"
-)
-
-import (
 	"dubbo.apache.org/dubbo-go/v3/tests/e2e/harness"
 	e2epb "dubbo.apache.org/dubbo-go/v3/tests/e2e/proto"
 )
