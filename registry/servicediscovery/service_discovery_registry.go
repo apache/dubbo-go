@@ -1152,6 +1152,7 @@ func (s *serviceDiscoveryRegistry) Subscribe(url *common.URL, notify registry.No
 		metadata.AddSubscribeURL(id, url)
 	}
 	mappingListener := NewMappingListener(s.url, url, parseServices(url.GetParam(constant.ProvidedBy, "")), notify)
+	mappingListener.owner = s
 	services := s.getServices(url, mappingListener)
 	if services.Empty() {
 		logger.Infof("[Registry][ServiceDiscovery] should has at least one way to know which services this interface belongs to,"+

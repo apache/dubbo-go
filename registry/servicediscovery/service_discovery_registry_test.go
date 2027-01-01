@@ -497,6 +497,16 @@ func TestServiceDiscoveryRegistrySubscribeMetadataReportA2A(t *testing.T) {
 	assert.Equal(t, 1, mockSD.getListenerAddCount(), "an identical mapping replay must not trigger another AddListener")
 }
 
+type countingMappingSubscriber struct {
+	mockNotifyListener
+	deliveries int
+}
+
+func (n *countingMappingSubscriber) NotifyAll(_ []*registry.ServiceEvent, callback func()) {
+	n.deliveries++
+	callback()
+}
+
 // TestServiceDiscoveryRegistryUnSubscribe verifies the unsubscription logic.
 func TestServiceDiscoveryRegistryUnSubscribe(t *testing.T) {
 	mockSD, mockMapping := setupEnvironment(t)
@@ -515,18 +525,30 @@ func TestServiceDiscoveryRegistryUnSubscribe(t *testing.T) {
 		common.WithParamsValue(constant.SideKey, constant.SideConsumer),
 	)
 
+	notify := &countingMappingSubscriber{}
 	mockSD.wg.Add(1)
-	_ = reg.Subscribe(consumerURL, &mockNotifyListener{})
+	require.NoError(t, reg.Subscribe(consumerURL, notify))
 	mockSD.wg.Wait()
 
 	metaInfo := metadata.GetMetadataInfo(regID)
 	require.NotNil(t, metaInfo)
 	assert.Len(t, metaInfo.GetSubscribedURLs(), 1)
 
-	err = reg.UnSubscribe(consumerURL, &mockNotifyListener{})
+	// Replay a snapshot through the listener actually installed on the backend.
+	// The first delivery proves the subscription was active before removal.
+	listener := mockSD.capturedListener
+	require.NotNil(t, listener)
+	snapshot := registry.NewServiceInstancesChangedEvent(testApp, nil)
+	require.NoError(t, listener.OnEvent(snapshot))
+	require.Equal(t, 1, notify.deliveries)
+
+	err = reg.UnSubscribe(consumerURL, notify)
 	require.NoError(t, err)
 	assert.True(t, mockMapping.removeCalled)
 	assert.Empty(t, metaInfo.GetSubscribedURLs())
+
+	require.NoError(t, listener.OnEvent(snapshot))
+	assert.Equal(t, 1, notify.deliveries, "backend event reached subscriber after successful unsubscribe")
 }
 
 func TestServiceDiscoveryRegistryUnSubscribeKeepsMetadataOnRemoveFailure(t *testing.T) {
@@ -767,6 +789,7 @@ type mockServiceDiscovery struct {
 	// (see PR #3623 review feedback on metadata-report path baseline).
 	listenerMu       sync.Mutex
 	listenerAddCount int
+	capturedListener registry.ServiceInstancesChangedListener
 
 	// for Unregister tests
 	instMu            sync.Mutex
@@ -861,11 +884,12 @@ func (m *mockServiceDiscovery) GetRequestInstances([]string, int, int) map[strin
 	return nil
 }
 
-func (m *mockServiceDiscovery) AddListener(registry.ServiceInstancesChangedListener) error {
+func (m *mockServiceDiscovery) AddListener(listener registry.ServiceInstancesChangedListener) error {
 	defer m.wg.Done()
 	m.listenerMu.Lock()
 	m.listenerAdded = true
 	m.listenerAddCount++
+	m.capturedListener = listener
 	m.listenerMu.Unlock()
 	return nil
 }
@@ -1858,4 +1882,78 @@ func (m *blockingMockServiceDiscovery) GetInstances(name string) []registry.Serv
 
 func (m *blockingMockServiceDiscovery) AddListener(registry.ServiceInstancesChangedListener) error {
 	return nil
+}
+
+func TestMappedSubscriptionsShareOwnerAndDetachIndependently(t *testing.T) {
+	sd, mapping := setupEnvironment(t)
+	u, err := common.NewURL(testRegistryURL, common.WithParamsValue(constant.RegistryKey, "mock"))
+	require.NoError(t, err)
+	reg, err := newServiceDiscoveryRegistry(u)
+	require.NoError(t, err)
+	owner := reg.(*serviceDiscoveryRegistry)
+	notify := &mockNotifyListener{}
+	subscribe := func(name string) *common.URL {
+		mapping.data[name] = gxset.NewSet(testApp)
+		url, err := common.NewURL("dubbo://127.0.0.1:20000/", common.WithInterface(name), common.WithParamsValue(constant.SideKey, constant.SideConsumer))
+		require.NoError(t, err)
+		sd.wg.Add(1)
+		require.NoError(t, owner.Subscribe(url, notify))
+		sd.wg.Wait()
+		return url
+	}
+	first := subscribe(testInterface)
+	l := owner.getServiceListener(testApp)
+	require.NotNil(t, l)
+	second := subscribe(testInterface + "Other")
+	require.Same(t, l, owner.getServiceListener(testApp))
+	require.NoError(t, owner.UnSubscribe(first, notify))
+	require.True(t, listenerHasSubscribers(l))
+	require.NoError(t, owner.UnSubscribe(second, notify))
+	require.False(t, listenerHasSubscribers(l))
+}
+
+func TestMappingAdditionUsesSubscribingRegistry(t *testing.T) {
+	sd, names := setupEnvironment(t)
+	names.data[testInterface] = gxset.NewSet(testApp)
+	u, err := common.NewURL(testRegistryURL, common.WithParamsValue(constant.RegistryKey, "mock"))
+	require.NoError(t, err)
+	reg, err := newServiceDiscoveryRegistry(u)
+	require.NoError(t, err)
+	owner := reg.(*serviceDiscoveryRegistry)
+	consumer, err := common.NewURL("dubbo://127.0.0.1:20000/", common.WithInterface(testInterface), common.WithParamsValue(constant.SideKey, constant.SideConsumer))
+	require.NoError(t, err)
+
+	sd.wg.Add(1)
+	require.NoError(t, owner.Subscribe(consumer, &mockNotifyListener{}))
+	sd.wg.Wait()
+	listener := owner.serviceMappingListeners[protocolSubscribeKey(consumer)]
+	require.NotNil(t, listener)
+
+	// The second event must install its expanded listener on the original registry.
+	expanded := gxset.NewSet(testApp, "another-app")
+	sd.wg.Add(1)
+	require.NoError(t, listener.OnEvent(registry.NewServiceMappingChangedEvent(consumer.ServiceKey(), expanded)))
+	require.NotNil(t, owner.getServiceListener(sortServices(expanded)))
+	sd.wg.Wait()
+	require.Same(t, sd.capturedListener, owner.getServiceListener(sortServices(expanded)))
+}
+
+func TestStandaloneMappingListenerRetriesRegistryLookup(t *testing.T) {
+	sd, _ := setupEnvironment(t)
+	u, err := common.NewURL(testRegistryURL, common.WithParamsValue(constant.RegistryKey, "unavailable-discovery"))
+	require.NoError(t, err)
+	consumer, err := common.NewURL("dubbo://127.0.0.1:20000/", common.WithInterface(testInterface))
+	require.NoError(t, err)
+	listener := NewMappingListener(u, consumer, gxset.NewSet(), &mockNotifyListener{})
+	event := registry.NewServiceMappingChangedEvent(consumer.ServiceKey(), gxset.NewSet(testApp))
+	require.Error(t, listener.OnEvent(event))
+	require.True(t, listener.oldServiceNames.Empty())
+
+	// A failed lookup must not suppress a replay of the same mapping.
+	u.SetParam(constant.RegistryKey, "mock")
+	sd.wg.Add(1)
+	require.NoError(t, listener.OnEvent(event))
+	require.True(t, listener.oldServiceNames.Contains(testApp))
+	sd.wg.Wait()
+	require.Equal(t, 1, sd.getListenerAddCount())
 }
