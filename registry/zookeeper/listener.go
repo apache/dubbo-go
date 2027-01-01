@@ -64,9 +64,13 @@ func (l *RegistryDataListener) UnSubscribeURL(url *common.URL) config_center.Con
 	if l.closed {
 		return nil
 	}
-	listener := l.subscribed[url.ServiceKey()]
-	listener.(*RegistryConfigurationListener).Close()
-	delete(l.subscribed, url.ServiceKey())
+	key := url.ServiceKey()
+	listener, ok := l.subscribed[key].(*RegistryConfigurationListener)
+	if !ok || listener == nil {
+		return nil
+	}
+	listener.Close()
+	delete(l.subscribed, key)
 	return listener
 }
 

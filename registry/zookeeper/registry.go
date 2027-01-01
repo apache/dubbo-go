@@ -149,7 +149,11 @@ func (r *zkRegistry) DoSubscribe(conf *common.URL) (registry.Listener, error) {
 }
 
 func (r *zkRegistry) DoUnsubscribe(conf *common.URL) (registry.Listener, error) {
-	return r.getCloseListener(conf)
+	listener, err := r.getCloseListener(conf)
+	if err != nil || listener == nil {
+		return nil, err
+	}
+	return listener, nil
 }
 
 // LoadSubscribeInstances load subscribe instance
@@ -271,30 +275,21 @@ func (r *zkRegistry) getListener(conf *common.URL) (*RegistryConfigurationListen
 }
 
 func (r *zkRegistry) getCloseListener(conf *common.URL) (*RegistryConfigurationListener, error) {
-	var zkListener *RegistryConfigurationListener
-	r.dataListener.mutex.Lock()
-	configurationListener := r.dataListener.subscribed[conf.ServiceKey()]
-	if configurationListener != nil {
-		zkListener, _ = configurationListener.(*RegistryConfigurationListener)
-		if zkListener != nil && zkListener.isClosed {
-			r.dataListener.mutex.Unlock()
-			return nil, fmt.Errorf("configListener for service %s has already been closed", conf.ServiceKey())
-		}
+	data := r.dataListener
+	data.mutex.Lock()
+	defer data.mutex.Unlock()
+
+	listener, _ := data.subscribed[conf.ServiceKey()].(*RegistryConfigurationListener)
+	if listener != nil && listener.isClosed {
+		return nil, fmt.Errorf("configListener for service %s has already been closed", conf.ServiceKey())
 	}
 
-	if configurationListener := r.dataListener.UnSubscribeURL(conf); configurationListener != nil {
-		switch v := configurationListener.(type) {
-		case *RegistryConfigurationListener:
-			if v != nil {
-				zkListener = v
-			}
-		}
+	if data.UnSubscribeURL(conf) == nil {
+		return nil, nil
 	}
-	r.dataListener.mutex.Unlock()
-
 	if r.listener == nil {
 		return nil, errors.New("zookeeper event listener is null, can not close")
 	}
 
-	return zkListener, nil
+	return listener, nil
 }
