@@ -20,6 +20,7 @@ package limiter
 import (
 	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 import (
@@ -115,12 +116,72 @@ type MethodServiceTpsLimiter struct {
 	tpsState *concurrent.Map
 }
 
+// tpsLimitConfig holds the settings a strategy was created from, as written in the URL.
+type tpsLimitConfig struct {
+	rate     string
+	interval string
+	strategy string
+}
+
+// tpsLimitState is a strategy together with the settings it was created from.
+type tpsLimitState struct {
+	config   tpsLimitConfig
+	strategy filter.TpsLimitStrategy
+}
+
+// tpsLimitStates is an immutable snapshot of the states of one limit target.
+// The previous state is kept because calls with the old URL can still arrive
+// after a change. Without it, each of them would reset the new counter.
+type tpsLimitStates struct {
+	current  *tpsLimitState
+	previous *tpsLimitState
+}
+
+// find returns the strategy created from config, or nil if there is none.
+func (states *tpsLimitStates) find(config tpsLimitConfig) filter.TpsLimitStrategy {
+	if states == nil {
+		return nil
+	}
+	if states.current.config == config {
+		return states.current.strategy
+	}
+	if states.previous != nil && states.previous.config == config {
+		return states.previous.strategy
+	}
+	return nil
+}
+
+// tpsLimitTarget holds the states of a service or a method.
+type tpsLimitTarget struct {
+	states atomic.Pointer[tpsLimitStates]
+}
+
+// loadOrStore returns the strategy that is already stored for config. Otherwise
+// it stores the given one and drops all but the most recent older state.
+func (target *tpsLimitTarget) loadOrStore(config tpsLimitConfig, strategy filter.TpsLimitStrategy) filter.TpsLimitStrategy {
+	next := &tpsLimitStates{current: &tpsLimitState{config: config, strategy: strategy}}
+	for {
+		states := target.states.Load()
+		if stored := states.find(config); stored != nil {
+			return stored
+		}
+		next.previous = nil
+		if states != nil {
+			next.previous = states.current
+		}
+		if target.states.CompareAndSwap(states, next) {
+			return strategy
+		}
+	}
+}
+
 // IsAllowable based on method-level and service-level.
 // The method-level has high priority which means that if there is any rate limit configuration for the method,
 // the service-level rate limit strategy will be ignored.
 // The key point is how to keep thread-safe
 // This implementation use concurrent map + loadOrStore to make implementation thread-safe
 // You can image that even multiple threads create limiter, but only one could store the limiter into tpsState
+// The settings are compared on every call, so a change in the URL takes effect with the next call.
 func (limiter MethodServiceTpsLimiter) IsAllowable(url *common.URL, invocation base.Invocation) bool {
 	methodConfigPrefix := "methods." + invocation.MethodName() + "."
 
@@ -129,21 +190,36 @@ func (limiter MethodServiceTpsLimiter) IsAllowable(url *common.URL, invocation b
 
 	// service-level tps limit
 	limitTarget := url.ServiceKey()
+	limitConfig := tpsLimitConfig{rate: methodLimitRateConfig, interval: methodIntervalConfig}
 
 	// method-level tps limit
 	if len(methodIntervalConfig) > 0 || len(methodLimitRateConfig) > 0 {
 		// it means that if the method-level rate limit exist, we will use method-level rate limit strategy
 		limitTarget = limitTarget + "#" + invocation.MethodName()
+		// only a method with its own counter can choose its strategy, the service-level counter is shared
+		limitConfig.strategy = url.GetParam(methodConfigPrefix+constant.TPSLimitStrategyKey, "")
+	}
+
+	if limitConfig.rate == "" {
+		limitConfig.rate = url.GetParam(constant.TPSLimitRateKey, "")
+	}
+	if limitConfig.interval == "" {
+		limitConfig.interval = url.GetParam(constant.TPSLimitIntervalKey, "")
+	}
+	if limitConfig.strategy == "" {
+		limitConfig.strategy = url.GetParam(constant.TPSLimitStrategyKey, constant.DefaultKey)
 	}
 
 	// looking up the limiter from 'cache'
-	limitState, found := limiter.tpsState.Load(limitTarget)
+	target, found := limiter.tpsState.Load(limitTarget)
 	if found {
-		// the limiter has been cached, we return its result
-		return limitState.(filter.TpsLimitStrategy).IsAllowable()
+		if limitStrategy := target.(*tpsLimitTarget).states.Load().find(limitConfig); limitStrategy != nil {
+			// the limiter has been cached for these settings, we return its result
+			return limitStrategy.IsAllowable()
+		}
 	}
 
-	// we could not find the limiter, and try to create one.
+	// we could not find a limiter for these settings, and try to create one.
 
 	limitRate := getLimitConfig(methodLimitRateConfig, url, invocation,
 		constant.TPSLimitRateKey,
@@ -164,18 +240,19 @@ func (limiter MethodServiceTpsLimiter) IsAllowable(url *common.URL, invocation b
 	}
 
 	// find the strategy config and then create one
-	limitStrategyConfig := url.GetParam(methodConfigPrefix+constant.TPSLimitStrategyKey,
-		url.GetParam(constant.TPSLimitStrategyKey, constant.DefaultKey))
-	limitStateCreator, err := extension.GetTpsLimitStrategyCreator(limitStrategyConfig)
+	limitStateCreator, err := extension.GetTpsLimitStrategyCreator(limitConfig.strategy)
 	if err != nil {
 		logger.Warnf("[Filter][TPS] get TPS limit strategy creator failed, err=%v", err)
 		return true
 	}
 
 	// we using loadOrStore to ensure thread-safe
-	limitState, _ = limiter.tpsState.LoadOrStore(limitTarget, limitStateCreator.Create(int(limitRate), int(limitInterval)))
+	if !found {
+		target, _ = limiter.tpsState.LoadOrStore(limitTarget, &tpsLimitTarget{})
+	}
+	limitStrategy := limitStateCreator.Create(int(limitRate), int(limitInterval))
 
-	return limitState.(filter.TpsLimitStrategy).IsAllowable()
+	return target.(*tpsLimitTarget).loadOrStore(limitConfig, limitStrategy).IsAllowable()
 }
 
 // getLimitConfig will try to fetch the configuration from url.
