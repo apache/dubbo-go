@@ -28,6 +28,10 @@ import (
 )
 
 import (
+	hessian "github.com/apache/dubbo-go-hessian2"
+
+	gxbig "github.com/dubbogo/gost/math/big"
+
 	"github.com/mitchellh/mapstructure"
 
 	"github.com/stretchr/testify/assert"
@@ -513,6 +517,162 @@ func TestObjToMap_Map(t *testing.T) {
 	intMap := mappedStruct["intMap"]
 	assert.Equal(t, reflect.Map, reflect.TypeOf(intMap).Kind())
 	assert.Equal(t, 1, intMap.(map[any]any)[1])
+}
+
+type anyHolder struct {
+	Data any
+}
+
+type namedItem struct {
+	UserName string `m:"name"`
+}
+
+// hessianRoundTrip encodes v the way a generic response is sent and decodes it again.
+func hessianRoundTrip(t *testing.T, v any) any {
+	t.Helper()
+	encoder := hessian.NewEncoder()
+	require.NoError(t, encoder.Encode(v))
+	decoded, err := hessian.NewDecoder(encoder.Buffer()).Decode()
+	require.NoError(t, err)
+	return decoded
+}
+
+func TestObjToMap_InterfaceField(t *testing.T) {
+	item := namedItem{UserName: "a"}
+	itemPtr := &item
+	itemMap := map[string]any{"name": "a"}
+	var nilItem *namedItem
+	number := 3
+	tests := []struct {
+		name  string
+		value any
+		want  any
+	}{
+		{"nil", nil, nil},
+		{"nil pointer", nilItem, nil},
+		{"struct", item, itemMap},
+		{"pointer", itemPtr, itemMap},
+		{"pointer to pointer", &itemPtr, itemMap},
+		{"slice", []namedItem{item}, []any{itemMap}},
+		{"array", [1]namedItem{item}, []any{itemMap}},
+		{"map", map[string]namedItem{"k": item}, map[any]any{"k": itemMap}},
+		{"map with interface keys", map[any]any{"k": item, 1: "v"}, map[any]any{"k": itemMap, 1: "v"}},
+		{"interface in interface", anyHolder{Data: item}, map[string]any{"data": itemMap}},
+		{"POJO", &mockChild{Name: "a"}, map[string]any{
+			"class": "org.apache.dubbo.mockChild", "gender": "", "email": "", "name": "a", "age": 0,
+		}},
+		{"basic value", 3, 3},
+		{"pointer to basic value", &number, 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := objToMap(anyHolder{Data: tt.value})
+			require.NoError(t, err)
+			assert.Equal(t, map[string]any{"data": tt.want}, got)
+			hessianRoundTrip(t, got)
+		})
+	}
+
+	got, err := objToMap(anyHolder{Data: item})
+	require.NoError(t, err)
+	assert.Equal(t, map[any]any{"data": map[any]any{"name": "a"}}, hessianRoundTrip(t, got))
+}
+
+// Values that hessian already encodes on its own must reach it unchanged.
+func TestObjToMap_InterfaceFieldKeepsEncodableValues(t *testing.T) {
+	decimal, err := gxbig.NewDecFromString("1.5")
+	require.NoError(t, err)
+	now := time.UnixMilli(1762826400123)
+	for name, value := range map[string]any{
+		"time":        now,
+		"bytes":       []byte{1, 200},
+		"strings":     []string{"a"},
+		"times":       []time.Time{now},
+		"nil slice":   []namedItem(nil),
+		"nil map":     map[string]namedItem(nil),
+		"big decimal": decimal,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := objToMap(anyHolder{Data: value})
+			require.NoError(t, err)
+			assert.Equal(t, map[string]any{"data": value}, got)
+			hessianRoundTrip(t, got)
+		})
+	}
+}
+
+func TestObjToMap_SquashedInterfaceField(t *testing.T) {
+	got, err := objToMap(struct {
+		Extra any `m:",squash"`
+	}{Extra: map[string]any{"k": "v"}})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"k": "v"}, got)
+}
+
+func TestObjToMap_InterfaceKeys(t *testing.T) {
+	got, err := objToMap(struct {
+		Items map[any]any
+	}{Items: map[any]any{"a": 1, 2: "b"}})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"items": map[any]any{"a": 1, 2: "b"}}, got)
+}
+
+func TestObjToMap_ArrayField(t *testing.T) {
+	type arrays struct {
+		Items    [1]namedItem
+		Pointers [2]*namedItem
+		Numbers  [2]int
+		Bytes    [2]byte
+		Times    [1]time.Time
+	}
+	in := arrays{
+		Items:    [1]namedItem{{UserName: "a"}},
+		Pointers: [2]*namedItem{{UserName: "b"}, nil},
+		Numbers:  [2]int{1, 2},
+		Bytes:    [2]byte{1, 200},
+		Times:    [1]time.Time{time.UnixMilli(1762826400123)},
+	}
+	got, err := objToMap(in)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{
+		"items":    []any{map[string]any{"name": "a"}},
+		"pointers": []any{map[string]any{"name": "b"}, nil},
+		"numbers":  []any{1, 2},
+		"bytes":    []any{byte(1), byte(200)},
+		"times":    []any{in.Times[0]},
+	}, got)
+
+	back, err := mockMapGeneralizer.Realize(hessianRoundTrip(t, got), reflect.TypeFor[arrays]())
+	require.NoError(t, err)
+	assert.Equal(t, in, back)
+}
+
+func TestObjToMap_Cycle(t *testing.T) {
+	self := &anyHolder{}
+	self.Data = self
+	got, err := objToMap(self)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"data": nil}, got)
+
+	dict := map[string]any{}
+	dict["self"] = dict
+	got, err = objToMap(anyHolder{Data: dict})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"data": map[any]any{"self": nil}}, got)
+
+	list := make([]any, 1)
+	list[0] = list
+	got, err = objToMap(anyHolder{Data: list})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"data": []any{nil}}, got)
+
+	// The same pointer twice is not a cycle.
+	item := &namedItem{UserName: "a"}
+	got, err = objToMap(anyHolder{Data: []any{item, item}})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"data": []any{
+		map[string]any{"name": "a"}, map[string]any{"name": "a"},
+	}}, got)
 }
 
 var mockMapGeneralizer = GetMapGeneralizer()

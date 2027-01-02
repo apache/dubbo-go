@@ -341,8 +341,21 @@ func removeClass(obj any) any {
 	}
 }
 
+// reference identifies a pointer, map or slice while its content is being generalized.
+type reference struct {
+	typ reflect.Type
+	ptr uintptr
+	len int
+}
+
 // objToMap converts an object(any) to a map
 func objToMap(obj any) (any, error) {
+	return generalizeValue(obj, make(map[reference]bool))
+}
+
+// generalizeValue does the work of objToMap. visiting holds the references that lead to obj,
+// a reference back to one of them becomes nil to break the cycle.
+func generalizeValue(obj any, visiting map[reference]bool) (any, error) {
 	if obj == nil {
 		return obj, nil
 	}
@@ -354,6 +367,19 @@ func objToMap(obj any) (any, error) {
 	}
 	if date, ok := asJavaDate(v); ok {
 		return date, nil
+	}
+
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice:
+		ref := reference{typ: t, ptr: v.Pointer()}
+		if t.Kind() == reflect.Slice {
+			ref.len = v.Len()
+		}
+		if visiting[ref] {
+			return nil, nil
+		}
+		visiting[ref] = true
+		defer delete(visiting, ref)
 	}
 
 	// if obj is a POJO, get the struct from the pointer (if it is a pointer)
@@ -392,9 +418,15 @@ func objToMap(obj any) (any, error) {
 					generalizedValue = nil
 					break
 				}
-				generalizedValue, err = objToMap(valueIface)
-			case reflect.Struct, reflect.Slice, reflect.Map:
-				generalizedValue, err = objToMap(valueIface)
+				generalizedValue, err = generalizeValue(valueIface, visiting)
+			case reflect.Interface:
+				if tag.Squash || encodesAsIs(valueIface) {
+					generalizedValue = valueIface
+					break
+				}
+				generalizedValue, err = generalizeValue(valueIface, visiting)
+			case reflect.Struct, reflect.Slice, reflect.Array, reflect.Map:
+				generalizedValue, err = generalizeValue(valueIface, visiting)
 			default:
 				generalizedValue = valueIface
 			}
@@ -417,7 +449,7 @@ func objToMap(obj any) (any, error) {
 		value := reflect.ValueOf(obj)
 		newTemps := make([]any, 0, value.Len())
 		for i := 0; i < value.Len(); i++ {
-			newTemp, err := objToMap(value.Index(i).Interface())
+			newTemp, err := generalizeValue(value.Index(i).Interface(), visiting)
 			if err != nil {
 				return nil, err
 			}
@@ -433,7 +465,7 @@ func objToMap(obj any) (any, error) {
 			}
 			key := iter.Key()
 			mapV := iter.Value().Interface()
-			generalizedValue, err := objToMap(mapV)
+			generalizedValue, err := generalizeValue(mapV, visiting)
 			if err != nil {
 				return nil, err
 			}
@@ -441,10 +473,38 @@ func objToMap(obj any) (any, error) {
 		}
 		return newTempMap, nil
 	case reflect.Pointer:
-		return objToMap(v.Elem().Interface())
+		return generalizeValue(v.Elem().Interface(), visiting)
 	default:
 		return obj, nil
 	}
+}
+
+// encodesAsIs reports whether the value of an interface field needs no conversion because hessian
+// already has an encoding for it: nil slices and maps, slices of basic values or dates ([]byte is
+// sent as binary, []string as a typed list) and types with their own serializer, like BigDecimal.
+func encodesAsIs(obj any) bool {
+	v := reflect.ValueOf(obj)
+	switch v.Kind() {
+	case reflect.Slice:
+		elem := v.Type().Elem()
+		return v.IsNil() || elem == timeType || elem.PkgPath() == "" && isBasicKind(elem.Kind())
+	case reflect.Map:
+		return v.IsNil()
+	case reflect.Pointer:
+		if v.IsNil() {
+			return false
+		}
+	}
+	pojo, ok := obj.(hessian.POJO)
+	if !ok {
+		return false
+	}
+	_, ok = hessian.GetSerializer(pojo.JavaClassName())
+	return ok
+}
+
+func isBasicKind(kind reflect.Kind) bool {
+	return kind == reflect.String || kind >= reflect.Bool && kind <= reflect.Float64 && kind != reflect.Uintptr
 }
 
 // mapKey converts the map key to interface type
@@ -454,7 +514,7 @@ func mapKey(key reflect.Value) any {
 		reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16,
 		reflect.Uint32, reflect.Uint64, reflect.Float32,
-		reflect.Float64, reflect.String:
+		reflect.Float64, reflect.String, reflect.Interface:
 		return key.Interface()
 	default:
 		name := key.String()
