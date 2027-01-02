@@ -18,8 +18,8 @@
 package constant
 
 const (
-	Version      = "3.3.2"      // apache/dubbo-go version
+	Version      = "3.3.4"      // apache/dubbo-go version
 	Name         = "dubbogo"    // module name
-	DATE         = "2026/08/01" // release date
+	DATE         = "2027/01/02" // release date
 	RouteVersion = "v3.1"
 )
