@@ -172,7 +172,7 @@ func serviceItemToUrls(item ConfigItem, config ConfiguratorConfig) ([]*common.UR
 		if len(apps) > 0 {
 			for _, v := range apps {
 				newUrlStr := urlStr
-				newUrlStr = newUrlStr + "&application"
+				newUrlStr = newUrlStr + "&application="
 				newUrlStr = newUrlStr + v
 				url, err := common.NewURL(newUrlStr)
 				if err != nil {
@@ -201,7 +201,7 @@ func appItemToUrls(item ConfigItem, config ConfiguratorConfig) ([]*common.URL, e
 	}
 	var urls []*common.URL
 	for _, v := range addresses {
-		urlStr := constant.OverrideProtocol + "://" + v + "/"
+		baseUrlStr := constant.OverrideProtocol + "://" + v + "/"
 		services := item.Services
 		if len(services) == 0 {
 			services = append(services, constant.AnyValue)
@@ -211,7 +211,7 @@ func appItemToUrls(item ConfigItem, config ConfiguratorConfig) ([]*common.URL, e
 			if err != nil {
 				return nil, perrors.WithStack(err)
 			}
-			urlStr = urlStr + serviceStr
+			urlStr := baseUrlStr + serviceStr
 			paramStr, err := getParamString(item)
 			if err != nil {
 				return nil, perrors.WithStack(err)

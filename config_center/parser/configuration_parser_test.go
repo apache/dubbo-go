@@ -117,6 +117,43 @@ configs:
 	assert.Equal(t, "0.0.0.0", urls[0].Location)
 }
 
+func TestServiceRuleWithSeveralApplications(t *testing.T) {
+	parser := &DefaultConfigurationParser{}
+	urls, err := parser.ParseToUrls(`configVersion: v2.7
+scope: service
+key: com.x.UserService
+enabled: true
+configs:
+- addresses: ["0.0.0.0"]
+  applications: ["app-a", "app-b"]
+  side: consumer
+  parameters:
+    timeout: "1"`)
+	require.NoError(t, err)
+	require.Len(t, urls, 2)
+	assert.Equal(t, "app-a", urls[0].GetParam("application", ""))
+	assert.Equal(t, "app-b", urls[1].GetParam("application", ""))
+}
+
+func TestApplicationRuleWithSeveralServices(t *testing.T) {
+	parser := &DefaultConfigurationParser{}
+	urls, err := parser.ParseToUrls(`configVersion: v2.7
+scope: application
+key: app-a
+enabled: true
+configs:
+- addresses: ["0.0.0.0"]
+  services: ["com.x.UserService", "g/com.x.OrderService:1.0"]
+  side: consumer
+  parameters:
+    timeout: "1"`)
+	require.NoError(t, err)
+	require.Len(t, urls, 2)
+	assert.Equal(t, "com.x.UserService", urls[0].ServiceKey())
+	assert.Equal(t, "g/com.x.OrderService:1.0", urls[1].ServiceKey())
+	assert.Equal(t, "v2.7", urls[1].GetParam("configVersion", ""))
+}
+
 func TestGetEnabledString(t *testing.T) {
 	item := ConfigItem{Enabled: false}
 	cfg := ConfiguratorConfig{Enabled: true}
