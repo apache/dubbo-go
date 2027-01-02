@@ -18,6 +18,7 @@
 package configurator
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -32,6 +33,9 @@ import (
 	"dubbo.apache.org/dubbo-go/v3/config_center"
 	"dubbo.apache.org/dubbo-go/v3/config_center/parser"
 )
+
+// ruleConfigVersionKey is the version key the parser writes into rule URLs.
+const ruleConfigVersionKey = "configVersion"
 
 func init() {
 	extension.SetDefaultConfigurator(newConfigurator)
@@ -91,6 +95,10 @@ func (c *overrideConfigurator) configureIfMatchV3(host string, url *common.URL) 
 }
 
 func (c *overrideConfigurator) configureDeprecated(url *common.URL) {
+	if c.configuratorUrl.Ip == "" {
+		c.configureWithoutPort(url)
+		return
+	}
 	// If override url has port, means it is a provider address. We want to control a specific provider with this override url, it may take effect on the specific provider instance or on consumers holding this provider instance.
 	if c.configuratorUrl.Port != "0" {
 		if url.Port == c.configuratorUrl.Port {
@@ -107,6 +115,47 @@ func (c *overrideConfigurator) configureDeprecated(url *common.URL) {
 			c.configureIfMatch(constant.AnyHostValue, url)
 		}
 	}
+}
+
+// configureWithoutPort applies a rule whose address has no port, such as 0.0.0.0, to that host with any port.
+func (c *overrideConfigurator) configureWithoutPort(url *common.URL) {
+	version := c.configuratorUrl.GetParam(ruleConfigVersionKey, "")
+	// v3 match conditions are not evaluated here, so applying such a rule would ignore them
+	if strings.HasPrefix(version, constant.APIVersion) || c.hasMatchCondition() {
+		return
+	}
+	// an application rule reaches every service of the application, so its service has to be compared
+	if c.isApplicationRule() && c.configuratorUrl.Service() != constant.AnyValue &&
+		c.configuratorUrl.ServiceKey() != url.ServiceKey() {
+		return
+	}
+
+	host := constant.AnyHostValue
+	if url.GetParam(constant.SideKey, "") == common.DubboRole[common.CONSUMER] {
+		host = common.GetLocalIp()
+	} else if version != "" && c.configuratorUrl.GetParam(constant.SideKey, "") == common.DubboRole[common.PROVIDER] {
+		// before 2.7 an address without a port always meant a consumer, since then the side decides
+		host = url.Ip
+	}
+	c.configureIfMatch(host, url)
+}
+
+func (c *overrideConfigurator) hasMatchCondition() bool {
+	matcher, _ := c.configuratorUrl.GetAttribute(constant.MatchCondition)
+	condition, ok := matcher.(*parser.ConditionMatch)
+	return ok && condition != nil
+}
+
+func (c *overrideConfigurator) isApplicationRule() bool {
+	return slices.Contains(c.configuratorUrl.GetParams()[constant.CategoryKey], constant.AppDynamicConfiguratorsCategory)
+}
+
+// ruleHost returns the host of the rule. NewURL only fills Ip when the address has a port.
+func (c *overrideConfigurator) ruleHost() string {
+	if c.configuratorUrl.Ip == "" {
+		return c.configuratorUrl.Location
+	}
+	return c.configuratorUrl.Ip
 }
 
 func (c *overrideConfigurator) configureIfMatchInternal(url *common.URL) {
@@ -136,7 +185,8 @@ func (c *overrideConfigurator) configureIfMatchInternal(url *common.URL) {
 
 // configureIfMatch translate from java, compatible rules in java
 func (c *overrideConfigurator) configureIfMatch(host string, url *common.URL) {
-	if constant.AnyHostValue == c.configuratorUrl.Ip || host == c.configuratorUrl.Ip {
+	ruleHost := c.ruleHost()
+	if constant.AnyHostValue == ruleHost || host == ruleHost {
 		providers := c.configuratorUrl.GetParam(constant.OverrideProvidersKey, "")
 		if len(providers) == 0 || strings.Contains(providers, url.Location) || strings.Contains(providers, constant.AnyHostValue) {
 			c.configureIfMatchInternal(url)
