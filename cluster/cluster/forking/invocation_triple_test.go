@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 import (
@@ -124,4 +125,88 @@ func TestForkingTripleConcurrentCallsIsolated(t *testing.T) {
 	assert.Empty(t, tokenBads, "providers must only see their own URL token")
 	assert.Positive(t, seenCount["a"])
 	assert.Positive(t, seenCount["b"])
+}
+
+func TestForkingTripleStreamAfterInvoke(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.Handle("/test.Service/Chat", tri.NewBidiStreamHandler("/test.Service/Chat",
+		func(_ context.Context, stream *tri.BidiStream) error {
+			msg := new(wrapperspb.StringValue)
+			if err := stream.Receive(msg); err != nil {
+				return err
+			}
+			return stream.Send(msg)
+		}))
+	mux.Handle("/test.Service/Upload", tri.NewClientStreamHandler("/test.Service/Upload",
+		func(_ context.Context, stream *tri.ClientStream) (*tri.Response, error) {
+			msg := new(wrapperspb.StringValue)
+			if !stream.Receive(msg) {
+				return nil, stream.Err()
+			}
+			return tri.NewResponse(msg), nil
+		}))
+	mux.Handle("/test.Service/Download", tri.NewServerStreamHandler("/test.Service/Download",
+		func() any { return new(wrapperspb.StringValue) },
+		func(_ context.Context, req *tri.Request, stream *tri.ServerStream) error {
+			return stream.Send(req.Any())
+		}))
+
+	srv := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
+	t.Cleanup(srv.Close)
+	url, err := common.NewURL("tri://" + strings.TrimPrefix(srv.URL, "http://") +
+		"/test.Service?forks=-1&timeout=3s&serialization=protobuf&interface=test.Service")
+	require.NoError(t, err)
+	provider, err := triple.NewTripleInvoker(url)
+	require.NoError(t, err)
+	t.Cleanup(provider.Destroy)
+	cluster, err := extension.GetCluster(constant.ClusterKeyForking)
+	require.NoError(t, err)
+	forking := cluster.Join(static.NewDirectory([]base.Invoker{provider}))
+
+	open := func(t *testing.T, method, callType string, args ...any) any {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		t.Cleanup(cancel)
+		inv := invocation.NewRPCInvocationWithOptions(
+			invocation.WithMethodName(method), invocation.WithParameterRawValues(args))
+		inv.SetAttribute(constant.CallTypeKey, callType)
+		res := forking.Invoke(ctx, inv)
+		require.NoError(t, res.Error())
+		require.NoError(t, ctx.Err())
+		return res.Result()
+	}
+
+	t.Run("bidi", func(t *testing.T) {
+		stream := open(t, "Chat", constant.CallBidiStream).(*tri.BidiStreamForClient)
+		defer stream.CloseResponse()
+		require.NoError(t, stream.Send(wrapperspb.String("hello")))
+		require.NoError(t, stream.CloseRequest())
+		reply := new(wrapperspb.StringValue)
+		require.NoError(t, stream.Receive(reply))
+		require.Equal(t, "hello", reply.Value)
+	})
+
+	t.Run("client", func(t *testing.T) {
+		stream := open(t, "Upload", constant.CallClientStream).(*tri.ClientStreamForClient)
+		if err := stream.Send(wrapperspb.String("hello")); err != nil {
+			// CloseAndReceive normally closes the response.
+			if conn, connErr := stream.Conn(); connErr == nil {
+				_ = conn.CloseResponse()
+			}
+			t.Fatal(err)
+		}
+		reply := new(wrapperspb.StringValue)
+		require.NoError(t, stream.CloseAndReceive(tri.NewResponse(reply)))
+		require.Equal(t, "hello", reply.Value)
+	})
+
+	t.Run("server", func(t *testing.T) {
+		stream := open(t, "Download", constant.CallServerStream, wrapperspb.String("hello")).(*tri.ServerStreamForClient)
+		defer stream.Close()
+		reply := new(wrapperspb.StringValue)
+		require.True(t, stream.Receive(reply), "receive failed: %v", stream.Err())
+		require.Equal(t, "hello", reply.Value)
+		require.False(t, stream.Receive(reply))
+		require.NoError(t, stream.Err())
+	})
 }
