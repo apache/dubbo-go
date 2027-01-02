@@ -19,6 +19,9 @@ package limiter
 
 import (
 	"net/url"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -196,6 +199,207 @@ func TestMethodServiceTpsLimiterImplIsAllowableRateNotPositive(t *testing.T) {
 			assert.True(t, newTestLimiter().IsAllowable(invokeURL, invoc))
 		})
 	}
+}
+
+// TestMethodServiceTpsLimiterImplIsAllowableConfigChange covers settings that
+// change at runtime, as they do after a dynamic override: each step sends 5
+// calls with a new URL to the same limiter.
+func TestMethodServiceTpsLimiterImplIsAllowableConfigChange(t *testing.T) {
+	type step struct {
+		params  map[string]string
+		allowed int
+	}
+	const (
+		rate           = constant.TPSLimitRateKey
+		interval       = constant.TPSLimitIntervalKey
+		strategyKey    = constant.TPSLimitStrategyKey
+		methodRate     = "methods.hello." + constant.TPSLimitRateKey
+		methodInterval = "methods.hello." + constant.TPSLimitIntervalKey
+		methodStrategy = "methods.hello." + constant.TPSLimitStrategyKey
+	)
+
+	for _, test := range []struct {
+		name  string
+		steps []step
+	}{
+		{"same settings keep the counter", []step{
+			{map[string]string{rate: "7"}, 5},
+			{map[string]string{rate: "7"}, 2},
+			{map[string]string{rate: "7"}, 0},
+		}},
+		{"service rate", []step{
+			{map[string]string{rate: "1"}, 1},
+			{map[string]string{rate: "3"}, 3},
+			{map[string]string{rate: "2"}, 2},
+			{map[string]string{rate: "2"}, 0},
+		}},
+		{"rate turned off and on", []step{
+			{map[string]string{rate: "1"}, 1},
+			{map[string]string{rate: "-1"}, 5},
+			{map[string]string{rate: "0"}, 5},
+			{map[string]string{}, 5},
+			{map[string]string{rate: "2"}, 2},
+		}},
+		{"interval", []step{
+			{map[string]string{rate: "1", interval: "60000"}, 1},
+			{map[string]string{rate: "1", interval: "70000"}, 1},
+			{map[string]string{rate: "1", interval: "70000"}, 0},
+		}},
+		{"strategy", []step{
+			{map[string]string{rate: "1"}, 1},
+			{map[string]string{rate: "1", strategyKey: "slidingWindow"}, 1},
+			{map[string]string{rate: "1", strategyKey: "slidingWindow"}, 0},
+		}},
+		{"unknown strategy does not limit", []step{
+			{map[string]string{rate: "1"}, 1},
+			{map[string]string{rate: "1", strategyKey: "missing"}, 5},
+			{map[string]string{rate: "1", strategyKey: "slidingWindow"}, 1},
+		}},
+		{"method settings", []step{
+			{map[string]string{methodRate: "1"}, 1},
+			{map[string]string{methodRate: "2"}, 2},
+			{map[string]string{methodRate: "2", methodInterval: "70000"}, 2},
+			{map[string]string{methodRate: "2", methodInterval: "70000", methodStrategy: "slidingWindow"}, 2},
+			{map[string]string{methodRate: "-1"}, 5},
+		}},
+		{"service rate used by a method with its own interval", []step{
+			{map[string]string{rate: "1", methodInterval: "70000"}, 1},
+			{map[string]string{rate: "3", methodInterval: "70000"}, 3},
+		}},
+		{"calls with the previous settings do not reset the counters", []step{
+			{map[string]string{rate: "1"}, 1},
+			{map[string]string{rate: "2"}, 2},
+			{map[string]string{rate: "1"}, 0},
+			{map[string]string{rate: "2"}, 0},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			limiter := newTestLimiter()
+			invoc := invocation.NewRPCInvocation("hello", []any{"OK"}, make(map[string]any))
+			for i, step := range test.steps {
+				invokeURL := newConfigChangeURL(step.params)
+				allowed := 0
+				for range 5 {
+					if limiter.IsAllowable(invokeURL, invoc) {
+						allowed++
+					}
+				}
+				assert.Equal(t, step.allowed, allowed, "step %d: %v", i, step.params)
+			}
+		})
+	}
+}
+
+// TestMethodServiceTpsLimiterImplIsAllowableSharedServiceRate covers methods
+// that only set a strategy: they still share the counter of the service.
+func TestMethodServiceTpsLimiterImplIsAllowableSharedServiceRate(t *testing.T) {
+	limiter := newTestLimiter()
+	invokeURL := newConfigChangeURL(map[string]string{
+		constant.TPSLimitRateKey:                    "4",
+		"methods.a." + constant.TPSLimitStrategyKey: "slidingWindow",
+		"methods.b." + constant.TPSLimitStrategyKey: "threadSafeFixedWindow",
+	})
+
+	allowed := 0
+	for range 5 {
+		for _, method := range []string{"a", "b", "c"} {
+			invoc := invocation.NewRPCInvocation(method, []any{"OK"}, make(map[string]any))
+			if limiter.IsAllowable(invokeURL, invoc) {
+				allowed++
+			}
+		}
+	}
+	assert.Equal(t, 4, allowed)
+}
+
+// TestMethodServiceTpsLimiterImplIsAllowableConcurrentConfigChange lets calls
+// with the old and the new rate race: each rate must get exactly one counter.
+func TestMethodServiceTpsLimiterImplIsAllowableConcurrentConfigChange(t *testing.T) {
+	limiter := newTestLimiter()
+	invoc := invocation.NewRPCInvocation("hello", []any{"OK"}, make(map[string]any))
+	rates := []int{50, 80}
+	urls := make([]*common.URL, len(rates))
+	for i, rate := range rates {
+		urls[i] = newConfigChangeURL(map[string]string{
+			constant.TPSLimitRateKey:     strconv.Itoa(rate),
+			constant.TPSLimitStrategyKey: "threadSafeFixedWindow",
+		})
+	}
+
+	allowed := make([]atomic.Int32, len(rates))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 16 {
+		for i := range urls {
+			wg.Go(func() {
+				<-start
+				for range 20 {
+					if limiter.IsAllowable(urls[i], invoc) {
+						allowed[i].Add(1)
+					}
+				}
+			})
+		}
+	}
+	close(start)
+	wg.Wait()
+
+	for i, rate := range rates {
+		assert.Equal(t, int32(rate), allowed[i].Load(), "rate %d", rate)
+	}
+}
+
+// TestMethodServiceTpsLimiterImplOldStatesAreDropped checks that a service whose
+// settings change often does not collect a state for every old value.
+func TestMethodServiceTpsLimiterImplOldStatesAreDropped(t *testing.T) {
+	limiter := newTestLimiter().(*MethodServiceTpsLimiter)
+	invoc := invocation.NewRPCInvocation("hello", []any{"OK"}, make(map[string]any))
+	var invokeURL *common.URL
+	for rate := 1; rate <= 10; rate++ {
+		invokeURL = newConfigChangeURL(map[string]string{constant.TPSLimitRateKey: strconv.Itoa(rate)})
+		assert.True(t, limiter.IsAllowable(invokeURL, invoc))
+	}
+
+	target, found := limiter.tpsState.Load(invokeURL.ServiceKey())
+	assert.True(t, found)
+	states := target.(*tpsLimitTarget).states.Load()
+	assert.Equal(t, "10", states.current.config.rate)
+	assert.Equal(t, "9", states.previous.config.rate)
+}
+
+func BenchmarkMethodServiceTpsLimiterIsAllowable(b *testing.B) {
+	for _, bench := range []struct {
+		name   string
+		prefix string
+	}{
+		{"service level", ""},
+		{"method level", "methods.hello."},
+	} {
+		b.Run(bench.name, func(b *testing.B) {
+			limiter := newTestLimiter()
+			invoc := invocation.NewRPCInvocation("hello", []any{"OK"}, make(map[string]any))
+			invokeURL := newConfigChangeURL(map[string]string{
+				bench.prefix + constant.TPSLimitRateKey:     "100",
+				bench.prefix + constant.TPSLimitIntervalKey: "60000",
+			})
+			b.ReportAllocs()
+			for b.Loop() {
+				limiter.IsAllowable(invokeURL, invoc)
+			}
+		})
+	}
+}
+
+// newConfigChangeURL returns the URL of one fixed service with the given params.
+func newConfigChangeURL(params map[string]string) *common.URL {
+	options := []common.Option{
+		common.WithParams(url.Values{}),
+		common.WithParamsValue(constant.InterfaceKey, "configChange"),
+	}
+	for key, value := range params {
+		options = append(options, common.WithParamsValue(key, value))
+	}
+	return common.NewURLWithOptions(options...)
 }
 
 // newTestLimiter returns a limiter with its own state, so a test does not see
