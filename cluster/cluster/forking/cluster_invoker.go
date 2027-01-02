@@ -80,15 +80,19 @@ func (invoker *forkingClusterInvoker) Invoke(ctx context.Context, invocation pro
 
 	// Each fork can send its result even if Invoke has already returned.
 	resCh := make(chan forkResult, len(selected))
-	forkCtx, cancel := context.WithCancel(ctx)
-	// Cancellation is best-effort: providers must honor the context to stop early.
-	defer cancel()
-
-	for _, ivk := range selected {
-		fork := cloneForFork(invocation)
-		go func(k protocolbase.Invoker, f *forkInvocation) {
-			resCh <- forkResult{res: k.Invoke(forkCtx, f.invocation), fork: f}
-		}(ivk, fork)
+	var winner *forkInvocation
+	if protocolbase.IsStreamingCall(invocation) {
+		finish := startStreamForks(ctx, invocation, selected, resCh)
+		defer func() { finish(winner) }()
+	} else {
+		forkCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		for _, ivk := range selected {
+			fork := cloneForFork(invocation)
+			go func() {
+				resCh <- forkResult{res: ivk.Invoke(forkCtx, fork.invocation), fork: fork}
+			}()
+		}
 	}
 
 	// A non-positive timeout disables the Forking timer.
@@ -113,6 +117,7 @@ func (invoker *forkingClusterInvoker) Invoke(ctx context.Context, invocation pro
 			err := fr.res.Error()
 			if err == nil {
 				fr.fork.commit(fr.res)
+				winner = fr.fork
 				return fr.res
 			}
 			providerErrs = append(providerErrs, err)
